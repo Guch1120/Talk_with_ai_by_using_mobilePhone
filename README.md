@@ -26,3 +26,5 @@ docker run --rm --network none \
 [設計・開発の進め方](Docs/Architecture.md)
 
 [TestFlightとGitHub Secretsの設定](Docs/TestFlight.md)
+
+[ボイスクローニングのPC試聴と端末転送の設計](Docs/VoiceCloning.md)

@@ -9,18 +9,28 @@ struct TalkWithAIApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Form {
-                Section("USB音声テスト") {
-                    Text(probe.status)
-                    Button(probe.isRunning ? "停止" : "開始") {
-                        if probe.isRunning {
-                            probe.stop()
-                        } else {
-                            probe.start()
-                        }
+            NavigationStack {
+                probeForm
+                    .navigationTitle("Talk with AI")
+            }
+        }
+    }
+
+    private var probeForm: some View {
+        Form {
+            Section("USB音声テスト") {
+                Text(probe.status)
+                Button(probe.isRunning ? "停止" : "開始") {
+                    if probe.isRunning {
+                        probe.stop()
+                    } else {
+                        probe.start()
                     }
-                    Text("PCで録音した音声をそのままPCへ返します。テスト中はこの画面を開いてください。")
                 }
+                Text("PCで録音した音声をそのままPCへ返します。テスト中はこの画面を開いてください。")
+            }
+            NavigationLink("キャラクター設定") {
+                CharacterSettingsView()
             }
         }
     }
