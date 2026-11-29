@@ -26,7 +26,7 @@ struct CharacterSettingsView: View {
             } header: {
                 Text("長期メモリ")
             } footer: {
-                Text("入力内容はこの端末に保存されます。会話への反映はLLM統合後に利用できます。")
+                Text("入力内容はこの端末に保存され、次の応答から反映されます。")
             }
         }
         .navigationTitle("キャラクター設定")
