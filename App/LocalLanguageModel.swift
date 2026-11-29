@@ -8,7 +8,7 @@ actor LocalLanguageModel {
         .appending(path: "Models")
         .appending(path: "conversation.gguf")
 
-    func install(_ source: URL) throws {
+    func install(_ source: URL, move: Bool = false) throws {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
         let destination = Self.modelURL
@@ -16,7 +16,11 @@ actor LocalLanguageModel {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let staging = directory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: staging) }
-        try FileManager.default.copyItem(at: source, to: staging)
+        if move {
+            try FileManager.default.moveItem(at: source, to: staging)
+        } else {
+            try FileManager.default.copyItem(at: source, to: staging)
+        }
 
         let header = try FileHandle(forReadingFrom: staging)
         defer { try? header.close() }

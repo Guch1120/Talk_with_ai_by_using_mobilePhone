@@ -1,0 +1,198 @@
+import Speech
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+struct MainTabs: View {
+    @ObservedObject var probe: AudioProbe
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TabView {
+            NavigationStack {
+                ConversationTab(probe: probe)
+            }
+            .tabItem { Label("会話", systemImage: "bubble.left.and.text.bubble.right") }
+
+            NavigationStack {
+                ModelsTab(probe: probe)
+            }
+            .tabItem { Label("モデル", systemImage: "shippingbox") }
+
+            NavigationStack {
+                Form {
+                    Section("USB接続") {
+                        LabeledContent("状態", value: probe.status)
+                        ConnectionButton(probe: probe)
+                    }
+                    Section("音声の疎通確認") {
+                        Text("PC側のテストを通常モードで実行すると、受け取ったPCMをPCへ返します。")
+                    }
+                }
+                .navigationTitle("接続")
+            }
+            .tabItem { Label("接続", systemImage: "cable.connector") }
+
+            NavigationStack {
+                Form {
+                    SpeechPermissionSection(probe: probe)
+                    NavigationLink("キャラクター設定") { CharacterSettingsView() }
+                }
+                .navigationTitle("設定")
+            }
+            .tabItem { Label("設定", systemImage: "gearshape") }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            guard phase == .active else { return }
+            probe.refreshSpeechAuthorization()
+            probe.refreshStorage()
+        }
+    }
+}
+
+private struct ConversationTab: View {
+    @ObservedObject var probe: AudioProbe
+
+    var body: some View {
+        Form {
+            Section("PCとの会話") {
+                LabeledContent("状態", value: probe.status)
+                ConnectionButton(probe: probe)
+            }
+            SpeechPermissionSection(probe: probe)
+            if probe.installedModelSize == nil {
+                Section {
+                    Text("「モデル」タブで会話用のGGUFを登録してください。")
+                }
+            }
+            if !probe.transcript.isEmpty {
+                Section("文字起こし") {
+                    Text(probe.transcript).textSelection(.enabled)
+                }
+            }
+            if !probe.reply.isEmpty {
+                Section("応答") {
+                    Text(probe.reply).textSelection(.enabled)
+                }
+            }
+        }
+        .navigationTitle("会話")
+    }
+}
+
+private struct ConnectionButton: View {
+    @ObservedObject var probe: AudioProbe
+
+    var body: some View {
+        Button {
+            if probe.isRunning {
+                probe.stop()
+            } else {
+                probe.start()
+            }
+        } label: {
+            Label(probe.isRunning ? "停止" : "開始",
+                  systemImage: probe.isRunning ? "stop.circle" : "play.circle")
+        }
+    }
+}
+
+private struct SpeechPermissionSection: View {
+    @ObservedObject var probe: AudioProbe
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Section("日本語の音声認識") {
+            switch probe.speechAuthorization {
+            case .authorized:
+                Label("許可済み", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            case .notDetermined:
+                Button {
+                    Task { await probe.authorizeSpeech() }
+                } label: {
+                    Label("音声認識を許可", systemImage: "waveform")
+                }
+            case .denied:
+                Label("許可されていません", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.orange)
+                Button("iPhoneの設定を開く") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
+            case .restricted:
+                Label("利用が制限されています", systemImage: "lock")
+                    .foregroundStyle(.secondary)
+            @unknown default:
+                Text("許可状態を確認できません")
+            }
+        }
+    }
+}
+
+private struct ModelsTab: View {
+    @ObservedObject var probe: AudioProbe
+    @State private var importing = false
+
+    var body: some View {
+        Form {
+            Section("端末ストレージ") {
+                LabeledContent("空き容量", value: probe.freeStorage.map(bytes) ?? "取得できません")
+            }
+            Section("端末のLLM") {
+                Text(probe.modelStatus)
+                if let size = probe.installedModelSize {
+                    LabeledContent("登録済みモデルの容量", value: bytes(size))
+                }
+                Button("GGUFファイルを読み込む") { importing = true }
+                    .disabled(probe.isPreparingModel)
+            }
+            Section("Hugging Face") {
+                Text(StarterModel.name)
+                LabeledContent("ダウンロード容量", value: bytes(StarterModel.size))
+                if let progress = probe.downloadProgress {
+                    DownloadStatusView(progress: progress)
+                } else {
+                    Button("ダウンロード") {
+                        Task { await probe.downloadStarterModel() }
+                    }
+                    .disabled(probe.isPreparingModel)
+                }
+            }
+        }
+        .navigationTitle("モデル")
+        .onAppear { probe.refreshStorage() }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
+            Task { await probe.importModel(result) }
+        }
+    }
+}
+
+private struct DownloadStatusView: View {
+    let progress: ModelDownloadProgress
+
+    var body: some View {
+        ProgressView(value: progress.fraction) {
+            Text("ダウンロード中")
+        } currentValueLabel: {
+            Text(progress.fraction.formatted(.percent.precision(.fractionLength(0))))
+                .monospacedDigit()
+        }
+        LabeledContent("受信済み", value: "\(bytes(progress.received)) / \(bytes(progress.total))")
+        if let rate = progress.bytesPerSecond, rate > 0 {
+            let perSecond = bytes(Int64(rate))
+            LabeledContent("転送速度", value: "\(perSecond)/秒")
+        }
+        if let remaining = progress.secondsRemaining {
+            let estimate = Date().addingTimeInterval(remaining)
+            let seconds = Int(ceil(remaining))
+            LabeledContent("残り時間", value: Duration.seconds(seconds).formatted(.units()))
+            LabeledContent("完了予定", value: estimate.formatted(date: .omitted, time: .shortened))
+        } else {
+            LabeledContent("完了予定", value: progress.fraction >= 1 ? "受信完了" : "転送速度を測定中")
+        }
+    }
+}
+
+private func bytes(_ count: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+}
