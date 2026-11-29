@@ -11,7 +11,7 @@ if [[ -z ${IPHONE_UDID:-} && "$devices" == *$'\n'* ]]; then
     exit 1
 fi
 
-iproxy --local --source 127.0.0.1 --udid "${IPHONE_UDID:-$devices}" 8765:8765 &
+iproxy --local --source 127.0.0.1 --udid "${IPHONE_UDID:-$devices}" 8765:8765 >&2 &
 proxy_pid=$!
 trap 'kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" 2>/dev/null || true' EXIT
 python3 - <<'PY'

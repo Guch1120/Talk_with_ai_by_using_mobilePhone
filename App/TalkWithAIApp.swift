@@ -273,6 +273,9 @@ final class AudioProbe: ObservableObject {
                     wave = try await speech.synthesize(response)
                 }
                 try Task.checkCancellation()
+                guard wave.count <= 4_000_000 else {
+                    throw ConversationError.message("合成音声が長すぎます")
+                }
                 history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(4))
                 if includeText {
                     let event = try JSONEncoder().encode(["transcript": text, "reply": response])

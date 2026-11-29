@@ -82,6 +82,16 @@ enum HuggingFaceCatalog {
         .sorted { $0.size < $1.size }
     }
 
+    static func whisperRepositories(_ query: String) async throws -> [HubRepository] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let models: [HubRepository] = try await read("/api/models", items: [
+            .init(name: "search", value: trimmed.isEmpty ? "whisperkit" : trimmed),
+            .init(name: "pipeline_tag", value: "automatic-speech-recognition"),
+            .init(name: "limit", value: "30")
+        ])
+        return models.filter { $0.gated != .restricted && validRepository($0.id) }
+    }
+
     static func whisperVariants(in repository: String) async throws -> [WhisperVariant] {
         struct Directory: Decodable { let type: String; let path: String }
         guard validRepository(repository) else { throw URLError(.badURL) }

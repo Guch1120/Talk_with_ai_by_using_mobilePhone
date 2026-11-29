@@ -4,6 +4,8 @@ struct SpeechModelBrowser: View {
     @ObservedObject var models: SpeechModelStore
     @State private var repository = "argmaxinc/whisperkit-coreml"
     @State private var query = ""
+    @State private var repositoryQuery = "whisperkit"
+    @State private var repositories: [HubRepository] = []
     @State private var variants: [WhisperVariant] = []
     @State private var loading = false
     @State private var message: String?
@@ -22,6 +24,16 @@ struct SpeechModelBrowser: View {
             }
 
             Section("Hugging Faceの音声認識モデル") {
+                TextField("リポジトリを検索", text: $repositoryQuery)
+                    .textInputAutocapitalization(.never)
+                Button("Hugging Faceで検索") { Task { await searchRepositories() } }.disabled(loading)
+                ForEach(repositories) { match in
+                    Button(match.id) {
+                        repository = match.id
+                        Task { await search() }
+                    }
+                    .disabled(loading)
+                }
                 TextField("ユーザー名/リポジトリ名", text: $repository)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -50,6 +62,20 @@ struct SpeechModelBrowser: View {
             .disabled(models.isPreparing)
         }
         .navigationTitle("音声モデル")
+    }
+
+    private func searchRepositories() async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        message = nil
+        repositories = []
+        do {
+            repositories = try await HuggingFaceCatalog.whisperRepositories(repositoryQuery)
+            if repositories.isEmpty { message = "公開ASRリポジトリが見つかりません" }
+        } catch {
+            message = error.localizedDescription
+        }
     }
 
     private func search() async {
