@@ -1,0 +1,14 @@
+name: TalkWithAI
+targets:
+  TalkWithAI:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.talkwithai
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"

@@ -1,0 +1,60 @@
+name: TestFlight
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency: testflight
+
+jobs:
+  upload:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      BUNDLE_ID: ${{ vars.APPLE_BUNDLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPSTORE_ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+      APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+      APPSTORE_API_PRIVATE_KEY: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check signing configuration
+        run: |
+          set -euo pipefail
+          : "${BUNDLE_ID:?Set the APPLE_BUNDLE_ID repository variable}"
+          : "${APPLE_TEAM_ID:?Set the APPLE_TEAM_ID secret}"
+          : "${APPSTORE_ISSUER_ID:?Set the APPSTORE_ISSUER_ID secret}"
+          : "${APPSTORE_API_KEY_ID:?Set the APPSTORE_API_KEY_ID secret}"
+          : "${APPSTORE_API_PRIVATE_KEY:?Set the APPSTORE_API_PRIVATE_KEY secret}"
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - name: Archive
+        run: >-
+          xcodebuild -project TalkWithAI.xcodeproj -scheme TalkWithAI
+          -configuration Release -destination 'generic/platform=iOS'
+          -archivePath "$RUNNER_TEMP/TalkWithAI.xcarchive"
+          PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID"
+          DEVELOPMENT_TEAM="$APPLE_TEAM_ID"
+          CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO archive
+      - name: Sign and upload
+        run: |
+          set -euo pipefail
+          umask 077
+          key_path="$RUNNER_TEMP/AuthKey_${APPSTORE_API_KEY_ID}.p8"
+          trap 'rm -f "$key_path"' EXIT
+          printf '%s\n' "$APPSTORE_API_PRIVATE_KEY" > "$key_path"
+          options="$RUNNER_TEMP/ExportOptions.plist"
+          plutil -create xml1 "$options"
+          plutil -insert method -string app-store-connect "$options"
+          plutil -insert destination -string upload "$options"
+          plutil -insert signingStyle -string automatic "$options"
+          plutil -insert teamID -string "$APPLE_TEAM_ID" "$options"
+          plutil -insert manageAppVersionAndBuildNumber -bool NO "$options"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/TalkWithAI.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$options" \
+            -allowProvisioningUpdates -authenticationKeyPath "$key_path" \
+            -authenticationKeyID "$APPSTORE_API_KEY_ID" \
+            -authenticationKeyIssuerID "$APPSTORE_ISSUER_ID"

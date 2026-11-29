@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! devices=$(idevice_id -l) || [[ -z "$devices" ]]; then
+    echo "USB接続されたiPhoneが見つかりません。ホストのusbmuxdとUSB接続を確認してください。" >&2
+    exit 1
+fi
+
+if [[ -z ${IPHONE_UDID:-} && "$devices" == *$'\n'* ]]; then
+    echo "iPhoneが複数接続されています。IPHONE_UDIDを指定してください。" >&2
+    exit 1
+fi
+
+iproxy 8765 8765 "${IPHONE_UDID:-$devices}" &
+proxy_pid=$!
+trap 'kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" 2>/dev/null || true' EXIT
+python3 - <<'PY'
+from pathlib import Path
+import time
+
+for _ in range(30):
+    sockets = Path("/proc/net/tcp").read_text().splitlines()[1:]
+    if any(row.split()[1].endswith(f":{8765:04X}") and row.split()[3] == "0A" for row in sockets):
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit("iproxy did not start")
+PY
+python3 audio_probe.py "$@"
