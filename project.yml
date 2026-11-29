@@ -1,5 +1,11 @@
 name: TalkWithAI
 packages:
+  WhisperKit:
+    url: https://github.com/argmaxinc/argmax-oss-swift.git
+    exactVersion: 0.15.0
+  FluidAudio:
+    url: https://github.com/FluidInference/FluidAudio.git
+    exactVersion: 0.18.2
   LlamaCpp:
     path: Packages/LlamaCpp
 targets:
@@ -11,6 +17,10 @@ targets:
     dependencies:
       - package: LlamaCpp
         product: LlamaFramework
+      - package: WhisperKit
+        product: WhisperKit
+      - package: FluidAudio
+        product: FluidAudio
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.example.talkwithai

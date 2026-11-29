@@ -24,6 +24,8 @@ final class AudioProbe: ObservableObject {
         atPath: LocalLanguageModel.modelURL.path
     ) ? "GGUFモデルを登録済み" : "GGUFモデルが未登録"
     @Published private(set) var isPreparingModel = false
+    @Published private(set) var installedModels: [InstalledLLM] = []
+    @Published private(set) var activeModelID = LocalLanguageModel.modelURL.lastPathComponent
     @Published private(set) var downloadProgress: ModelDownloadProgress?
     @Published private(set) var freeStorage: Int64?
     @Published private(set) var installedModelSize: Int64?
@@ -33,12 +35,14 @@ final class AudioProbe: ObservableObject {
 
     private let languageModel = LocalLanguageModel()
     private let speech = ConversationSpeech()
+    let speechModels = SpeechModelStore()
     private var conversation: Task<Void, Never>?
+    private var history: [ConversationTurn] = []
     private var listener: NWListener?
     private var activeConnection: NWConnection?
     private let maximumBytes = 160_000
 
-    func downloadStarterModel() async {
+    func downloadModel(_ model: HubModelFile) async {
         guard !isPreparingModel else { return }
         isPreparingModel = true
         defer { isPreparingModel = false }
@@ -47,14 +51,14 @@ final class AudioProbe: ObservableObject {
             refreshStorage()
         }
         refreshStorage()
-        if let freeStorage, freeStorage < StarterModel.size {
+        if let freeStorage, freeStorage < model.size {
             modelStatus = "モデルの保存に必要な空き容量が不足しています"
             return
         }
         modelStatus = "Hugging Faceからダウンロード中"
-        downloadProgress = ModelDownloadProgress(received: 0, total: StarterModel.size, bytesPerSecond: nil)
+        downloadProgress = ModelDownloadProgress(received: 0, total: model.size, bytesPerSecond: nil)
         do {
-            let file = try await StarterModel.download { [weak self] progress in
+            let file = try await model.download { [weak self] progress in
                 Task { @MainActor in
                     guard let self, self.downloadProgress != nil else { return }
                     self.downloadProgress = progress
@@ -64,8 +68,8 @@ final class AudioProbe: ObservableObject {
             defer { try? FileManager.default.removeItem(at: file) }
             downloadProgress = nil
             modelStatus = "モデルを登録中"
-            try await languageModel.install(file, move: true)
-            modelStatus = StarterModel.name + "を登録済み"
+            try await languageModel.install(file, name: model.name, move: true)
+            modelStatus = model.name + "を保存しました"
         } catch {
             modelStatus = error.localizedDescription
         }
@@ -77,6 +81,8 @@ final class AudioProbe: ObservableObject {
             .volumeAvailableCapacityForImportantUsage
         let size = (try? LocalLanguageModel.modelURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
         installedModelSize = size.map(Int64.init)
+        installedModels = LocalLanguageModel.registeredModels()
+        activeModelID = LocalLanguageModel.modelURL.lastPathComponent
     }
 
     func importModel(_ result: Result<URL, Error>) async {
@@ -93,6 +99,30 @@ final class AudioProbe: ObservableObject {
         } catch {
             modelStatus = error.localizedDescription
         }
+    }
+
+    func selectModel(_ model: InstalledLLM) async {
+        guard !isPreparingModel else { return }
+        isPreparingModel = true
+        defer {
+            isPreparingModel = false
+            refreshStorage()
+        }
+        modelStatus = "モデルをロード中"
+        do {
+            try await languageModel.select(model)
+            resetConversation()
+            modelStatus = model.name + "を使用中"
+        } catch {
+            modelStatus = error.localizedDescription
+        }
+    }
+
+    func resetConversation() {
+        guard conversation == nil else { return }
+        history.removeAll()
+        transcript = ""
+        reply = ""
     }
 
     func authorizeSpeech() async {
@@ -209,26 +239,40 @@ final class AudioProbe: ObservableObject {
         let name = defaults.string(forKey: "character.name") ?? ""
         let instruction = defaults.string(forKey: "character.systemPrompt") ?? ""
         let memory = defaults.string(forKey: "character.longTermMemory") ?? ""
-        let system = "日本語の会話アシスタントです。短く自然に答えてください。"
+        let language = defaults.string(forKey: "conversation.language") ?? "ja"
+        let instructionLanguage = language == "en" ? "Answer naturally and briefly in English."
+            : "日本語で短く自然に答えてください。"
+        let system = instructionLanguage
             + (name.isEmpty ? "" : "\n名前: " + name)
             + (instruction.isEmpty ? "" : "\n" + instruction)
             + (memory.isEmpty ? "" : "\n長期メモリ:\n" + memory)
 
         conversation = Task {
             do {
-                guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
-                    throw ConversationError.message("iPhoneで音声認識を許可してください")
+                let text: String
+                if let recognized = try await speechModels.recognize(audio) {
+                    text = recognized
+                } else {
+                    guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+                        throw ConversationError.message("iPhoneで音声認識を許可してください")
+                    }
+                    text = try await speech.recognize(audio)
                 }
-                let text = try await speech.recognize(audio)
                 try Task.checkCancellation()
                 transcript = text
                 status = "応答を生成中"
-                let response = try await languageModel.reply(to: text, system: system)
+                let response = try await languageModel.reply(to: text, system: system, history: history)
                 try Task.checkCancellation()
                 reply = response
                 status = "応答音声を合成中"
-                let wave = try await speech.synthesize(response)
+                let wave: Data
+                if let generated = try await speechModels.synthesize(response) {
+                    wave = generated
+                } else {
+                    wave = try await speech.synthesize(response)
+                }
                 try Task.checkCancellation()
+                history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(4))
                 sendTurn(wave, failed: false, connection: connection)
             } catch {
                 guard !Task.isCancelled else { return }

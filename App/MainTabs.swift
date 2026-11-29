@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct MainTabs: View {
     @ObservedObject var probe: AudioProbe
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("conversation.language") private var language = "ja"
 
     var body: some View {
         TabView {
@@ -36,6 +37,10 @@ struct MainTabs: View {
             NavigationStack {
                 Form {
                     SpeechPermissionSection(probe: probe)
+                    Picker("会話言語", selection: $language) {
+                        Text("日本語").tag("ja")
+                        Text("英語").tag("en")
+                    }
                     NavigationLink("キャラクター設定") { CharacterSettingsView() }
                 }
                 .navigationTitle("設定")
@@ -58,6 +63,7 @@ private struct ConversationTab: View {
             Section("PCとの会話") {
                 LabeledContent("状態", value: probe.status)
                 ConnectionButton(probe: probe)
+                Button("会話履歴をリセット") { probe.resetConversation() }
             }
             SpeechPermissionSection(probe: probe)
             if probe.installedModelSize == nil {
@@ -102,7 +108,7 @@ private struct SpeechPermissionSection: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        Section("日本語の音声認識") {
+        Section("iPhone標準の音声認識") {
             switch probe.speechAuthorization {
             case .authorized:
                 Label("許可済み", systemImage: "checkmark.circle.fill")
@@ -136,24 +142,37 @@ private struct ModelsTab: View {
     var body: some View {
         Form {
             Section("端末ストレージ") {
-                LabeledContent("空き容量", value: probe.freeStorage.map(bytes) ?? "取得できません")
+                LabeledContent("空き容量", value: probe.freeStorage.map(modelBytes) ?? "取得できません")
+            }
+            Section("音声モデル") {
+                NavigationLink("ASR・TTSモデル") { SpeechModelBrowser(models: probe.speechModels) }
             }
             Section("端末のLLM") {
                 Text(probe.modelStatus)
-                if let size = probe.installedModelSize {
-                    LabeledContent("登録済みモデルの容量", value: bytes(size))
+                ForEach(probe.installedModels) { model in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(model.name)
+                        Text(modelBytes(model.size)).font(.caption).foregroundStyle(.secondary)
+                        if probe.activeModelID == model.id {
+                            Label("使用中", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        } else {
+                            Button("このモデルをロード") { Task { await probe.selectModel(model) } }
+                                .disabled(probe.isPreparingModel)
+                        }
+                    }
                 }
                 Button("GGUFファイルを読み込む") { importing = true }
                     .disabled(probe.isPreparingModel)
             }
             Section("Hugging Face") {
-                Text(StarterModel.name)
-                LabeledContent("ダウンロード容量", value: bytes(StarterModel.size))
+                NavigationLink("モデルを検索") { HubBrowser(probe: probe) }
+                Text(HubModelFile.starter.name)
+                LabeledContent("ダウンロード容量", value: modelBytes(HubModelFile.starter.size))
                 if let progress = probe.downloadProgress {
                     DownloadStatusView(progress: progress)
                 } else {
                     Button("ダウンロード") {
-                        Task { await probe.downloadStarterModel() }
+                        Task { await probe.downloadModel(.starter) }
                     }
                     .disabled(probe.isPreparingModel)
                 }
@@ -167,7 +186,7 @@ private struct ModelsTab: View {
     }
 }
 
-private struct DownloadStatusView: View {
+struct DownloadStatusView: View {
     let progress: ModelDownloadProgress
 
     var body: some View {
@@ -177,9 +196,9 @@ private struct DownloadStatusView: View {
             Text(progress.fraction.formatted(.percent.precision(.fractionLength(0))))
                 .monospacedDigit()
         }
-        LabeledContent("受信済み", value: "\(bytes(progress.received)) / \(bytes(progress.total))")
+        LabeledContent("受信済み", value: "\(modelBytes(progress.received)) / \(modelBytes(progress.total))")
         if let rate = progress.bytesPerSecond, rate > 0 {
-            let perSecond = bytes(Int64(rate))
+            let perSecond = modelBytes(Int64(rate))
             LabeledContent("転送速度", value: "\(perSecond)/秒")
         }
         if let remaining = progress.secondsRemaining {
@@ -193,6 +212,6 @@ private struct DownloadStatusView: View {
     }
 }
 
-private func bytes(_ count: Int64) -> String {
+func modelBytes(_ count: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
 }

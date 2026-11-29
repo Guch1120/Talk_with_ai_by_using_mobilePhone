@@ -74,14 +74,9 @@ private final class ModelDownloadDelegate: NSObject, URLSessionDownloadDelegate,
     }
 }
 
-enum StarterModel {
-    static let name = "Qwen2.5 0.5B Instruct · Q4_K_M"
-    static let size: Int64 = 491_400_032
-
-    static func download(progress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws -> URL {
-        let address = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/"
-            + "9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-        guard let url = URL(string: address) else { throw URLError(.badURL) }
+extension HubModelFile {
+    func download(progress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws -> URL {
+        guard let url else { throw URLError(.badURL) }
         return try await withCheckedThrowingContinuation { continuation in
             let delegate = ModelDownloadDelegate(expected: size, report: progress, continuation: continuation)
             let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)

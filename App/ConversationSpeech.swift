@@ -6,6 +6,10 @@ import Speech
 final class ConversationSpeech {
     private let synthesizer = AVSpeechSynthesizer()
 
+    private var locale: String {
+        UserDefaults.standard.string(forKey: "conversation.language") == "en" ? "en-US" : "ja-JP"
+    }
+
     static func authorize() async -> Bool {
         await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { authorization in
@@ -15,7 +19,7 @@ final class ConversationSpeech {
     }
 
     func recognize(_ pcm: Data) async throws -> String {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ja-JP")),
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)),
               recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
             throw ConversationError.message("日本語のオンデバイス音声認識を利用できません")
         }
@@ -50,7 +54,7 @@ final class ConversationSpeech {
     }
 
     func synthesize(_ text: String) async throws -> Data {
-        guard let voice = AVSpeechSynthesisVoice(language: "ja-JP") else {
+        guard let voice = AVSpeechSynthesisVoice(language: locale) else {
             throw ConversationError.message("iPhoneの日本語音声を利用できません")
         }
         let utterance = AVSpeechUtterance(string: text)

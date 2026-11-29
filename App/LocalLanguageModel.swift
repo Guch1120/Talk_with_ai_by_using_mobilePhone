@@ -1,18 +1,55 @@
 import Foundation
 import llama
 
+struct InstalledLLM: Identifiable, Sendable {
+    let url: URL
+    let size: Int64
+    var id: String { url.lastPathComponent }
+    var name: String { url.deletingPathExtension().lastPathComponent }
+}
+
+struct ConversationTurn: Sendable {
+    let user: String
+    let assistant: String
+}
+
 actor LocalLanguageModel {
     private var session: GGUFSession?
 
-    static let modelURL = URL.applicationSupportDirectory
-        .appending(path: "Models")
-        .appending(path: "conversation.gguf")
+    static let directory = URL.applicationSupportDirectory.appending(path: "Models")
+    private static let selectionKey = "models.activeGGUF"
 
-    func install(_ source: URL, move: Bool = false) throws {
+    static var modelURL: URL {
+        let selection = UserDefaults.standard.string(forKey: selectionKey) ?? "conversation.gguf"
+        return directory.appending(path: (selection as NSString).lastPathComponent)
+    }
+
+    static func registeredModels() -> [InstalledLLM] {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        return files.compactMap { url -> InstalledLLM? in
+            guard url.pathExtension.lowercased() == "gguf",
+                  let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  values.isRegularFile == true, let size = values.fileSize else { return nil }
+            return InstalledLLM(url: url, size: Int64(size))
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func install(_ source: URL, name: String? = nil, move: Bool = false) throws {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-        let destination = Self.modelURL
-        let directory = destination.deletingLastPathComponent()
+        let basename = ((name ?? source.lastPathComponent) as NSString).lastPathComponent
+        guard (basename as NSString).pathExtension.lowercased() == "gguf", !basename.hasPrefix(".") else {
+            throw ConversationError.message("GGUFファイルを選んでください")
+        }
+        let directory = Self.directory
+        var destination = directory.appending(path: basename)
+        if FileManager.default.fileExists(atPath: destination.path) {
+            let stem = (basename as NSString).deletingPathExtension
+            destination = directory.appending(path: stem + "-" + UUID().uuidString.prefix(8) + ".gguf")
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let staging = directory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: staging) }
@@ -27,15 +64,18 @@ actor LocalLanguageModel {
         guard try header.read(upToCount: 4) == Data("GGUF".utf8) else {
             throw ConversationError.message("GGUFファイルを選んでください")
         }
-        if FileManager.default.fileExists(atPath: destination.path) {
-            _ = try FileManager.default.replaceItemAt(destination, withItemAt: staging)
-        } else {
-            try FileManager.default.moveItem(at: staging, to: destination)
-        }
-        session = nil
+        try FileManager.default.moveItem(at: staging, to: destination)
     }
 
-    func reply(to text: String, system: String) throws -> String {
+    func select(_ model: InstalledLLM) throws {
+        if Self.modelURL == model.url, session != nil { return }
+        session = nil
+        let loaded = try GGUFSession(url: model.url)
+        UserDefaults.standard.set(model.id, forKey: Self.selectionKey)
+        session = loaded
+    }
+
+    func reply(to text: String, system: String, history: [ConversationTurn]) throws -> String {
         let runtime: GGUFSession
         if let session {
             runtime = session
@@ -46,7 +86,7 @@ actor LocalLanguageModel {
             runtime = try GGUFSession(url: Self.modelURL)
             session = runtime
         }
-        return try runtime.generate(system: system, user: text)
+        return try runtime.generate(system: system, user: text, history: history)
     }
 }
 
@@ -88,33 +128,40 @@ private final class GGUFSession {
         llama_model_free(model)
     }
 
-    private func prompt(system: String, user: String) throws -> String {
-        guard let template = llama_model_chat_template(model, nil),
-              let systemRole = strdup("system"), let userRole = strdup("user") else {
+    private func prompt(system: String, user: String, history: ArraySlice<ConversationTurn>) throws -> String? {
+        guard let template = llama_model_chat_template(model, nil) else {
             throw ConversationError.message("対応するチャットテンプレートがありません")
         }
-        defer { free(systemRole); free(userRole) }
-        return try system.withCString { systemText in
-            try user.withCString { userText in
-                let messages = [
-                    llama_chat_message(role: systemRole, content: systemText),
-                    llama_chat_message(role: userRole, content: userText)
-                ]
-                var buffer = [CChar](repeating: 0, count: 32_768)
-                let length = llama_chat_apply_template(template, messages, messages.count, true, &buffer, 32_768)
-                guard length > 0, Int(length) < buffer.count else {
-                    throw ConversationError.message("チャットテンプレートを適用できません")
-                }
-                return String(cString: buffer)
-            }
+        let rows = [("system", system)]
+            + history.flatMap { [("user", $0.user), ("assistant", $0.assistant)] }
+            + [("user", user)]
+        var pointers: [UnsafeMutablePointer<CChar>] = []
+        defer { pointers.forEach { free($0) } }
+        var messages: [llama_chat_message] = []
+        for (role, content) in rows {
+            guard let rolePointer = strdup(role) else { throw POSIXError(.ENOMEM) }
+            pointers.append(rolePointer)
+            guard let contentPointer = strdup(content) else { throw POSIXError(.ENOMEM) }
+            pointers.append(contentPointer)
+            messages.append(llama_chat_message(role: rolePointer, content: contentPointer))
         }
+        var buffer = [CChar](repeating: 0, count: 32_768)
+        let length = llama_chat_apply_template(template, messages, messages.count, true, &buffer, 32_768)
+        guard length > 0 else {
+            throw ConversationError.message("チャットテンプレートを適用できません")
+        }
+        return Int(length) < buffer.count ? String(cString: buffer) : nil
     }
 
-    func generate(system: String, user: String) throws -> String {
-        let prompt = try prompt(system: system, user: user)
+    func generate(system: String, user: String, history: [ConversationTurn]) throws -> String {
         let budget = contextSize - replyLimit
         var tokens = [llama_token](repeating: 0, count: budget)
-        let promptCount = llama_tokenize(vocabulary, prompt, Int32(prompt.utf8.count), &tokens, Int32(budget), true, true)
+        var promptCount: Int32 = 0
+        for dropped in 0...history.count {
+            guard let prompt = try prompt(system: system, user: user, history: history.dropFirst(dropped)) else { continue }
+            promptCount = llama_tokenize(vocabulary, prompt, Int32(prompt.utf8.count), &tokens, Int32(budget), true, true)
+            if promptCount > 0 { break }
+        }
         guard promptCount > 0 else {
             throw ConversationError.message("入力が長すぎます。システムプロンプトやメモリを短くしてください")
         }
