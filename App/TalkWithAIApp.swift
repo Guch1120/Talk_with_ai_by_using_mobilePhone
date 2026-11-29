@@ -200,7 +200,8 @@ final class AudioProbe: ObservableObject {
                 }
                 let header = data.reduce(0) { ($0 << 8) | Int($1) }
                 let isConversation = (header & 0x8000_0000) != 0
-                let byteCount = header & 0x7fff_ffff
+                let includeText = isConversation && (header & 0x4000_0000) != 0
+                let byteCount = header & 0x3fff_ffff
                 guard byteCount > 0, byteCount <= self.maximumBytes, byteCount.isMultiple(of: 2) else {
                     self.finish(connection, status: "音声データの長さが範囲外です")
                     return
@@ -214,7 +215,7 @@ final class AudioProbe: ObservableObject {
                             return
                         }
                         if isConversation {
-                            self.startConversation(audio, connection: connection)
+                            self.startConversation(audio, includeText: includeText, connection: connection)
                             return
                         }
 
@@ -231,7 +232,7 @@ final class AudioProbe: ObservableObject {
         }
     }
 
-    private func startConversation(_ audio: Data, connection: NWConnection) {
+    private func startConversation(_ audio: Data, includeText: Bool, connection: NWConnection) {
         transcript = ""
         reply = ""
         status = "音声を認識中"
@@ -273,10 +274,26 @@ final class AudioProbe: ObservableObject {
                 }
                 try Task.checkCancellation()
                 history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(4))
-                sendTurn(wave, failed: false, connection: connection)
+                if includeText {
+                    let event = try JSONEncoder().encode(["transcript": text, "reply": response])
+                    var count = UInt32(event.count).bigEndian
+                    var payload = Data(bytes: &count, count: 4)
+                    payload.append(event)
+                    payload.append(wave)
+                    sendTurn(payload, failed: false, connection: connection)
+                } else {
+                    sendTurn(wave, failed: false, connection: connection)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 sendTurn(Data(error.localizedDescription.utf8), failed: true, connection: connection)
+            }
+        }
+        // The PC closes this connection when speech interrupts the current turn.
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self, weak connection] _, _, _, _ in
+            MainActor.assumeIsolated {
+                guard let connection else { return }
+                self?.finish(connection, status: "PCとの会話接続を終了しました")
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak connection] in

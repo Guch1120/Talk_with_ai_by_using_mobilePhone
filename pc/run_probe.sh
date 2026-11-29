@@ -27,4 +27,9 @@ for _ in range(30):
 else:
     raise SystemExit("iproxy did not start")
 PY
-python3 audio_probe.py "$@"
+if [[ ${1:-} == "--hands-free" ]]; then
+    shift
+    python3 continuous_conversation.py "$@"
+else
+    python3 audio_probe.py "$@"
+fi
