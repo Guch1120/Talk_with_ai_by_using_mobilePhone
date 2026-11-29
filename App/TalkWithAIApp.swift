@@ -37,7 +37,12 @@ struct TalkWithAIApp: App {
                 Text("PCで録音した音声をそのままPCへ返します。テスト中はこの画面を開いてください。")
             }
             Section("端末内の会話") {
+                Button("Qwen2.5 0.5Bをダウンロード") {
+                    Task { await probe.downloadStarterModel() }
+                }
+                .disabled(probe.isPreparingModel)
                 Button("GGUFモデルを読み込む") { importingModel = true }
+                    .disabled(probe.isPreparingModel)
                 Text(probe.modelStatus)
                 Button("日本語の音声認識を許可") {
                     Task { await probe.authorizeSpeech() }
@@ -60,6 +65,7 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var modelStatus = FileManager.default.fileExists(
         atPath: LocalLanguageModel.modelURL.path
     ) ? "GGUFモデルを登録済み" : "GGUFモデルが未登録"
+    @Published private(set) var isPreparingModel = false
     @Published private(set) var transcript = ""
     @Published private(set) var reply = ""
 
@@ -70,7 +76,31 @@ final class AudioProbe: ObservableObject {
     private var activeConnection: NWConnection?
     private let maximumBytes = 160_000
 
+    func downloadStarterModel() async {
+        guard !isPreparingModel else { return }
+        isPreparingModel = true
+        defer { isPreparingModel = false }
+        modelStatus = "Hugging Faceからダウンロード中"
+        let address = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/"
+            + "9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+        do {
+            guard let url = URL(string: address) else { throw URLError(.badURL) }
+            let (file, response) = try await URLSession.shared.download(from: url)
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                throw ConversationError.message("Hugging Faceからモデルを取得できません")
+            }
+            try await languageModel.install(file)
+            modelStatus = "Qwen2.5 0.5B Q4_K_Mを登録済み"
+        } catch {
+            modelStatus = error.localizedDescription
+        }
+    }
+
     func importModel(_ result: Result<URL, Error>) async {
+        guard !isPreparingModel else { return }
+        isPreparingModel = true
+        defer { isPreparingModel = false }
         modelStatus = "モデルをコピー中"
         do {
             try await languageModel.install(result.get())
