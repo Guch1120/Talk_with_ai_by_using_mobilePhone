@@ -124,24 +124,28 @@ final class AudioProbe: ObservableObject {
             isRunning = true
             status = "起動中"
             listener.stateUpdateHandler = { [weak self, weak listener] state in
-                guard let self, let listener, self.listener === listener else { return }
-                switch state {
-                case .ready:
-                    self.status = "PCからの接続待ち"
-                case .failed(let error):
-                    self.stop()
-                    self.status = "起動エラー: \(error)"
-                default:
-                    break
+                MainActor.assumeIsolated {
+                    guard let self, let listener, self.listener === listener else { return }
+                    switch state {
+                    case .ready:
+                        self.status = "PCからの接続待ち"
+                    case .failed(let error):
+                        self.stop()
+                        self.status = "起動エラー: \(error)"
+                    default:
+                        break
+                    }
                 }
             }
             listener.newConnectionHandler = { [weak self, weak listener] connection in
-                guard let self, let listener, self.listener === listener,
-                      self.activeConnection == nil else {
-                    connection.cancel()
-                    return
+                MainActor.assumeIsolated {
+                    guard let self, let listener, self.listener === listener,
+                          self.activeConnection == nil else {
+                        connection.cancel()
+                        return
+                    }
+                    self.handle(connection)
                 }
-                self.handle(connection)
             }
             listener.start(queue: .main)
         } catch {
@@ -169,35 +173,41 @@ final class AudioProbe: ObservableObject {
             self.finish(connection, status: "通信がタイムアウトしました")
         }
         connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, _, error in
-            guard let self, self.activeConnection === connection else { return }
-            guard error == nil, let data, data.count == 4 else {
-                self.finish(connection, status: "ヘッダーの受信に失敗しました")
-                return
-            }
-            let header = data.reduce(0) { ($0 << 8) | Int($1) }
-            let isConversation = (header & 0x8000_0000) != 0
-            let byteCount = header & 0x7fff_ffff
-            guard byteCount > 0, byteCount <= self.maximumBytes, byteCount.isMultiple(of: 2) else {
-                self.finish(connection, status: "音声データの長さが範囲外です")
-                return
-            }
-            connection.receive(minimumIncompleteLength: byteCount, maximumLength: byteCount) {
-                [weak self] audio, _, _, error in
+            MainActor.assumeIsolated {
                 guard let self, self.activeConnection === connection else { return }
-                guard error == nil, let audio, audio.count == byteCount else {
-                    self.finish(connection, status: "音声データの受信に失敗しました")
+                guard error == nil, let data, data.count == 4 else {
+                    self.finish(connection, status: "ヘッダーの受信に失敗しました")
                     return
                 }
-                if isConversation {
-                    self.startConversation(audio, connection: connection)
+                let header = data.reduce(0) { ($0 << 8) | Int($1) }
+                let isConversation = (header & 0x8000_0000) != 0
+                let byteCount = header & 0x7fff_ffff
+                guard byteCount > 0, byteCount <= self.maximumBytes, byteCount.isMultiple(of: 2) else {
+                    self.finish(connection, status: "音声データの長さが範囲外です")
                     return
                 }
+                connection.receive(minimumIncompleteLength: byteCount, maximumLength: byteCount) {
+                    [weak self] audio, _, _, error in
+                    MainActor.assumeIsolated {
+                        guard let self, self.activeConnection === connection else { return }
+                        guard error == nil, let audio, audio.count == byteCount else {
+                            self.finish(connection, status: "音声データの受信に失敗しました")
+                            return
+                        }
+                        if isConversation {
+                            self.startConversation(audio, connection: connection)
+                            return
+                        }
 
-                var response = data
-                response.append(audio)
-                connection.send(content: response, completion: .contentProcessed { [weak self] error in
-                    self?.finish(connection, status: error == nil ? "\(byteCount) バイトを返送しました" : "返送に失敗しました")
-                })
+                        var response = data
+                        response.append(audio)
+                        connection.send(content: response, completion: .contentProcessed { [weak self] error in
+                            MainActor.assumeIsolated {
+                                self?.finish(connection, status: error == nil ? "\(byteCount) バイトを返送しました" : "返送に失敗しました")
+                            }
+                        })
+                    }
+                }
             }
         }
     }
@@ -249,8 +259,10 @@ final class AudioProbe: ObservableObject {
         frame.append(failed ? 1 : 0)
         frame.append(data)
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
-            let status = failed ? String(decoding: data, as: UTF8.self) : "応答音声を返送しました"
-            self?.finish(connection, status: error == nil ? status : "返送に失敗しました")
+            MainActor.assumeIsolated {
+                let status = failed ? String(decoding: data, as: UTF8.self) : "応答音声を返送しました"
+                self?.finish(connection, status: error == nil ? status : "返送に失敗しました")
+            }
         })
     }
 
