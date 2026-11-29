@@ -11,7 +11,7 @@ if [[ -z ${IPHONE_UDID:-} && "$devices" == *$'\n'* ]]; then
     exit 1
 fi
 
-iproxy 8765 8765 "${IPHONE_UDID:-$devices}" &
+iproxy --local --source 127.0.0.1 --udid "${IPHONE_UDID:-$devices}" 8765:8765 &
 proxy_pid=$!
 trap 'kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" 2>/dev/null || true' EXIT
 python3 - <<'PY'
@@ -20,7 +20,8 @@ import time
 
 for _ in range(30):
     sockets = Path("/proc/net/tcp").read_text().splitlines()[1:]
-    if any(row.split()[1].endswith(f":{8765:04X}") and row.split()[3] == "0A" for row in sockets):
+    address = f"0100007F:{8765:04X}"
+    if any(row.split()[1] == address and row.split()[3] == "0A" for row in sockets):
         break
     time.sleep(0.1)
 else:

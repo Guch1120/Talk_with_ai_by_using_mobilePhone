@@ -12,7 +12,7 @@
 
 ```bash
 docker build -t talk-with-ai-pc pc
-docker run --rm \
+docker run --rm --network none \
   --mount type=bind,src=/run/usbmuxd,dst=/var/run/usbmuxd,readonly \
   --device /dev/snd \
   talk-with-ai-pc bash run_probe.sh \
