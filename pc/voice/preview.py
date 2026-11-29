@@ -25,13 +25,17 @@ def main():
 
     import soundfile
     import torch
+    from huggingface_hub import snapshot_download
     from qwen_tts import Qwen3TTSModel
 
     if not torch.cuda.is_available():
         parser.error("CUDA is unavailable. Run Docker with --gpus all.")
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float32
+    model_path = snapshot_download(
+        "Qwen/Qwen3-TTS-12Hz-0.6B-Base", allow_patterns=["*.json", "*.safetensors", "*.txt"]
+    )
     model = Qwen3TTSModel.from_pretrained(
-        "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+        model_path,
         device_map="cuda:0",
         dtype=dtype,
         attn_implementation="sdpa",

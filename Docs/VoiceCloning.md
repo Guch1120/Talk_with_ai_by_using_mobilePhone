@@ -39,3 +39,7 @@ iPhoneのインポート形式にはエンジンと互換バージョン、ベ�
 iPhone 11ではASRとLLMをロードした状態で、初回合成時間、最初の音声が出るまでの時間、実時間係数、ピークメモリ、連続会話時の熱状態を測る。短い日本語と、数字・英語が混じる日本語で確認する。
 
 [Qwen3-TTS公式実装](https://github.com/QwenLM/Qwen3-TTS) · [Style-Bert-VITS2公式実装](https://github.com/litagin02/Style-Bert-VITS2) · [llama.cpp TTSの公式ドキュメント](https://github.com/ggml-org/llama.cpp/blob/master/docs/multimodal/tts.md#qwen3-tts)
+
+## PCでの検証結果
+
+2026-11-29にRTX 2070（VRAM 8 GiB）で、Qwen3-TTS公式の英語参照音声と書き起こしから、日本語の短文を合成した。初回取得済みのモデルをキャッシュから読み、ネットワークを無効にしたコンテナで、24 kHzの非無音PCM WAVが生成された。音声2.88秒、GPUモデルロード後の合成5.13秒、PyTorchのGPU割り当てピーク4.56 GiB。RTX 2070のFP16ではサンプリングが失敗したため、ネイティブBF16非対応GPUはFP32を使う。声の類似度と日本語の聞き取りやすさは未評価。
