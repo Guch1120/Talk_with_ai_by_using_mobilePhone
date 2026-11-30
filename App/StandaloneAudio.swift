@@ -20,7 +20,7 @@ final class StandaloneAudio {
                 AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
                 AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
             ])
-            guard recorder.record(forDuration: 5) else {
+            guard recorder.record() else {
                 throw ConversationError.message("マイクで録音できません")
             }
             self.recorder = recorder
@@ -38,7 +38,7 @@ final class StandaloneAudio {
         defer { try? FileManager.default.removeItem(at: recorder.url) }
         deactivate()
         let file = try AVAudioFile(forReading: recorder.url, commonFormat: .pcmFormatInt16, interleaved: true)
-        guard file.length > 0, file.length <= 80_000,
+        guard file.length > 0, file.length <= 9_600_000,
               file.processingFormat.sampleRate == 16_000, file.processingFormat.channelCount == 1,
               let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
                                             frameCapacity: AVAudioFrameCount(file.length)) else {

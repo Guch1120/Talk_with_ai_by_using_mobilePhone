@@ -77,7 +77,7 @@ final class AudioProbe: ObservableObject {
     private var conversation: Task<Void, Never>?
     private var listener: NWListener?
     private var activeConnection: NWConnection?
-    private let maximumBytes = 160_000
+    private let maximumBytes = 1_920_000
 
     var activeLLMDisplayName: String {
         if let loadedModelID, let match = installedModels.first(where: { $0.id == loadedModelID }) {
@@ -147,6 +147,73 @@ final class AudioProbe: ObservableObject {
         await unloadModel()
         speechModels.unloadASR()
         speechModels.unloadTTS()
+    }
+
+    func applyPreset(_ preset: RecommendedPreset) async {
+        guard !isPreparingModel, !speechModels.isPreparing, !fullDuplex.isDownloading else { return }
+        switch preset.kind {
+        case let .fullDuplex(engine):
+            fullDuplex.selectedEngine = engine
+            UserDefaults.standard.set("Full-Duplex (Haru)", forKey: "conversation.mode")
+            if !fullDuplex.isModelInstalled {
+                fullDuplex.startDownload()
+                modelStatus = "プリセット「\(preset.title)」: Haru-4B のダウンロードを開始しました"
+            } else {
+                modelStatus = "プリセット「\(preset.title)」を適用しました。会話タブから開始できます。"
+            }
+
+        case let .pipeline(llmRepository, preferredQuant, whisperVariant, ttsEngine):
+            UserDefaults.standard.set("ASR+LLM+TTS", forKey: "conversation.mode")
+            modelStatus = "プリセット「\(preset.title)」: モデル情報を取得中..."
+
+            // 1. ASR
+            if let variant = whisperVariant {
+                if let installed = speechModels.installedWhisperModels.first(where: { $0.id == variant.id }) {
+                    await speechModels.selectInstalledWhisper(installed)
+                } else {
+                    await speechModels.prepare(variant)
+                }
+            } else {
+                speechModels.useAppleRecognition()
+            }
+
+            // 2. TTS
+            if speechModels.synthesisEngine != ttsEngine || (!ttsEngine.isBuiltIn && !speechModels.isTTSLoaded) {
+                await speechModels.prepareSynthesis(ttsEngine)
+            }
+
+            // 3. LLM (download preferred quant if not already installed)
+            do {
+                let files = try await HuggingFaceCatalog.files(in: llmRepository)
+                let chosen = files.first(where: { $0.name.lowercased().contains(preferredQuant) })
+                    ?? files.first(where: { $0.name.lowercased().contains("q4_k") })
+                    ?? files.first
+                guard let chosen else {
+                    modelStatus = "プリセットのGGUFが見つかりませんでした（\(llmRepository)）"
+                    return
+                }
+                if let existing = installedModels.first(where: { $0.id == chosen.name }) {
+                    if shouldOffloadBetweenStages {
+                        speechModels.unloadASR()
+                        speechModels.unloadTTS()
+                    }
+                    await selectModel(existing)
+                } else {
+                    await downloadModel(chosen)
+                    refreshStorage()
+                    if let installed = installedModels.first(where: { $0.id == chosen.name }) {
+                        if shouldOffloadBetweenStages {
+                            speechModels.unloadASR()
+                            speechModels.unloadTTS()
+                        }
+                        await selectModel(installed)
+                    }
+                }
+                modelStatus = "プリセット「\(preset.title)」を適用しました"
+            } catch {
+                modelStatus = "プリセット適用エラー: \(error.localizedDescription)"
+            }
+        }
     }
 
     var estimatedLLMBytes: Int64 {
@@ -322,13 +389,16 @@ final class AudioProbe: ObservableObject {
         isStandaloneBusy = true
         do {
             try await standaloneAudio.record()
-            standaloneStatus = "録音中"
+            standaloneStatus = "録音中 0:00"
             isRecording = true
+            let startedAt = ProcessInfo.processInfo.systemUptime
             recordingTimer = Task {
-                do {
-                    try await Task.sleep(for: .seconds(5))
-                    finishStandaloneRecording()
-                } catch {}
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { break }
+                    let elapsed = Int(ProcessInfo.processInfo.systemUptime - startedAt)
+                    standaloneStatus = String(format: "録音中 %d:%02d", elapsed / 60, elapsed % 60)
+                }
             }
         } catch {
             isStandaloneBusy = false

@@ -401,7 +401,7 @@ private struct ConversationTab: View {
                         .buttonStyle(.bordered)
                     }
 
-                    Text("最大5秒録音し、応答をiPhoneで再生します。PCとのUSB待ち受けを停止してから使えます。")
+                    Text("話したい長さだけ録音し、「録音を終えて送る」で送信します。PCとのUSB待ち受けを停止してから使えます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -472,6 +472,7 @@ private struct ConversationTab: View {
 
 private struct ModelsTab: View {
     enum Category: String, CaseIterable, Identifiable {
+        case presets = "おすすめ"
         case llm = "LLM"
         case asr = "ASR"
         case tts = "TTS"
@@ -482,7 +483,7 @@ private struct ModelsTab: View {
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
     @ObservedObject var fullDuplex: FullDuplexStore
-    @State private var selectedCategory: Category = .llm
+    @State private var selectedCategory: Category = .presets
     @State private var importingLLM = false
     @State private var importingVoice = false
     @AppStorage("llm.kvCacheQuantized") private var kvCacheQuantized = true
@@ -524,6 +525,8 @@ private struct ModelsTab: View {
             }
 
             switch selectedCategory {
+            case .presets:
+                presetSections
             case .llm:
                 llmSections
             case .asr:
@@ -541,6 +544,57 @@ private struct ModelsTab: View {
         }
         .fileImporter(isPresented: $importingVoice, allowedContentTypes: [.audio, .data]) { result in
             Task { await speechModels.importClonedVoice(result) }
+        }
+    }
+
+    @ViewBuilder
+    private var presetSections: some View {
+        Section {
+            if !probe.modelStatus.isEmpty {
+                Text(probe.modelStatus)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(RecommendedPreset.all) { preset in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(preset.title)
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        StatusBadge(text: preset.badge, color: .accentColor)
+                    }
+
+                    Text(preset.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Text(preset.summaryLine)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.primary.opacity(0.85))
+
+                    ModelMemoryBar(
+                        estimatedBytes: preset.estimatedMemoryBytes,
+                        limitBytes: memorySnapshot.processLimit,
+                        label: "構成メモリ目安"
+                    )
+
+                    Button {
+                        Task { await probe.applyPreset(preset) }
+                    } label: {
+                        Label("このプリセットを適用", systemImage: "wand.and.stars")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(probe.isPreparingModel || speechModels.isPreparing || fullDuplex.isDownloading)
+                }
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text("おすすめプリセット（ワンタップ導入）")
+        } footer: {
+            Text("未保存のモデルは自動でダウンロード・設定されます。個別に探したい場合は上の「LLM / ASR / TTS / Haru」タブから選べます。")
         }
     }
 
