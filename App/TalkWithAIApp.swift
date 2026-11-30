@@ -4,6 +4,33 @@ import Network
 import Speech
 import SwiftUI
 
+enum MemoryManagementMode: String, CaseIterable, Identifiable {
+    case auto
+    case sequential
+    case keepResident
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "自動（推奨）"
+        case .sequential: return "省メモリ（推論ごとに解放）"
+        case .keepResident: return "常駐（速度優先）"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .auto:
+            return "大型LLMと音声モデルを併用する時のみ推論ごとに一時解放してクラッシュを防ぎます。"
+        case .sequential:
+            return "ASR・LLM・TTSを順番にロード・解放します。メモリ4GBの端末や大型モデル向けです。"
+        case .keepResident:
+            return "全モデルをメモリに常駐させます。軽量モデルで最速応答になりますが、大型モデルでは落ちる場合があります。"
+        }
+    }
+}
+
 @main
 struct TalkWithAIApp: App {
     @StateObject private var probe = AudioProbe()
@@ -67,6 +94,52 @@ final class AudioProbe: ObservableObject {
 
     var hasSelectedLLMFile: Bool {
         installedModels.contains { $0.id == activeModelID }
+    }
+
+    var needsLLMLoad: Bool {
+        hasSelectedLLMFile && !isLLMLoaded
+    }
+
+    var hasAnyPendingModelLoad: Bool {
+        needsLLMLoad || speechModels.needsASRLoad || speechModels.needsTTSLoad
+    }
+
+    var shouldOffloadBetweenStages: Bool {
+        let raw = UserDefaults.standard.string(forKey: "memory.managementMode") ?? MemoryManagementMode.auto.rawValue
+        let mode = MemoryManagementMode(rawValue: raw) ?? .auto
+        switch mode {
+        case .sequential:
+            return true
+        case .keepResident:
+            return false
+        case .auto:
+            let hasHeavySpeech = speechModels.transcriptionModel != nil || !speechModels.synthesisEngine.isBuiltIn
+            guard hasHeavySpeech else { return false }
+            let llmSize = installedModels.first(where: { $0.id == (loadedModelID ?? activeModelID) })?.size
+                ?? installedModelSize ?? 0
+            let threshold = Int64(Double(ProcessInfo.processInfo.physicalMemory) * 0.22)
+            return llmSize >= threshold
+        }
+    }
+
+    func loadActiveLLM() async {
+        guard let model = installedModels.first(where: { $0.id == activeModelID }) else {
+            modelStatus = "モデルタブからLLMを選択してください"
+            return
+        }
+        await selectModel(model)
+    }
+
+    func loadAllPendingModels() async {
+        if speechModels.needsASRLoad {
+            await speechModels.loadActiveASR()
+        }
+        if needsLLMLoad {
+            await loadActiveLLM()
+        }
+        if speechModels.needsTTSLoad {
+            await speechModels.loadActiveTTS()
+        }
     }
 
     func downloadModel(_ model: HubModelFile) async {
@@ -395,11 +468,19 @@ final class AudioProbe: ObservableObject {
 
     private func generateTurn(_ audio: Data, report: (String) -> Void) async throws
         -> (text: String, response: String, wave: Data) {
+        let offload = shouldOffloadBetweenStages
         transcript = ""
         reply = ""
+        if offload, speechModels.transcriptionModel != nil {
+            await unloadModel()
+            speechModels.unloadTTS()
+        }
         report("音声を認識中")
         let system = systemPrompt()
         let text = try await recognizeTurn(audio)
+        if offload, speechModels.transcriptionModel != nil {
+            speechModels.unloadASR()
+        }
         try Task.checkCancellation()
         transcript = text
         report("応答を生成中")
@@ -407,8 +488,14 @@ final class AudioProbe: ObservableObject {
         await syncLoadedLLMState()
         try Task.checkCancellation()
         reply = response
+        if offload, !speechModels.synthesisEngine.isBuiltIn {
+            await unloadModel()
+        }
         report("応答音声を合成中")
         let wave = try await synthesizeTurn(response)
+        if offload, !speechModels.synthesisEngine.isBuiltIn {
+            speechModels.unloadTTS()
+        }
         try Task.checkCancellation()
         guard wave.count <= 4_000_000 else {
             throw ConversationError.message("合成音声が長すぎます")

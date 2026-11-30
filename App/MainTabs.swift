@@ -8,6 +8,12 @@ struct MainTabs: View {
     @ObservedObject var speechModels: SpeechModelStore
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("conversation.language") private var language = "ja"
+    @AppStorage("llm.kvCacheQuantized") private var kvCacheQuantized = true
+    @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.auto.rawValue
+
+    private var memoryMode: MemoryManagementMode {
+        MemoryManagementMode(rawValue: memoryModeRaw) ?? .auto
+    }
 
     var body: some View {
         TabView {
@@ -40,6 +46,21 @@ struct MainTabs: View {
                             Label("キャラクター設定", systemImage: "person.text.rectangle")
                         }
                     }
+                    Section("パフォーマンス・メモリ最適化") {
+                        Toggle("KVキャッシュ Q8_0 量子化", isOn: $kvCacheQuantized)
+                        Text("Metal Flash Attention と組み合わせて KV キャッシュのメモリ消費を約半分に抑えます（次回のLLMロードから反映）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Picker("モデル常駐・解放", selection: $memoryModeRaw) {
+                            ForEach(MemoryManagementMode.allCases) { mode in
+                                Text(mode.label).tag(mode.rawValue)
+                            }
+                        }
+                        Text(memoryMode.description)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Section("端末情報") {
                         LabeledContent(
                             "物理メモリ",
@@ -68,6 +89,11 @@ struct MainTabs: View {
 struct ActiveModelsSummaryCard: View {
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
+    var allowQuickLoad: Bool = false
+
+    private var isBusy: Bool {
+        probe.isPreparingModel || speechModels.isPreparing
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -76,7 +102,9 @@ struct ActiveModelsSummaryCard: View {
                 role: "ASR",
                 name: speechModels.activeASRDisplayName,
                 badgeText: asrBadge.text,
-                badgeColor: asrBadge.color
+                badgeColor: asrBadge.color,
+                canLoad: allowQuickLoad && speechModels.needsASRLoad,
+                onLoad: { Task { await speechModels.loadActiveASR() } }
             )
             Divider()
             modelRow(
@@ -85,7 +113,9 @@ struct ActiveModelsSummaryCard: View {
                 name: probe.activeLLMDisplayName,
                 detail: probe.loadedArchitecture,
                 badgeText: llmBadge.text,
-                badgeColor: llmBadge.color
+                badgeColor: llmBadge.color,
+                canLoad: allowQuickLoad && probe.needsLLMLoad,
+                onLoad: { Task { await probe.loadActiveLLM() } }
             )
             Divider()
             modelRow(
@@ -93,8 +123,37 @@ struct ActiveModelsSummaryCard: View {
                 role: "TTS",
                 name: speechModels.activeTTSDisplayName,
                 badgeText: ttsBadge.text,
-                badgeColor: ttsBadge.color
+                badgeColor: ttsBadge.color,
+                canLoad: allowQuickLoad && speechModels.needsTTSLoad,
+                onLoad: { Task { await speechModels.loadActiveTTS() } }
             )
+
+            if allowQuickLoad && probe.hasAnyPendingModelLoad {
+                Divider()
+                if probe.shouldOffloadBetweenStages {
+                    Label("大型モデル構成のため、会話時に省メモリ順で自動ロード・解放します。", systemImage: "memorychip")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    Task { await probe.loadAllPendingModels() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.down.to.line.circle.fill")
+                        }
+                        Text(isBusy ? "ロード中..." : "未ロードのモデルをすべてロード")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isBusy || probe.isStandaloneBusy)
+            }
         }
         .padding(.vertical, 4)
     }
@@ -129,7 +188,9 @@ struct ActiveModelsSummaryCard: View {
         name: String,
         detail: String? = nil,
         badgeText: String,
-        badgeColor: Color
+        badgeColor: Color,
+        canLoad: Bool,
+        onLoad: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
@@ -155,7 +216,17 @@ struct ActiveModelsSummaryCard: View {
 
             Spacer(minLength: 8)
 
-            StatusBadge(text: badgeText, color: badgeColor)
+            if canLoad {
+                Button(action: onLoad) {
+                    Label("ロード", systemImage: "play.fill")
+                        .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .disabled(isBusy || probe.isStandaloneBusy)
+            } else {
+                StatusBadge(text: badgeText, color: badgeColor)
+            }
         }
     }
 }
@@ -179,11 +250,29 @@ struct StatusBadge: View {
 private struct ConversationTab: View {
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
+    @AppStorage("conversation.language") private var language = "ja"
 
     var body: some View {
         List {
+            if let progress = probe.downloadProgress ?? speechModels.downloadProgress {
+                Section("モデル準備中") {
+                    DownloadStatusView(progress: progress)
+                }
+            }
+
             Section("現在のモデル構成") {
-                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels)
+                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
+            }
+
+            if language == "ja" && speechModels.isActiveASREnglishOnly {
+                Section {
+                    Label(
+                        "現在のASR（\(speechModels.activeASRDisplayName)）は英語専用モデルのため、日本語はローマ字や英語で認識されます。日本語には openai_whisper-tiny / small / large-v3_turbo などの多言語モデルまたは iPhone標準を選んでください。",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                }
             }
 
             if !probe.hasSelectedLLMFile && !probe.isLLMLoaded {
@@ -532,9 +621,14 @@ private struct ModelsTab: View {
                         }
                     }
                     HStack(spacing: 8) {
+                        StatusBadge(
+                            text: model.isEnglishOnly ? "英語専用" : "多言語対応",
+                            color: model.isEnglishOnly ? .orange : .teal
+                        )
                         Text(model.repository)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                         if model.size > 0 {
                             Text(modelBytes(model.size))
                                 .font(.caption)

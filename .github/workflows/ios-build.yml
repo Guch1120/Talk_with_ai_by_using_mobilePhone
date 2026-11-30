@@ -1,4 +1,4 @@
-name: iOS simulator build
+name: iOS device build
 
 on: workflow_dispatch
 
@@ -15,5 +15,5 @@ jobs:
       - run: xcodegen generate
       - run: >-
           xcodebuild -project TalkWithAI.xcodeproj -scheme TalkWithAI
-          -destination 'generic/platform=iOS Simulator'
+          -destination 'generic/platform=iOS'
           CODE_SIGNING_ALLOWED=NO build

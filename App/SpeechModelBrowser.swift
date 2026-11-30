@@ -224,6 +224,13 @@ private struct WhisperRepositoryDetailView: View {
                             }
                         }
 
+                        HStack(spacing: 6) {
+                            StatusBadge(
+                                text: variant.isEnglishOnly ? "英語専用" : "多言語対応",
+                                color: variant.isEnglishOnly ? .orange : .teal
+                            )
+                        }
+
                         Button {
                             Task { await models.prepare(variant) }
                         } label: {

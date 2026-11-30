@@ -3,15 +3,27 @@ import FluidAudio
 import Foundation
 import WhisperKit
 
+func isWhisperModelEnglishOnly(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower.contains("distil-whisper")
+        || lower.hasSuffix(".en")
+        || lower.contains(".en_")
+        || lower.contains(".en-")
+        || lower.contains("_en_")
+        || lower.contains("-en-")
+        || lower.contains("english")
+}
+
 struct WhisperVariant: Identifiable, Sendable, Equatable {
     let repository: String
     let folder: String
     var id: String { repository + "/" + folder }
+    var isEnglishOnly: Bool { isWhisperModelEnglishOnly(folder) }
 }
 
 struct InstalledWhisperModel: Identifiable, Sendable, Equatable {
     let id: String
-    let path: String
+    let relativePath: String
     let size: Int64
 
     var displayName: String {
@@ -22,6 +34,10 @@ struct InstalledWhisperModel: Identifiable, Sendable, Equatable {
         let parts = id.split(separator: "/")
         guard parts.count >= 2 else { return id }
         return parts.prefix(2).joined(separator: "/")
+    }
+
+    var isEnglishOnly: Bool {
+        isWhisperModelEnglishOnly(displayName)
     }
 }
 
@@ -81,23 +97,84 @@ final class SpeechModelStore: ObservableObject {
         synthesisEngine.rawValue
     }
 
+    var isActiveASREnglishOnly: Bool {
+        guard let transcriptionModel else { return false }
+        return isWhisperModelEnglishOnly(transcriptionModel)
+    }
+
+    var needsASRLoad: Bool {
+        transcriptionModel != nil && !isASRLoaded
+    }
+
+    var needsTTSLoad: Bool {
+        !synthesisEngine.isBuiltIn && !isTTSLoaded
+    }
+
+    /// Converts an absolute URL under `SpeechModels` into a container-independent relative path.
+    private static func toRelativePath(_ url: URL) -> String {
+        let rootPath = root.standardizedFileURL.path
+        let targetPath = url.standardizedFileURL.path
+        if targetPath.hasPrefix(rootPath + "/") {
+            return String(targetPath.dropFirst(rootPath.count + 1))
+        }
+        if let range = targetPath.range(of: "/SpeechModels/") {
+            return String(targetPath[range.upperBound...])
+        }
+        return targetPath
+    }
+
+    /// Resolves a stored relative path or migrates a legacy absolute sandbox path after app updates.
+    private static func resolveWhisperFolder(_ stored: String?, label: String? = nil) -> URL? {
+        let fm = FileManager.default
+        if let stored, !stored.isEmpty {
+            if !stored.hasPrefix("/") {
+                let candidate = root.appending(path: stored)
+                if fm.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+            } else {
+                if fm.fileExists(atPath: stored) {
+                    return URL(fileURLWithPath: stored)
+                }
+                if let range = stored.range(of: "/SpeechModels/") {
+                    let relative = String(stored[range.upperBound...])
+                    let migrated = root.appending(path: relative)
+                    if fm.fileExists(atPath: migrated.path) {
+                        return migrated
+                    }
+                }
+            }
+        }
+        if let label, !label.isEmpty {
+            let conventional = root.appending(path: "models/" + label)
+            if fm.fileExists(atPath: conventional.path) {
+                return conventional
+            }
+        }
+        return nil
+    }
+
     func refreshInstalled() {
         hasClonedVoice = FileManager.default.fileExists(atPath: Self.voiceFile.path)
 
         var map = (UserDefaults.standard.dictionary(forKey: Self.installedWhisperKey) as? [String: String]) ?? [:]
-        if let activeLabel = UserDefaults.standard.string(forKey: "asr.label"),
-           let activePath = UserDefaults.standard.string(forKey: "asr.path"),
-           map[activeLabel] == nil {
-            map[activeLabel] = activePath
+        if let activeLabel = UserDefaults.standard.string(forKey: "asr.label") {
+            let activeStored = UserDefaults.standard.string(forKey: "asr.path")
+            if let resolved = Self.resolveWhisperFolder(activeStored, label: activeLabel) {
+                let relative = Self.toRelativePath(resolved)
+                UserDefaults.standard.set(relative, forKey: "asr.path")
+                map[activeLabel] = relative
+            }
         }
 
         var validMap: [String: String] = [:]
         var models: [InstalledWhisperModel] = []
-        for (label, path) in map {
-            guard FileManager.default.fileExists(atPath: path) else { continue }
-            validMap[label] = path
-            let size = DirectoryDownloadMonitor.directorySize(at: URL(fileURLWithPath: path))
-            models.append(InstalledWhisperModel(id: label, path: path, size: size))
+        for (label, storedPath) in map {
+            guard let resolved = Self.resolveWhisperFolder(storedPath, label: label) else { continue }
+            let relative = Self.toRelativePath(resolved)
+            validMap[label] = relative
+            let size = DirectoryDownloadMonitor.directorySize(at: resolved)
+            models.append(InstalledWhisperModel(id: label, relativePath: relative, size: size))
         }
         UserDefaults.standard.set(validMap, forKey: Self.installedWhisperKey)
         installedWhisperModels = models.sorted {
@@ -127,8 +204,37 @@ final class SpeechModelStore: ObservableObject {
         status = "TTSモデルをメモリから解放しました"
     }
 
+    func loadActiveASR() async {
+        guard let label = transcriptionModel, !isASRLoaded else { return }
+        if let installed = installedWhisperModels.first(where: { $0.id == label }) {
+            await selectInstalledWhisper(installed)
+            return
+        }
+        let storedPath = UserDefaults.standard.string(forKey: "asr.path")
+        if let resolved = Self.resolveWhisperFolder(storedPath, label: label) {
+            let model = InstalledWhisperModel(
+                id: label,
+                relativePath: Self.toRelativePath(resolved),
+                size: DirectoryDownloadMonitor.directorySize(at: resolved)
+            )
+            await selectInstalledWhisper(model)
+        } else {
+            status = "WhisperKitモデルが見つかりません。モデルタブから再ダウンロードしてください。"
+        }
+    }
+
+    func loadActiveTTS() async {
+        guard !synthesisEngine.isBuiltIn, !isTTSLoaded else { return }
+        await prepareSynthesis(synthesisEngine)
+    }
+
     func selectInstalledWhisper(_ model: InstalledWhisperModel) async {
         guard !isPreparing else { return }
+        guard let folder = Self.resolveWhisperFolder(model.relativePath, label: model.id) else {
+            status = "\(model.displayName) のファイルが見つかりません。再ダウンロードしてください。"
+            refreshInstalled()
+            return
+        }
         isPreparing = true
         status = "\(model.displayName) をロード中"
         downloadProgress = ModelDownloadProgress(
@@ -145,13 +251,16 @@ final class SpeechModelStore: ObservableObject {
             refreshInstalled()
         }
         do {
-            let folder = URL(fileURLWithPath: model.path)
             let prepared = try await loadWhisper(folder)
             whisper = prepared
             isASRLoaded = true
             transcriptionModel = model.id
+            let relative = Self.toRelativePath(folder)
             UserDefaults.standard.set(model.id, forKey: "asr.label")
-            UserDefaults.standard.set(model.path, forKey: "asr.path")
+            UserDefaults.standard.set(relative, forKey: "asr.path")
+            var map = (UserDefaults.standard.dictionary(forKey: Self.installedWhisperKey) as? [String: String]) ?? [:]
+            map[model.id] = relative
+            UserDefaults.standard.set(map, forKey: Self.installedWhisperKey)
             status = "\(model.displayName) をロードしました"
         } catch {
             status = error.localizedDescription
@@ -162,7 +271,9 @@ final class SpeechModelStore: ObservableObject {
         if transcriptionModel == model.id {
             useAppleRecognition()
         }
-        try? FileManager.default.removeItem(atPath: model.path)
+        if let folder = Self.resolveWhisperFolder(model.relativePath, label: model.id) {
+            try? FileManager.default.removeItem(at: folder)
+        }
         var map = (UserDefaults.standard.dictionary(forKey: Self.installedWhisperKey) as? [String: String]) ?? [:]
         map.removeValue(forKey: model.id)
         UserDefaults.standard.set(map, forKey: Self.installedWhisperKey)
@@ -233,10 +344,11 @@ final class SpeechModelStore: ObservableObject {
             whisper = prepared
             isASRLoaded = true
             transcriptionModel = model.id
+            let relative = Self.toRelativePath(folder)
             UserDefaults.standard.set(model.id, forKey: "asr.label")
-            UserDefaults.standard.set(folder.path, forKey: "asr.path")
+            UserDefaults.standard.set(relative, forKey: "asr.path")
             var map = (UserDefaults.standard.dictionary(forKey: Self.installedWhisperKey) as? [String: String]) ?? [:]
-            map[model.id] = folder.path
+            map[model.id] = relative
             UserDefaults.standard.set(map, forKey: Self.installedWhisperKey)
             status = "\(model.folder) をロードしました"
         } catch {
@@ -399,12 +511,14 @@ final class SpeechModelStore: ObservableObject {
     }
 
     func recognize(_ pcm: Data) async throws -> String? {
-        guard transcriptionModel != nil else { return nil }
+        guard let label = transcriptionModel else { return nil }
         if whisper == nil {
-            guard let path = UserDefaults.standard.string(forKey: "asr.path") else {
-                throw ConversationError.message("WhisperKitモデルを再登録してください")
+            let storedPath = UserDefaults.standard.string(forKey: "asr.path")
+            guard let folder = Self.resolveWhisperFolder(storedPath, label: label) else {
+                throw ConversationError.message("WhisperKitモデルが見つかりません。モデルタブから再ダウンロードしてください")
             }
-            whisper = try await loadWhisper(URL(fileURLWithPath: path))
+            UserDefaults.standard.set(Self.toRelativePath(folder), forKey: "asr.path")
+            whisper = try await loadWhisper(folder)
             isASRLoaded = true
         }
         guard let whisper else { throw ConversationError.message("WhisperKitをロードできません") }
@@ -415,7 +529,13 @@ final class SpeechModelStore: ObservableObject {
             }
         }
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
-        let options = DecodingOptions(language: language, skipSpecialTokens: true, withoutTimestamps: true)
+        let options = DecodingOptions(
+            task: .transcribe,
+            language: language,
+            detectLanguage: false,
+            skipSpecialTokens: true,
+            withoutTimestamps: true
+        )
         let result: [TranscriptionResult] = try await whisper.transcribe(audioArray: input, decodeOptions: options)
         let text = result.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw ConversationError.message("音声を認識できませんでした") }

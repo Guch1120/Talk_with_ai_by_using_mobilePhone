@@ -238,13 +238,37 @@ private final class GGUFSession: @unchecked Sendable {
             )
         }
         let threads = Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)))
-        var options = llama_context_default_params()
-        options.n_ctx = UInt32(contextSize)
-        options.n_batch = UInt32(batchSize)
-        options.n_ubatch = UInt32(batchSize)
-        options.n_threads = threads
-        options.n_threads_batch = threads
-        guard let context = llama_init_from_model(model, options) else {
+        let preferQ8KV = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
+
+        func makeContext(quantizedKV: Bool) -> OpaquePointer? {
+            var options = llama_context_default_params()
+            options.n_ctx = UInt32(contextSize)
+            options.n_batch = UInt32(batchSize)
+            options.n_ubatch = UInt32(batchSize)
+            options.n_threads = threads
+            options.n_threads_batch = threads
+            options.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+            if quantizedKV {
+                options.type_k = GGML_TYPE_Q8_0
+                options.type_v = GGML_TYPE_Q8_0
+            }
+            return llama_init_from_model(model, options)
+        }
+
+        let createdContext: OpaquePointer?
+        if preferQ8KV {
+            if let quantized = makeContext(quantizedKV: true) {
+                createdContext = quantized
+            } else {
+                // Fall back to default F16 KV cache if a model architecture rejects Q8_0 KV.
+                LlamaLogCapture.reset()
+                createdContext = makeContext(quantizedKV: false)
+            }
+        } else {
+            createdContext = makeContext(quantizedKV: false)
+        }
+
+        guard let context = createdContext else {
             let detail = LlamaLogCapture.summary()
             llama_model_free(model)
             throw ConversationError.message(
