@@ -5,6 +5,7 @@ struct WhisperHubBrowser: View {
     @ObservedObject var models: SpeechModelStore
     @State private var query = "whisperkit"
     @State private var sortOrder: HubSortOrder = .downloads
+    @State private var languageFilter: ASRLanguageFilter = .all
     @State private var repositories: [HubRepository] = []
     @State private var manualRepository = "argmaxinc/whisperkit-coreml"
     @State private var loading = false
@@ -19,6 +20,13 @@ struct WhisperHubBrowser: View {
             }
 
             Section {
+                Picker("対応言語", selection: $languageFilter) {
+                    ForEach(ASRLanguageFilter.allCases) { filter in
+                        Text(filter.label).tag(filter)
+                    }
+                }
+                .pickerStyle(.segmented)
+
                 Picker("並び替え", selection: $sortOrder) {
                     ForEach(HubSortOrder.allCases) { order in
                         Text(order.label).tag(order)
@@ -87,6 +95,7 @@ struct WhisperHubBrowser: View {
         .autocorrectionDisabled()
         .onSubmit(of: .search) { Task { await searchRepositories() } }
         .onChange(of: sortOrder) { _, _ in Task { await searchRepositories() } }
+        .onChange(of: languageFilter) { _, _ in Task { await searchRepositories() } }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("検索") { Task { await searchRepositories() } }
@@ -105,7 +114,11 @@ struct WhisperHubBrowser: View {
         message = nil
         defer { loading = false }
         do {
-            repositories = try await HuggingFaceCatalog.whisperRepositories(query, sort: sortOrder)
+            repositories = try await HuggingFaceCatalog.whisperRepositories(
+                query,
+                sort: sortOrder,
+                languageFilter: languageFilter
+            )
             if repositories.isEmpty {
                 message = "公開ASRリポジトリが見つかりません"
             }
@@ -124,9 +137,18 @@ private struct WhisperRepositoryDetailView: View {
         var id: String { rawValue }
     }
 
+    enum VariantLanguageFilter: String, CaseIterable, Identifiable {
+        case multilingual = "多言語（日本語OK）"
+        case englishOnly = "英語専用"
+        case all = "すべて"
+        var id: String { rawValue }
+    }
+
     let repository: HubRepository
     @ObservedObject var models: SpeechModelStore
+    @AppStorage("conversation.language") private var conversationLanguage = "ja"
     @State private var selectedTab: Tab = .variants
+    @State private var variantLanguageFilter: VariantLanguageFilter = .multilingual
     @State private var variants: [WhisperVariant] = []
     @State private var filterText = ""
     @State private var loading = false
@@ -136,8 +158,16 @@ private struct WhisperRepositoryDetailView: View {
     @State private var readmeError: String?
 
     private var filteredVariants: [WhisperVariant] {
-        guard !filterText.isEmpty else { return variants }
-        return variants.filter { $0.folder.localizedCaseInsensitiveContains(filterText) }
+        variants.filter { variant in
+            let matchesLanguage: Bool
+            switch variantLanguageFilter {
+            case .multilingual: matchesLanguage = !variant.isEnglishOnly
+            case .englishOnly: matchesLanguage = variant.isEnglishOnly
+            case .all: matchesLanguage = true
+            }
+            let matchesQuery = filterText.isEmpty || variant.folder.localizedCaseInsensitiveContains(filterText)
+            return matchesLanguage && matchesQuery
+        }
     }
 
     var body: some View {
@@ -171,6 +201,9 @@ private struct WhisperRepositoryDetailView: View {
             }
         }
         .task {
+            if conversationLanguage != "ja" {
+                variantLanguageFilter = .all
+            }
             await loadVariants()
         }
         .onChange(of: selectedTab) { _, tab in
@@ -198,6 +231,13 @@ private struct WhisperRepositoryDetailView: View {
 
             Section("WhisperKit バリアント") {
                 if !variants.isEmpty {
+                    Picker("対応言語", selection: $variantLanguageFilter) {
+                        ForEach(VariantLanguageFilter.allCases) { filter in
+                            Text(filter.rawValue).tag(filter)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
                     TextField("バリアント名で絞り込み（例: tiny, small, turbo）", text: $filterText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()

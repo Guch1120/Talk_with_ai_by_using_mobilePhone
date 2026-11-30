@@ -51,6 +51,30 @@ enum LLMTaskFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum ASRLanguageFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case japanese
+    case english
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "すべて"
+        case .japanese: return "日本語対応"
+        case .english: return "英語"
+        }
+    }
+
+    var filterTag: String? {
+        switch self {
+        case .all: return nil
+        case .japanese: return "ja"
+        case .english: return "en"
+        }
+    }
+}
+
 struct HubRepository: Decodable, Identifiable, Sendable, Equatable {
     let id: String
     let downloads: Int
@@ -185,16 +209,21 @@ enum HuggingFaceCatalog {
 
     static func whisperRepositories(
         _ query: String,
-        sort: HubSortOrder = .downloads
+        sort: HubSortOrder = .downloads,
+        languageFilter: ASRLanguageFilter = .all
     ) async throws -> [HubRepository] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let models: [HubRepository] = try await read("/api/models", items: [
+        var items: [URLQueryItem] = [
             .init(name: "search", value: trimmed.isEmpty ? "whisperkit" : trimmed),
             .init(name: "pipeline_tag", value: "automatic-speech-recognition"),
             .init(name: "sort", value: sort.apiValue),
             .init(name: "direction", value: "-1"),
             .init(name: "limit", value: "30")
-        ])
+        ]
+        if let tag = languageFilter.filterTag {
+            items.append(.init(name: "filter", value: tag))
+        }
+        let models: [HubRepository] = try await read("/api/models", items: items)
         return models.filter { $0.gated != .restricted && validRepository($0.id) }
     }
 
