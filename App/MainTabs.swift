@@ -16,6 +16,19 @@ struct MainTabs: View {
         MemoryManagementMode.resolve(memoryModeRaw)
     }
 
+    private var activeLoadingOverlay: (title: String, detail: String?)? {
+        if let title = probe.loadingOverlayTitle {
+            return (title, probe.loadingOverlayDetail)
+        }
+        if let title = speechModels.loadingOverlayTitle {
+            return (title, speechModels.loadingOverlayDetail)
+        }
+        if fullDuplex.conversation.status == .loading {
+            return ("Haru-4B をロード中", fullDuplex.installedLabel ?? fullDuplex.selectedEngine.label)
+        }
+        return nil
+    }
+
     var body: some View {
         TabView {
             NavigationStack {
@@ -64,10 +77,21 @@ struct MainTabs: View {
                             .foregroundStyle(.secondary)
                     }
                     Section("端末情報") {
+                        let mem = DeviceMemorySnapshot.capture()
                         LabeledContent(
                             "物理メモリ",
-                            value: modelBytes(Int64(ProcessInfo.processInfo.physicalMemory))
+                            value: modelBytes(mem.physicalMemory)
                         )
+                        LabeledContent(
+                            "アプリ実使用メモリ",
+                            value: modelBytes(mem.appFootprint)
+                        )
+                        if mem.availableBudget > 0 {
+                            LabeledContent(
+                                "残り利用可能メモリ",
+                                value: modelBytes(mem.availableBudget)
+                            )
+                        }
                         LabeledContent(
                             "空きストレージ",
                             value: probe.freeStorage.map(modelBytes) ?? "取得できません"
@@ -83,6 +107,57 @@ struct MainTabs: View {
             probe.refreshSpeechAuthorization()
             probe.refreshStorage()
         }
+        .overlay {
+            if let loading = activeLoadingOverlay {
+                ModelLoadingOverlay(title: loading.title, detail: loading.detail)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: activeLoadingOverlay?.title)
+    }
+}
+
+private struct ModelLoadingOverlay: View {
+    let title: String
+    let detail: String?
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.38)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+
+            VStack(spacing: 14) {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.accentColor)
+
+                Text(title)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                }
+
+                Text("メモリにロードしています。\n完了までそのままお待ちください。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 24)
+            .frame(maxWidth: 300)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .shadow(color: .black.opacity(0.25), radius: 20, y: 8)
+            .padding(24)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isModal)
     }
 }
 
@@ -351,6 +426,7 @@ private struct ConversationTab: View {
     @AppStorage("conversation.mode") private var modeRaw = Mode.pipeline.rawValue
     @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
     @AppStorage("conversation.directAudioInput") private var directAudioInput = false
+    @State private var showModeGuide = false
 
     private var selectedMode: Mode {
         Mode(rawValue: modeRaw) ?? .pipeline
@@ -389,49 +465,10 @@ private struct ConversationTab: View {
                 }
             }
 
-            Section("現在のモデル構成") {
-                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
-                CombinedMemoryBarView(
-                    asrBytes: probe.estimatedASRBytes,
-                    llmBytes: probe.estimatedLLMBytes,
-                    ttsBytes: probe.estimatedTTSBytes,
-                    snapshot: DeviceMemorySnapshot.capture(),
-                    isSequentialOffload: probe.shouldOffloadBetweenStages
-                )
-                ConversationBudgetView(budget: probe.conversationBudget)
-            }
-
-            Section("実行モード") {
-                Picker("実行モード", selection: $memoryModeRaw) {
-                    ForEach(MemoryManagementMode.allCases) { mode in
-                        Text(mode.label).tag(mode.rawValue)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .disabled(probe.isStandaloneBusy)
-
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: memoryMode == .fastResponse ? "bolt.fill" : "brain.head.profile")
-                        .foregroundStyle(memoryMode == .fastResponse ? .green : .purple)
-                        .padding(.top, 2)
-                    Text(memoryMode.description)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                if probe.loadedLLMSupportsAudio || probe.activeProjectorID != nil {
-                    Toggle("LLMへ直接音声入力（ASRをスキップ）", isOn: $directAudioInput)
-                        .disabled(probe.isStandaloneBusy)
-                    Text("Gemma 4 などの音声対応 mmproj を使って ASR を通さずに直接応答します（最大30秒）。ON/OFF で精度とメモリ消費を比較できます。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if language == "ja" && speechModels.isActiveASREnglishOnly {
+            if language == "ja" && !probe.useDirectAudioInput && speechModels.isActiveASREnglishOnly {
                 Section {
                     Label(
-                        "現在のASR（\(speechModels.activeASRDisplayName)）は英語専用モデルのため、日本語はローマ字や英語で認識されます。日本語には openai_whisper-tiny / small / large-v3_turbo などの多言語モデルまたは iPhone標準を選んでください。",
+                        "現在のASR（\(speechModels.activeASRDisplayName)）は英語専用モデルのため、日本語はローマ字や英語で認識されます。日本語には多言語モデルまたは iPhone標準を選んでください。",
                         systemImage: "exclamationmark.triangle.fill"
                     )
                     .font(.footnote)
@@ -441,18 +478,18 @@ private struct ConversationTab: View {
 
             if !probe.hasSelectedLLMFile && !probe.isLLMLoaded {
                 Section {
-                    Label("「モデル」タブでLLM（GGUF）をダウンロードまたはロードしてください。", systemImage: "exclamationmark.triangle.fill")
+                    Label("「モデル」タブの「おすすめ」または「LLM」からモデルを準備してください。", systemImage: "exclamationmark.triangle.fill")
                         .font(.footnote)
                         .foregroundStyle(.orange)
                 }
             }
 
-            if speechModels.transcriptionModel == nil && probe.speechAuthorization != .authorized {
+            if !probe.useDirectAudioInput && speechModels.transcriptionModel == nil && probe.speechAuthorization != .authorized {
                 SpeechPermissionSection(probe: probe)
             }
 
             Section("iPhone単体で話す") {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Circle()
                             .fill(probe.isRecording ? Color.red : (probe.isStandaloneBusy ? Color.orange : Color.secondary.opacity(0.4)))
@@ -460,6 +497,10 @@ private struct ConversationTab: View {
                         Text(probe.standaloneStatus)
                             .font(.subheadline.weight(.medium))
                         Spacer()
+                        StatusBadge(
+                            text: memoryMode.shortBadge,
+                            color: memoryMode == .fastResponse ? .green : .purple
+                        )
                     }
 
                     Button {
@@ -488,35 +529,21 @@ private struct ConversationTab: View {
                         .buttonStyle(.bordered)
                     }
 
-                    Text("話したい長さだけ録音し、「録音を終えて送る」で送信します。PCとのUSB待ち受けを停止してから使えます。")
+                    Text("話したい長さだけ録音し、「録音を終えて送る」で送信します。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.vertical, 4)
-            }
-
-            Section("PCとのUSB会話") {
-                HStack {
-                    Circle()
-                        .fill(probe.isRunning ? Color.green : Color.secondary.opacity(0.4))
-                        .frame(width: 10, height: 10)
-                    Text(probe.status)
-                        .font(.subheadline)
-                    Spacer()
-                    ConnectionButton(probe: probe)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
+                .padding(.vertical, 2)
             }
 
             if !probe.history.isEmpty || !probe.transcript.isEmpty || !probe.reply.isEmpty {
-                Section {
+                Section("会話ログ") {
                     ForEach(probe.history) { turn in
                         VStack(alignment: .leading, spacing: 8) {
                             chatBubble(role: "あなた", text: turn.user, isUser: true)
                             chatBubble(role: "AI", text: turn.assistant, isUser: false)
                         }
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 2)
                     }
 
                     if !probe.transcript.isEmpty, probe.history.last?.user != probe.transcript {
@@ -531,8 +558,64 @@ private struct ConversationTab: View {
                     } label: {
                         Label("会話履歴をリセット", systemImage: "trash")
                     }
-                } header: {
-                    Text("会話ログ")
+                }
+            }
+
+            Section("現在のモデル構成") {
+                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
+            }
+
+            Section("メモリ・実行モード") {
+                CombinedMemoryBarView(
+                    asrBytes: probe.estimatedASRBytes,
+                    llmBytes: probe.estimatedLLMBytes,
+                    ttsBytes: probe.estimatedTTSBytes,
+                    snapshot: DeviceMemorySnapshot.capture(),
+                    isSequentialOffload: probe.shouldOffloadBetweenStages
+                )
+                ConversationBudgetView(budget: probe.conversationBudget)
+
+                Picker("実行モード", selection: $memoryModeRaw) {
+                    ForEach(MemoryManagementMode.allCases) { mode in
+                        Text(mode.label).tag(mode.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(probe.isStandaloneBusy)
+
+                DisclosureGroup("モードの解説", isExpanded: $showModeGuide) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: memoryMode == .fastResponse ? "bolt.fill" : "brain.head.profile")
+                            .foregroundStyle(memoryMode == .fastResponse ? .green : .purple)
+                            .padding(.top, 2)
+                        Text(memoryMode.description)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .font(.caption.weight(.medium))
+
+                if probe.loadedLLMSupportsAudio || probe.activeProjectorID != nil {
+                    Toggle("LLMへ直接音声入力（ASRをスキップ）", isOn: $directAudioInput)
+                        .disabled(probe.isStandaloneBusy)
+                    Text("音声対応 mmproj を使って ASR なしで直接応答します（最大30秒）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("PCとのUSB会話") {
+                HStack {
+                    Circle()
+                        .fill(probe.isRunning ? Color.green : Color.secondary.opacity(0.4))
+                        .frame(width: 10, height: 10)
+                    Text(probe.status)
+                        .font(.subheadline)
+                    Spacer()
+                    ConnectionButton(probe: probe)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
             }
     }
@@ -588,7 +671,6 @@ private struct ModelsTab: View {
             }
 
             Section {
-                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels)
                 CombinedMemoryBarView(
                     asrBytes: probe.estimatedASRBytes,
                     llmBytes: probe.estimatedLLMBytes,
@@ -596,10 +678,14 @@ private struct ModelsTab: View {
                     snapshot: memorySnapshot,
                     isSequentialOffload: probe.shouldOffloadBetweenStages
                 )
-                LabeledContent("端末の空き容量", value: probe.freeStorage.map(modelBytes) ?? "取得できません")
+                DisclosureGroup("現在のモデル構成を確認・操作") {
+                    ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
+                }
+                .font(.subheadline.weight(.medium))
+                LabeledContent("端末の空きストレージ", value: probe.freeStorage.map(modelBytes) ?? "取得できません")
                     .font(.footnote)
             } header: {
-                Text("ロード状況・メモリ")
+                Text("メモリ・構成サマリー")
             }
 
             Section {
@@ -837,30 +923,6 @@ private struct ModelsTab: View {
             } label: {
                 Label("Hugging Faceでモデルを検索", systemImage: "magnifyingglass")
             }
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("おすすめスターター")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(modelBytes(HubModelFile.starter.size))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Text(HubModelFile.starter.name)
-                    .font(.subheadline.weight(.medium))
-                Button {
-                    Task { await probe.downloadModel(.starter) }
-                } label: {
-                    Label("ダウンロード", systemImage: "arrow.down.circle.fill")
-                        .font(.subheadline.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(probe.isPreparingModel)
-            }
-            .padding(.vertical, 4)
 
             Button {
                 importingLLM = true

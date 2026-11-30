@@ -70,6 +70,8 @@ final class SpeechModelStore: ObservableObject {
     @Published private(set) var downloadProgress: ModelDownloadProgress?
     @Published private(set) var status = ""
     @Published private(set) var isPreparing = false
+    @Published private(set) var loadingOverlayTitle: String?
+    @Published private(set) var loadingOverlayDetail: String?
     @Published private(set) var isASRLoaded = false
     @Published private(set) var isTTSLoaded = false
     @Published private(set) var installedWhisperModels: [InstalledWhisperModel] = []
@@ -236,6 +238,8 @@ final class SpeechModelStore: ObservableObject {
             return
         }
         isPreparing = true
+        loadingOverlayTitle = "ASRモデルをロード中"
+        loadingOverlayDetail = model.displayName
         status = "\(model.displayName) をロード中"
         downloadProgress = ModelDownloadProgress(
             title: model.displayName,
@@ -246,6 +250,8 @@ final class SpeechModelStore: ObservableObject {
             bytesPerSecond: nil
         )
         defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
             isPreparing = false
             downloadProgress = nil
             refreshInstalled()
@@ -294,6 +300,8 @@ final class SpeechModelStore: ObservableObject {
             bytesPerSecond: nil
         )
         defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
             isPreparing = false
             downloadProgress = nil
             refreshInstalled()
@@ -331,6 +339,8 @@ final class SpeechModelStore: ObservableObject {
             }
             monitor.stop()
 
+            loadingOverlayTitle = "ASRモデルをロード中"
+            loadingOverlayDetail = model.folder
             status = "\(model.folder) をメモリにロード中"
             downloadProgress = ModelDownloadProgress(
                 title: model.folder,
@@ -368,6 +378,8 @@ final class SpeechModelStore: ObservableObject {
             return
         }
         isPreparing = true
+        loadingOverlayTitle = "TTSモデルを準備中"
+        loadingOverlayDetail = engine.rawValue
         status = "\(engine.rawValue) を取得・ロード中"
         downloadProgress = ModelDownloadProgress(
             title: engine.rawValue,
@@ -387,12 +399,17 @@ final class SpeechModelStore: ObservableObject {
             Task { @MainActor in
                 guard let self, self.isPreparing else { return }
                 if progress.received > 0 {
+                    // Hide full-screen blocking overlay while actively downloading over the network.
+                    self.loadingOverlayTitle = nil
+                    self.loadingOverlayDetail = nil
                     self.downloadProgress = progress
                 }
             }
         }
         defer {
             monitor.stop()
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
             isPreparing = false
             downloadProgress = nil
             refreshInstalled()
@@ -412,6 +429,8 @@ final class SpeechModelStore: ObservableObject {
             let manager = newKokoro(engine)
             try await manager.initialize()
             monitor.stop()
+            loadingOverlayTitle = "TTSモデルをロード中"
+            loadingOverlayDetail = "\(engine.rawValue)（ウォームアップ中）"
             downloadProgress = ModelDownloadProgress(
                 title: engine.rawValue,
                 phase: "音声モデルをウォームアップ中",
@@ -453,12 +472,17 @@ final class SpeechModelStore: ObservableObject {
             Task { @MainActor in
                 guard let self, self.isPreparing else { return }
                 if progress.received > 0 {
+                    // Hide full-screen blocking overlay while actively downloading over the network.
+                    self.loadingOverlayTitle = nil
+                    self.loadingOverlayDetail = nil
                     self.downloadProgress = progress
                 }
             }
         }
         defer {
             monitor.stop()
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
             isPreparing = false
             downloadProgress = nil
             refreshInstalled()

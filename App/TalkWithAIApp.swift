@@ -72,6 +72,8 @@ final class AudioProbe: ObservableObject {
         atPath: LocalLanguageModel.modelURL.path
     ) ? "GGUFモデルを登録済み" : "GGUFモデルが未登録"
     @Published private(set) var isPreparingModel = false
+    @Published private(set) var loadingOverlayTitle: String?
+    @Published private(set) var loadingOverlayDetail: String?
     @Published private(set) var installedModels: [InstalledLLM] = []
     @Published private(set) var installedProjectors: [InstalledLLM] = []
     @Published private(set) var activeModelID = LocalLanguageModel.modelURL.lastPathComponent
@@ -347,7 +349,11 @@ final class AudioProbe: ObservableObject {
     func importModel(_ result: Result<URL, Error>) async {
         guard !isPreparingModel else { return }
         isPreparingModel = true
+        loadingOverlayTitle = "GGUFモデルを取り込み中"
+        loadingOverlayDetail = "ファイルを検証して保存しています"
         defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
             isPreparingModel = false
             refreshStorage()
         }
@@ -363,7 +369,11 @@ final class AudioProbe: ObservableObject {
     func selectModel(_ model: InstalledLLM) async {
         guard !isPreparingModel else { return }
         isPreparingModel = true
+        loadingOverlayTitle = "LLMをロード中"
+        loadingOverlayDetail = model.name
         defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
             isPreparingModel = false
             refreshStorage()
         }
