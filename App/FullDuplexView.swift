@@ -6,6 +6,7 @@ struct FullDuplexSectionView: View {
     @ObservedObject var store: FullDuplexStore
     @ObservedObject var probe: AudioProbe
     @State private var importingVoice = false
+    @State private var importingGGUF = false
 
     private var memorySnapshot: DeviceMemorySnapshot {
         DeviceMemorySnapshot.capture()
@@ -117,10 +118,19 @@ struct FullDuplexSectionView: View {
                     }
 
                     ModelMemoryBar(
-                        estimatedBytes: ModelMemoryEstimator.haruMemoryBytes(),
+                        estimatedBytes: store.requiredMemoryBytes,
                         limitBytes: memorySnapshot.processLimit,
-                        label: "Haru-4B 推定メモリ"
+                        label: "Haru-4B 必要メモリ目安"
                     )
+
+                    if memorySnapshot.availableBudget > 0 && memorySnapshot.availableBudget < store.requiredMemoryBytes {
+                        Label(
+                            "現在の空きメモリ（約 \(modelBytes(memorySnapshot.availableBudget))）が必要量（約 \(modelBytes(store.requiredMemoryBytes))）を下回っています。他のアプリをすべて閉じ、下の「省メモリ版 Q4_K (約4.5GB)」をお試しください。",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
 
                     Text("話しながら割り込みできる音声対音声（Full-Duplex）モデルです。開始時に通常のASR/LLM/TTSメモリを自動解放します。キャラクター設定の指示も反映されます。")
                         .font(.caption)
@@ -151,6 +161,9 @@ struct FullDuplexSectionView: View {
                 .disabled(store.isActiveSession)
 
                 if store.isModelInstalled {
+                    if let label = store.installedLabel {
+                        LabeledContent("保存済みモデル", value: label)
+                    }
                     if let bytes = store.installedBytes {
                         LabeledContent("保存サイズ", value: modelBytes(bytes))
                     }
@@ -161,16 +174,35 @@ struct FullDuplexSectionView: View {
                     }
                     .disabled(store.isActiveSession || store.isDownloading)
                 } else {
-                    LabeledContent("初回通信量目安", value: modelBytes(Int64(store.selectedEngine.downloadBytes)))
+                    if store.selectedEngine == .speechCpp {
+                        Button {
+                            store.downloadLightQ4GGUF()
+                        } label: {
+                            Label("省メモリ版 Haru-4B Q4_K をダウンロード（約4.5GB・8GB端末向け）", systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.isActiveSession || store.isDownloading)
+                    }
+
+                    LabeledContent("標準版の通信量目安", value: modelBytes(Int64(store.selectedEngine.downloadBytes)))
                     Button {
                         store.startDownload()
                     } label: {
                         Label(
-                            store.canResumeDownload ? "ダウンロードを再開" : "Haru-4B をダウンロード",
-                            systemImage: "arrow.down.circle.fill"
+                            store.canResumeDownload ? "標準版ダウンロードを再開" : "標準版 Haru-4B をダウンロード",
+                            systemImage: "arrow.down.circle"
                         )
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+                    .disabled(store.isActiveSession || store.isDownloading)
+                }
+
+                if store.selectedEngine == .speechCpp {
+                    Button {
+                        importingGGUF = true
+                    } label: {
+                        Label("任意の Haru GGUF ファイルを読み込む", systemImage: "folder")
+                    }
                     .disabled(store.isActiveSession || store.isDownloading)
                 }
             }
@@ -180,6 +212,9 @@ struct FullDuplexSectionView: View {
         }
         .fileImporter(isPresented: $importingVoice, allowedContentTypes: [.audio]) { result in
             store.importReferenceVoice(result)
+        }
+        .fileImporter(isPresented: $importingGGUF, allowedContentTypes: [.data]) { result in
+            store.importCustomGGUF(result)
         }
     }
 

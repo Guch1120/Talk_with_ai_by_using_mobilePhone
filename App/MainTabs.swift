@@ -106,7 +106,9 @@ struct ActiveModelsSummaryCard: View {
                 badgeText: asrBadge.text,
                 badgeColor: asrBadge.color,
                 canLoad: allowQuickLoad && !probe.useDirectAudioInput && speechModels.needsASRLoad,
-                onLoad: { Task { await speechModels.loadActiveASR() } }
+                canUnload: allowQuickLoad && speechModels.isASRLoaded,
+                onLoad: { Task { await speechModels.loadActiveASR() } },
+                onUnload: { speechModels.unloadASR() }
             )
             Divider()
             modelRow(
@@ -117,7 +119,9 @@ struct ActiveModelsSummaryCard: View {
                 badgeText: llmBadge.text,
                 badgeColor: llmBadge.color,
                 canLoad: allowQuickLoad && probe.needsLLMLoad,
-                onLoad: { Task { await probe.loadActiveLLM() } }
+                canUnload: allowQuickLoad && probe.isLLMLoaded,
+                onLoad: { Task { await probe.loadActiveLLM() } },
+                onUnload: { Task { await probe.unloadModel() } }
             )
             Divider()
             modelRow(
@@ -127,34 +131,53 @@ struct ActiveModelsSummaryCard: View {
                 badgeText: ttsBadge.text,
                 badgeColor: ttsBadge.color,
                 canLoad: allowQuickLoad && speechModels.needsTTSLoad,
-                onLoad: { Task { await speechModels.loadActiveTTS() } }
+                canUnload: allowQuickLoad && speechModels.isTTSLoaded,
+                onLoad: { Task { await speechModels.loadActiveTTS() } },
+                onUnload: { speechModels.unloadTTS() }
             )
 
-            if allowQuickLoad && probe.hasAnyPendingModelLoad {
+            if allowQuickLoad && (probe.hasAnyPendingModelLoad || probe.hasAnyLoadedModel) {
                 Divider()
                 if probe.shouldOffloadBetweenStages {
                     Label("高知能モード中：推論ごとにASR→LLM→TTSを順番にロード・解放します。", systemImage: "brain.head.profile")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Button {
-                    Task { await probe.loadAllPendingModels() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isBusy {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.down.to.line.circle.fill")
+                HStack(spacing: 8) {
+                    if probe.hasAnyPendingModelLoad {
+                        Button {
+                            Task { await probe.loadAllPendingModels() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isBusy {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.down.to.line.circle.fill")
+                                }
+                                Text(isBusy ? "ロード中..." : "すべてロード")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity)
                         }
-                        Text(isBusy ? "ロード中..." : "未ロードのモデルをすべてロード")
-                            .font(.subheadline.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isBusy || probe.isStandaloneBusy)
                     }
-                    .frame(maxWidth: .infinity)
+
+                    if probe.hasAnyLoadedModel {
+                        Button(role: .destructive) {
+                            Task { await probe.unloadAllForFullDuplex() }
+                        } label: {
+                            Label("すべて解放", systemImage: "eject.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isBusy || probe.isStandaloneBusy)
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isBusy || probe.isStandaloneBusy)
             }
         }
         .padding(.vertical, 4)
@@ -208,7 +231,9 @@ struct ActiveModelsSummaryCard: View {
         badgeText: String,
         badgeColor: Color,
         canLoad: Bool,
-        onLoad: @escaping () -> Void
+        canUnload: Bool,
+        onLoad: @escaping () -> Void,
+        onUnload: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
@@ -242,6 +267,18 @@ struct ActiveModelsSummaryCard: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
                 .disabled(isBusy || probe.isStandaloneBusy)
+            } else if canUnload {
+                HStack(spacing: 6) {
+                    StatusBadge(text: badgeText, color: badgeColor)
+                    Button(role: .destructive, action: onUnload) {
+                        Image(systemName: "eject.fill")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(isBusy || probe.isStandaloneBusy)
+                    .accessibilityLabel("\(role)を解放")
+                }
             } else {
                 StatusBadge(text: badgeText, color: badgeColor)
             }

@@ -122,6 +122,10 @@ final class AudioProbe: ObservableObject {
         needsLLMLoad || speechModels.needsASRLoad || speechModels.needsTTSLoad
     }
 
+    var hasAnyLoadedModel: Bool {
+        isLLMLoaded || speechModels.isASRLoaded || speechModels.isTTSLoaded
+    }
+
     var currentMemoryMode: MemoryManagementMode {
         MemoryManagementMode.resolve(UserDefaults.standard.string(forKey: "memory.managementMode"))
     }

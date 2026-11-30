@@ -53,12 +53,15 @@ final class FullDuplexStore: ObservableObject {
 
     @Published private(set) var isModelInstalled = false
     @Published private(set) var installedBytes: Int64?
+    @Published private(set) var installedLabel: String?
     @Published private(set) var canResumeDownload = false
     @Published private(set) var hasCustomVoice = false
     @Published private(set) var isDownloading = false
     @Published private(set) var downloadProgress: ModelDownloadProgress?
     @Published private(set) var message: String?
 
+    private static let customGGUFDirectory = URL.applicationSupportDirectory.appending(path: "HaruCustomGGUF", directoryHint: .isDirectory)
+    private static let customGGUFKey = "haru.customGGUFFile"
     private var downloadTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -88,24 +91,45 @@ final class FullDuplexStore: ObservableObject {
         conversation.status != .idle
     }
 
+    private var customGGUFURL: URL? {
+        guard let name = UserDefaults.standard.string(forKey: Self.customGGUFKey), !name.isEmpty else { return nil }
+        let url = Self.customGGUFDirectory.appending(path: name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    var requiredMemoryBytes: Int64 {
+        let weight = installedBytes ?? (selectedEngine == .mlx ? 5_500_000_000 : 4_520_000_000)
+        return weight + 560 * 1_048_576
+    }
+
     func refreshModelState() {
-        let installedURL = selectedEngine.downloadedModelURL
-        let sharedURL = selectedEngine.sharedModelURL
-        if let bytes = try? selectedEngine.modelBytes(at: installedURL), bytes > 0 {
+        if selectedEngine == .speechCpp, let customURL = customGGUFURL,
+           let bytes = try? selectedEngine.modelBytes(at: customURL), bytes > 0 {
             isModelInstalled = true
             installedBytes = Int64(bytes)
-        } else if let bytes = try? selectedEngine.modelBytes(at: sharedURL), bytes > 0 {
+            installedLabel = customURL.lastPathComponent
+        } else if let bytes = try? selectedEngine.modelBytes(at: selectedEngine.downloadedModelURL), bytes > 0 {
             isModelInstalled = true
             installedBytes = Int64(bytes)
+            installedLabel = selectedEngine == .mlx ? "Haru-JA (MLX)" : "Haru-4B-Q6_K.gguf"
+        } else if let bytes = try? selectedEngine.modelBytes(at: selectedEngine.sharedModelURL), bytes > 0 {
+            isModelInstalled = true
+            installedBytes = Int64(bytes)
+            installedLabel = selectedEngine.sharedModelURL.lastPathComponent
         } else {
             isModelInstalled = false
             installedBytes = nil
+            installedLabel = nil
         }
         canResumeDownload = selectedEngine.canResumeDownload
         hasCustomVoice = FileManager.default.fileExists(atPath: HaruVoicePreset.customReferenceURL.path)
     }
 
     private func resolvedModelURL() -> URL? {
+        if selectedEngine == .speechCpp, let customURL = customGGUFURL,
+           (try? selectedEngine.modelBytes(at: customURL)) != nil {
+            return customURL
+        }
         let installedURL = selectedEngine.downloadedModelURL
         if (try? selectedEngine.modelBytes(at: installedURL)) != nil {
             return installedURL
@@ -115,6 +139,91 @@ final class FullDuplexStore: ObservableObject {
             return sharedURL
         }
         return nil
+    }
+
+    /// Downloads the lighter Q4_K GGUF (~4.5 GB) from sakasegawa/Haru-4B-GGUF for 8 GB iPhones.
+    func downloadLightQ4GGUF() {
+        guard !isDownloading, conversation.status == .idle else { return }
+        selectedEngine = .speechCpp
+        isDownloading = true
+        message = nil
+        downloadProgress = ModelDownloadProgress(
+            title: "Haru-4B-Q4_K.gguf（省メモリ版）",
+            phase: "Hugging Faceからファイル情報を取得中",
+            received: 0,
+            total: nil,
+            fractionOverride: 0,
+            bytesPerSecond: nil
+        )
+
+        downloadTask = Task { [weak self] in
+            defer {
+                Task { @MainActor in
+                    self?.isDownloading = false
+                    self?.downloadProgress = nil
+                    self?.downloadTask = nil
+                    self?.refreshModelState()
+                }
+            }
+            do {
+                let files = try await HuggingFaceCatalog.files(in: "sakasegawa/Haru-4B-GGUF")
+                guard let q4 = files.first(where: { $0.name.lowercased().contains("q4_k") })
+                    ?? files.sorted(by: { $0.size < $1.size }).first else {
+                    await MainActor.run { self?.message = "軽量版の Haru-4B GGUF が見つかりませんでした" }
+                    return
+                }
+                let downloaded = try await q4.download { [weak self] progress in
+                    Task { @MainActor in
+                        self?.downloadProgress = progress
+                    }
+                }
+                defer { try? FileManager.default.removeItem(at: downloaded) }
+                try FileManager.default.createDirectory(at: Self.customGGUFDirectory, withIntermediateDirectories: true)
+                let destination = Self.customGGUFDirectory.appending(path: q4.name)
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.moveItem(at: downloaded, to: destination)
+                UserDefaults.standard.set(q4.name, forKey: Self.customGGUFKey)
+                await MainActor.run {
+                    self?.message = "\(q4.name) を保存しました（約 \(modelBytes(q4.size))）"
+                }
+            } catch {
+                await MainActor.run {
+                    if !Task.isCancelled {
+                        self?.message = error.localizedDescription
+                    } else {
+                        self?.message = "ダウンロードを中止しました"
+                    }
+                }
+            }
+        }
+    }
+
+    func importCustomGGUF(_ result: Result<URL, Error>) {
+        guard !isDownloading, conversation.status == .idle else { return }
+        do {
+            let source = try result.get()
+            let scoped = source.startAccessingSecurityScopedResource()
+            defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+            let name = source.lastPathComponent
+            guard name.lowercased().hasSuffix(".gguf") else {
+                message = "GGUFファイルを選んでください"
+                return
+            }
+            try FileManager.default.createDirectory(at: Self.customGGUFDirectory, withIntermediateDirectories: true)
+            let destination = Self.customGGUFDirectory.appending(path: name)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.copyItem(at: source, to: destination)
+            UserDefaults.standard.set(name, forKey: Self.customGGUFKey)
+            selectedEngine = .speechCpp
+            message = "\(name) を読み込みました"
+            refreshModelState()
+        } catch {
+            message = error.localizedDescription
+        }
     }
 
     func startDownload() {
@@ -197,8 +306,12 @@ final class FullDuplexStore: ObservableObject {
 
     func deleteDownloadedModel() {
         guard conversation.status == .idle, !isDownloading else { return }
-        let url = selectedEngine.downloadedModelURL
         do {
+            if selectedEngine == .speechCpp, let customURL = customGGUFURL {
+                try FileManager.default.removeItem(at: customURL)
+                UserDefaults.standard.removeObject(forKey: Self.customGGUFKey)
+            }
+            let url = selectedEngine.downloadedModelURL
             if FileManager.default.fileExists(atPath: url.path) {
                 try FileManager.default.removeItem(at: url)
             }
@@ -239,8 +352,9 @@ final class FullDuplexStore: ObservableObject {
             return
         }
         message = nil
-        // Free ASR/LLM/TTS memory before loading Haru-4B (~6 GB).
+        // Free ASR/LLM/TTS memory and wait briefly for Metal buffers to release before loading Haru-4B.
         await unloadPipelineModels()
+        try? await Task.sleep(for: .milliseconds(350))
 
         let defaults = UserDefaults.standard
         let name = defaults.string(forKey: "character.name") ?? ""
