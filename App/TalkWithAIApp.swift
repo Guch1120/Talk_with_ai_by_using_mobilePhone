@@ -37,7 +37,7 @@ struct TalkWithAIApp: App {
 
     var body: some Scene {
         WindowGroup {
-            MainTabs(probe: probe, speechModels: probe.speechModels)
+            MainTabs(probe: probe, speechModels: probe.speechModels, fullDuplex: probe.fullDuplex)
         }
     }
 }
@@ -73,6 +73,7 @@ final class AudioProbe: ObservableObject {
     private let languageModel = LocalLanguageModel()
     private let speech = ConversationSpeech()
     let speechModels = SpeechModelStore()
+    let fullDuplex = FullDuplexStore()
     private var conversation: Task<Void, Never>?
     private var listener: NWListener?
     private var activeConnection: NWConnection?
@@ -140,6 +141,36 @@ final class AudioProbe: ObservableObject {
         if speechModels.needsTTSLoad {
             await speechModels.loadActiveTTS()
         }
+    }
+
+    func unloadAllForFullDuplex() async {
+        await unloadModel()
+        speechModels.unloadASR()
+        speechModels.unloadTTS()
+    }
+
+    var estimatedLLMBytes: Int64 {
+        let size = installedModels.first(where: { $0.id == (loadedModelID ?? activeModelID) })?.size
+            ?? installedModelSize ?? 0
+        let kvQuantized = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
+        return ModelMemoryEstimator.llmMemoryBytes(fileSize: size, kvQuantized: kvQuantized)
+    }
+
+    var estimatedASRBytes: Int64 {
+        let installedSize = speechModels.installedWhisperModels
+            .first(where: { $0.id == speechModels.transcriptionModel })?.size
+        return ModelMemoryEstimator.asrMemoryBytes(
+            modelLabel: speechModels.transcriptionModel,
+            installedSize: installedSize
+        )
+    }
+
+    var estimatedTTSBytes: Int64 {
+        ModelMemoryEstimator.ttsMemoryBytes(engine: speechModels.synthesisEngine)
+    }
+
+    var conversationBudget: ConversationBudgetEstimate {
+        ConversationBudgetEstimate.estimate(systemPrompt: systemPrompt(), history: history)
     }
 
     func downloadModel(_ model: HubModelFile) async {

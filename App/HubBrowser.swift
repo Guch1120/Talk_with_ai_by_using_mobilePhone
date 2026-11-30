@@ -229,6 +229,9 @@ private struct HubRepositoryDetailView: View {
 
                 ForEach(files) { file in
                     let isInstalled = probe.installedModels.contains { $0.id == file.name }
+                    let kvQuantized = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
+                    let memLimit = DeviceMemorySnapshot.capture().processLimit
+                    let estMem = ModelMemoryEstimator.llmMemoryBytes(fileSize: file.size, kvQuantized: kvQuantized)
                     VStack(alignment: .leading, spacing: 8) {
                         Text(file.name)
                             .font(.subheadline.weight(.medium))
@@ -248,6 +251,8 @@ private struct HubRepositoryDetailView: View {
                                 StatusBadge(text: "保存済", color: .green)
                             }
                         }
+
+                        ModelMemoryBar(estimatedBytes: estMem, limitBytes: memLimit, label: "ロード時メモリ目安")
 
                         Button {
                             Task { await probe.downloadModel(file) }

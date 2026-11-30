@@ -8,6 +8,9 @@ packages:
     exactVersion: 0.18.2
   LlamaCpp:
     path: Packages/LlamaCpp
+  HaruKit:
+    url: https://github.com/Guch1120/haru-4b-iphone.git
+    branch: main
 targets:
   TalkWithAI:
     type: application
@@ -26,6 +29,8 @@ targets:
         product: WhisperKit
       - package: FluidAudio
         product: FluidAudio
+      - package: HaruKit
+        product: HaruKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.example.talkwithai

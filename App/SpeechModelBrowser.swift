@@ -231,6 +231,12 @@ private struct WhisperRepositoryDetailView: View {
                             )
                         }
 
+                        ModelMemoryBar(
+                            estimatedBytes: ModelMemoryEstimator.asrMemoryBytes(modelLabel: variant.folder, installedSize: nil),
+                            limitBytes: DeviceMemorySnapshot.capture().processLimit,
+                            label: "ロード時メモリ目安"
+                        )
+
                         Button {
                             Task { await models.prepare(variant) }
                         } label: {

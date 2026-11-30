@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct MainTabs: View {
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
+    @ObservedObject var fullDuplex: FullDuplexStore
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("conversation.language") private var language = "ja"
     @AppStorage("llm.kvCacheQuantized") private var kvCacheQuantized = true
@@ -18,12 +19,12 @@ struct MainTabs: View {
     var body: some View {
         TabView {
             NavigationStack {
-                ConversationTab(probe: probe, speechModels: speechModels)
+                ConversationTab(probe: probe, speechModels: speechModels, fullDuplex: fullDuplex)
             }
             .tabItem { Label("会話", systemImage: "bubble.left.and.text.bubble.right") }
 
             NavigationStack {
-                ModelsTab(probe: probe, speechModels: speechModels)
+                ModelsTab(probe: probe, speechModels: speechModels, fullDuplex: fullDuplex)
             }
             .tabItem { Label("モデル", systemImage: "cpu") }
 
@@ -247,13 +248,81 @@ struct StatusBadge: View {
 
 // MARK: - Conversation Tab
 
+private struct ConversationBudgetView: View {
+    let budget: ConversationBudgetEstimate
+
+    private var barColor: Color {
+        if budget.usageFraction >= 0.85 { return .red }
+        if budget.usageFraction >= 0.65 { return .orange }
+        return .accentColor
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("会話できる目安", systemImage: "bubble.left.and.bubble.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("あと約 \(budget.estimatedRemainingTurns) ターン")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(barColor)
+            }
+            ProgressView(value: budget.usageFraction)
+                .tint(barColor)
+            HStack {
+                Text("コンテキスト: 約\(budget.usedTokens) / \(budget.inputLimitTokens) トークン")
+                Spacer()
+                Text("履歴 \(budget.currentHistoryTurns)/\(budget.maxHistoryTurns)")
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 private struct ConversationTab: View {
+    enum Mode: String, CaseIterable, Identifiable {
+        case pipeline = "ASR+LLM+TTS"
+        case fullDuplex = "Full-Duplex (Haru)"
+        var id: String { rawValue }
+    }
+
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
+    @ObservedObject var fullDuplex: FullDuplexStore
     @AppStorage("conversation.language") private var language = "ja"
+    @AppStorage("conversation.mode") private var modeRaw = Mode.pipeline.rawValue
+
+    private var selectedMode: Mode {
+        Mode(rawValue: modeRaw) ?? .pipeline
+    }
 
     var body: some View {
         List {
+            Section {
+                Picker("会話方式", selection: $modeRaw) {
+                    ForEach(Mode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(probe.isStandaloneBusy || probe.isRunning || fullDuplex.isActiveSession)
+            }
+
+            if selectedMode == .fullDuplex {
+                FullDuplexSectionView(store: fullDuplex, probe: probe)
+            } else {
+                pipelineContent
+            }
+        }
+        .navigationTitle("会話")
+    }
+
+    @ViewBuilder
+    private var pipelineContent: some View {
             if let progress = probe.downloadProgress ?? speechModels.downloadProgress {
                 Section("モデル準備中") {
                     DownloadStatusView(progress: progress)
@@ -262,6 +331,14 @@ private struct ConversationTab: View {
 
             Section("現在のモデル構成") {
                 ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
+                CombinedMemoryBarView(
+                    asrBytes: probe.estimatedASRBytes,
+                    llmBytes: probe.estimatedLLMBytes,
+                    ttsBytes: probe.estimatedTTSBytes,
+                    snapshot: DeviceMemorySnapshot.capture(),
+                    isSequentialOffload: probe.shouldOffloadBetweenStages
+                )
+                ConversationBudgetView(budget: probe.conversationBudget)
             }
 
             if language == "ja" && speechModels.isActiveASREnglishOnly {
@@ -371,8 +448,6 @@ private struct ConversationTab: View {
                     Text("会話ログ")
                 }
             }
-        }
-        .navigationTitle("会話")
     }
 
     private func chatBubble(role: String, text: String, isUser: Bool) -> some View {
@@ -400,18 +475,25 @@ private struct ModelsTab: View {
         case llm = "LLM"
         case asr = "ASR"
         case tts = "TTS"
+        case fullDuplex = "Haru"
         var id: String { rawValue }
     }
 
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
+    @ObservedObject var fullDuplex: FullDuplexStore
     @State private var selectedCategory: Category = .llm
     @State private var importingLLM = false
     @State private var importingVoice = false
+    @AppStorage("llm.kvCacheQuantized") private var kvCacheQuantized = true
+
+    private var memorySnapshot: DeviceMemorySnapshot {
+        DeviceMemorySnapshot.capture()
+    }
 
     var body: some View {
         List {
-            if let progress = probe.downloadProgress ?? speechModels.downloadProgress {
+            if let progress = probe.downloadProgress ?? speechModels.downloadProgress ?? fullDuplex.downloadProgress {
                 Section("進行中のダウンロード・準備") {
                     DownloadStatusView(progress: progress)
                 }
@@ -419,10 +501,17 @@ private struct ModelsTab: View {
 
             Section {
                 ActiveModelsSummaryCard(probe: probe, speechModels: speechModels)
+                CombinedMemoryBarView(
+                    asrBytes: probe.estimatedASRBytes,
+                    llmBytes: probe.estimatedLLMBytes,
+                    ttsBytes: probe.estimatedTTSBytes,
+                    snapshot: memorySnapshot,
+                    isSequentialOffload: probe.shouldOffloadBetweenStages
+                )
                 LabeledContent("端末の空き容量", value: probe.freeStorage.map(modelBytes) ?? "取得できません")
                     .font(.footnote)
             } header: {
-                Text("ロード状況")
+                Text("ロード状況・メモリ")
             }
 
             Section {
@@ -441,6 +530,8 @@ private struct ModelsTab: View {
                 asrSections
             case .tts:
                 ttsSections
+            case .fullDuplex:
+                FullDuplexSectionView(store: fullDuplex, probe: probe)
             }
         }
         .navigationTitle("モデル")
@@ -496,6 +587,12 @@ private struct ModelsTab: View {
                             StatusBadge(text: arch, color: .purple)
                         }
                     }
+
+                    ModelMemoryBar(
+                        estimatedBytes: ModelMemoryEstimator.llmMemoryBytes(fileSize: model.size, kvQuantized: kvCacheQuantized),
+                        limitBytes: memorySnapshot.processLimit,
+                        label: "推定使用メモリ"
+                    )
 
                     HStack(spacing: 10) {
                         if isLoaded {
@@ -635,6 +732,11 @@ private struct ModelsTab: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    ModelMemoryBar(
+                        estimatedBytes: ModelMemoryEstimator.asrMemoryBytes(modelLabel: model.id, installedSize: model.size),
+                        limitBytes: memorySnapshot.processLimit,
+                        label: "推定使用メモリ"
+                    )
                     HStack(spacing: 10) {
                         if isLoaded {
                             Button(role: .destructive) {
@@ -708,6 +810,12 @@ private struct ModelsTab: View {
                     Text(engine.subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    ModelMemoryBar(
+                        estimatedBytes: ModelMemoryEstimator.ttsMemoryBytes(engine: engine),
+                        limitBytes: memorySnapshot.processLimit,
+                        label: "推定使用メモリ"
+                    )
 
                     HStack(spacing: 10) {
                         if isLoaded && !engine.isBuiltIn {
