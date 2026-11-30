@@ -38,6 +38,11 @@ jobs:
           DEVELOPMENT_TEAM="$APPLE_TEAM_ID"
           CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
           CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO archive
+      - name: Embed entitlements
+        run: >-
+          bash scripts/ci/embed_entitlements.sh
+          "$RUNNER_TEMP/TalkWithAI.xcarchive/Products/Applications/TalkWithAI.app"
+          App/TalkWithAI.entitlements
       - name: Sign and upload
         run: |
           set -euo pipefail

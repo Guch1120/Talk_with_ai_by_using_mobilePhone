@@ -1,100 +1,296 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct SpeechModelBrowser: View {
+struct WhisperHubBrowser: View {
     @ObservedObject var models: SpeechModelStore
-    @State private var repository = "argmaxinc/whisperkit-coreml"
-    @State private var query = ""
-    @State private var repositoryQuery = "whisperkit"
+    @State private var query = "whisperkit"
+    @State private var sortOrder: HubSortOrder = .downloads
     @State private var repositories: [HubRepository] = []
-    @State private var variants: [WhisperVariant] = []
+    @State private var manualRepository = "argmaxinc/whisperkit-coreml"
     @State private var loading = false
-    @State private var importingVoice = false
     @State private var message: String?
 
     var body: some View {
-        Form {
-            Section("使用中") {
-                LabeledContent("音声認識", value: models.transcriptionModel ?? "iPhone標準")
-                LabeledContent("音声合成", value: models.synthesisEngine.rawValue)
-                if !models.status.isEmpty { Text(models.status).font(.footnote) }
-                if let progress = models.progress {
-                    ProgressView(value: progress)
-                } else if models.isPreparing {
-                    ProgressView()
+        List {
+            if let progress = models.downloadProgress {
+                Section("ダウンロード・準備中") {
+                    DownloadStatusView(progress: progress)
                 }
             }
 
-            Section("Hugging Faceの音声認識モデル") {
-                TextField("リポジトリを検索", text: $repositoryQuery)
-                    .textInputAutocapitalization(.never)
-                Button("Hugging Faceで検索") { Task { await searchRepositories() } }.disabled(loading)
-                ForEach(repositories) { match in
-                    Button(match.id) {
-                        repository = match.id
-                        Task { await search() }
+            Section {
+                Picker("並び替え", selection: $sortOrder) {
+                    ForEach(HubSortOrder.allCases) { order in
+                        Text(order.label).tag(order)
                     }
-                    .disabled(loading)
                 }
-                TextField("ユーザー名/リポジトリ名", text: $repository)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("モデルを検索") { Task { await search() } }.disabled(loading)
-                if loading { ProgressView() }
-                if let message { Text(message).foregroundStyle(.secondary) }
-                if !variants.isEmpty {
-                    TextField("モデル名で絞り込み", text: $query)
+            }
+
+            Section("おすすめ・直接指定") {
+                NavigationLink {
+                    WhisperRepositoryDetailView(
+                        repository: HubRepository(id: manualRepository.trimmingCharacters(in: .whitespaces)),
+                        models: models
+                    )
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("公式 WhisperKit CoreML")
+                            .font(.subheadline.weight(.semibold))
+                        Text("argmaxinc/whisperkit-coreml")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack {
+                    TextField("owner/repo を直接入力", text: $manualRepository)
                         .textInputAutocapitalization(.never)
-                    ForEach(variants.filter { query.isEmpty || $0.folder.localizedCaseInsensitiveContains(query) }) { model in
-                        Button(model.folder) { Task { await models.prepare(model) } }
+                        .autocorrectionDisabled()
+                        .font(.subheadline)
+                    NavigationLink("開く") {
+                        WhisperRepositoryDetailView(
+                            repository: HubRepository(id: manualRepository.trimmingCharacters(in: .whitespaces)),
+                            models: models
+                        )
+                    }
+                    .disabled(manualRepository.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+
+            Section("検索結果（\(sortOrder.label)）") {
+                if loading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Hugging Faceを検索中...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Button("iPhone標準の音声認識を使う") { models.useAppleRecognition() }
-            }
-            .disabled(models.isPreparing)
-
-            Section("音声合成モデル") {
-                ForEach(SynthesisEngine.allCases) { engine in
-                    Button(engine.rawValue) { Task { await models.prepareSynthesis(engine) } }
+                if let message {
+                    Label(message, systemImage: "info.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-                Button("声を複製する（音声／PocketTTS .bin）") { importingVoice = true }
-                Text("PocketTTSの複製音声は英語用です。自分の声、または利用許諾のある音声を選びます。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                ForEach(repositories) { repository in
+                    NavigationLink {
+                        WhisperRepositoryDetailView(repository: repository, models: models)
+                    } label: {
+                        HubRepositoryRow(repository: repository)
+                    }
+                }
             }
-            .disabled(models.isPreparing)
         }
-        .navigationTitle("音声モデル")
-        .fileImporter(isPresented: $importingVoice, allowedContentTypes: [.audio, .data]) { result in
-            Task { await models.importClonedVoice(result) }
+        .navigationTitle("Hugging Face ASR")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "WhisperKitリポジトリを検索")
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .onSubmit(of: .search) { Task { await searchRepositories() } }
+        .onChange(of: sortOrder) { _, _ in Task { await searchRepositories() } }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("検索") { Task { await searchRepositories() } }
+                    .disabled(loading)
+            }
+        }
+        .task {
+            if repositories.isEmpty {
+                await searchRepositories()
+            }
         }
     }
 
     private func searchRepositories() async {
-        guard !loading else { return }
         loading = true
-        defer { loading = false }
         message = nil
-        repositories = []
+        defer { loading = false }
         do {
-            repositories = try await HuggingFaceCatalog.whisperRepositories(repositoryQuery)
-            if repositories.isEmpty { message = "公開ASRリポジトリが見つかりません" }
+            repositories = try await HuggingFaceCatalog.whisperRepositories(query, sort: sortOrder)
+            if repositories.isEmpty {
+                message = "公開ASRリポジトリが見つかりません"
+            }
         } catch {
-            message = error.localizedDescription
+            if !Task.isCancelled {
+                message = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct WhisperRepositoryDetailView: View {
+    enum Tab: String, CaseIterable, Identifiable {
+        case variants = "モデル一覧"
+        case readme = "モデル説明"
+        var id: String { rawValue }
+    }
+
+    let repository: HubRepository
+    @ObservedObject var models: SpeechModelStore
+    @State private var selectedTab: Tab = .variants
+    @State private var variants: [WhisperVariant] = []
+    @State private var filterText = ""
+    @State private var loading = false
+    @State private var message: String?
+    @State private var readmeText: String?
+    @State private var readmeLoading = false
+    @State private var readmeError: String?
+
+    private var filteredVariants: [WhisperVariant] {
+        guard !filterText.isEmpty else { return variants }
+        return variants.filter { $0.folder.localizedCaseInsensitiveContains(filterText) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("表示", selection: $selectedTab) {
+                ForEach(Tab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(Color(.systemGroupedBackground))
+
+            if selectedTab == .variants {
+                variantsContent
+            } else {
+                readmeContent
+            }
+        }
+        .navigationTitle(repository.id.split(separator: "/").last.map(String.init) ?? repository.id)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let webURL = HuggingFaceCatalog.webURL(for: repository.id) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Link(destination: webURL) {
+                        Image(systemName: "safari")
+                    }
+                    .accessibilityLabel("Hugging Faceで開く")
+                }
+            }
+        }
+        .task {
+            await loadVariants()
+        }
+        .onChange(of: selectedTab) { _, tab in
+            if tab == .readme, readmeText == nil, readmeError == nil, !readmeLoading {
+                Task { await loadReadme() }
+            }
         }
     }
 
-    private func search() async {
-        guard !loading else { return }
+    private var variantsContent: some View {
+        List {
+            if let progress = models.downloadProgress {
+                Section("ダウンロード・ロード中") {
+                    DownloadStatusView(progress: progress)
+                }
+            }
+
+            if !models.status.isEmpty {
+                Section("ステータス") {
+                    Text(models.status)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("WhisperKit バリアント") {
+                if !variants.isEmpty {
+                    TextField("バリアント名で絞り込み（例: tiny, small, turbo）", text: $filterText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                if loading {
+                    ProgressView("モデル一覧を取得中...")
+                } else if let message {
+                    Text(message)
+                        .foregroundStyle(.secondary)
+                }
+
+                ForEach(filteredVariants) { variant in
+                    let isSelected = models.transcriptionModel == variant.id
+                    let isLoaded = isSelected && models.isASRLoaded
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(variant.folder)
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            if isLoaded {
+                                StatusBadge(text: "ロード済", color: .green)
+                            } else if isSelected {
+                                StatusBadge(text: "選択中", color: .blue)
+                            }
+                        }
+
+                        Button {
+                            Task { await models.prepare(variant) }
+                        } label: {
+                            Label(isLoaded ? "再ロード" : "ダウンロードしてロード", systemImage: "arrow.down.circle.fill")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(models.isPreparing)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    private var readmeContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if readmeLoading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("モデル説明 (README.md) を読み込み中...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let readmeError {
+                    Label(readmeError, systemImage: "doc.text.magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else if let readmeText {
+                    MarkdownDocumentView(markdown: readmeText)
+                }
+            }
+            .padding()
+        }
+        .background(Color(.systemBackground))
+    }
+
+    private func loadVariants() async {
+        guard variants.isEmpty, !loading else { return }
         loading = true
-        defer { loading = false }
         message = nil
-        variants = []
+        defer { loading = false }
         do {
-            variants = try await HuggingFaceCatalog.whisperVariants(in: repository.trimmingCharacters(in: .whitespaces))
-            if variants.isEmpty { message = "WhisperKit形式のモデルが見つかりません" }
+            variants = try await HuggingFaceCatalog.whisperVariants(in: repository.id)
+            if variants.isEmpty {
+                message = "WhisperKit形式のモデルが見つかりません"
+            }
         } catch {
-            message = error.localizedDescription
+            if !Task.isCancelled {
+                message = error.localizedDescription
+            }
+        }
+    }
+
+    private func loadReadme() async {
+        readmeLoading = true
+        readmeError = nil
+        defer { readmeLoading = false }
+        do {
+            readmeText = try await HuggingFaceCatalog.readme(for: repository.id)
+        } catch {
+            if !Task.isCancelled {
+                readmeError = error.localizedDescription
+            }
         }
     }
 }

@@ -10,7 +10,7 @@ struct TalkWithAIApp: App {
 
     var body: some Scene {
         WindowGroup {
-            MainTabs(probe: probe)
+            MainTabs(probe: probe, speechModels: probe.speechModels)
         }
     }
 }
@@ -33,21 +33,41 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var isPreparingModel = false
     @Published private(set) var installedModels: [InstalledLLM] = []
     @Published private(set) var activeModelID = LocalLanguageModel.modelURL.lastPathComponent
+    @Published private(set) var loadedModelID: String?
+    @Published private(set) var loadedArchitecture: String?
     @Published private(set) var downloadProgress: ModelDownloadProgress?
     @Published private(set) var freeStorage: Int64?
     @Published private(set) var installedModelSize: Int64?
     @Published private(set) var speechAuthorization = SFSpeechRecognizer.authorizationStatus()
     @Published private(set) var transcript = ""
     @Published private(set) var reply = ""
+    @Published private(set) var history: [ConversationTurn] = []
 
     private let languageModel = LocalLanguageModel()
     private let speech = ConversationSpeech()
     let speechModels = SpeechModelStore()
     private var conversation: Task<Void, Never>?
-    private var history: [ConversationTurn] = []
     private var listener: NWListener?
     private var activeConnection: NWConnection?
     private let maximumBytes = 160_000
+
+    var activeLLMDisplayName: String {
+        if let loadedModelID, let match = installedModels.first(where: { $0.id == loadedModelID }) {
+            return match.name
+        }
+        if let match = installedModels.first(where: { $0.id == activeModelID }) {
+            return match.name
+        }
+        return "未設定"
+    }
+
+    var isLLMLoaded: Bool {
+        loadedModelID != nil
+    }
+
+    var hasSelectedLLMFile: Bool {
+        installedModels.contains { $0.id == activeModelID }
+    }
 
     func downloadModel(_ model: HubModelFile) async {
         guard !isPreparingModel else { return }
@@ -62,8 +82,14 @@ final class AudioProbe: ObservableObject {
             modelStatus = "モデルの保存に必要な空き容量が不足しています"
             return
         }
-        modelStatus = "Hugging Faceからダウンロード中"
-        downloadProgress = ModelDownloadProgress(received: 0, total: model.size, bytesPerSecond: nil)
+        modelStatus = "\(model.name) をダウンロード中"
+        downloadProgress = ModelDownloadProgress(
+            title: model.name,
+            phase: "Hugging Faceからダウンロード中",
+            received: 0,
+            total: model.size,
+            bytesPerSecond: nil
+        )
         do {
             let file = try await model.download { [weak self] progress in
                 Task { @MainActor in
@@ -73,10 +99,17 @@ final class AudioProbe: ObservableObject {
                 }
             }
             defer { try? FileManager.default.removeItem(at: file) }
-            downloadProgress = nil
+            downloadProgress = ModelDownloadProgress(
+                title: model.name,
+                phase: "モデルを登録中",
+                received: model.size,
+                total: model.size,
+                fractionOverride: 1.0,
+                bytesPerSecond: nil
+            )
             modelStatus = "モデルを登録中"
-            try await languageModel.install(file, name: model.name, move: true)
-            modelStatus = model.name + "を保存しました"
+            let installed = try await languageModel.install(file, name: model.name, move: true)
+            modelStatus = "\(installed.name) を保存しました。ロードして使用できます。"
         } catch {
             modelStatus = error.localizedDescription
         }
@@ -90,6 +123,14 @@ final class AudioProbe: ObservableObject {
         installedModelSize = size.map(Int64.init)
         installedModels = LocalLanguageModel.registeredModels()
         activeModelID = LocalLanguageModel.modelURL.lastPathComponent
+        speechModels.refreshInstalled()
+        Task { await syncLoadedLLMState() }
+    }
+
+    func syncLoadedLLMState() async {
+        let state = await languageModel.loadedState()
+        loadedModelID = state.modelID
+        loadedArchitecture = state.architecture
     }
 
     func importModel(_ result: Result<URL, Error>) async {
@@ -101,8 +142,8 @@ final class AudioProbe: ObservableObject {
         }
         modelStatus = "モデルをコピー中"
         do {
-            try await languageModel.install(result.get())
-            modelStatus = "GGUFモデルを登録済み"
+            let installed = try await languageModel.install(result.get())
+            modelStatus = "\(installed.name) を登録しました"
         } catch {
             modelStatus = error.localizedDescription
         }
@@ -115,11 +156,38 @@ final class AudioProbe: ObservableObject {
             isPreparingModel = false
             refreshStorage()
         }
-        modelStatus = "モデルをロード中"
+        modelStatus = "\(model.name) をロード中..."
         do {
-            try await languageModel.select(model)
+            let arch = try await languageModel.select(model)
+            loadedModelID = model.id
+            loadedArchitecture = arch
             resetConversation()
-            modelStatus = model.name + "を使用中"
+            if let arch, !arch.isEmpty {
+                modelStatus = "\(model.name)（\(arch)）をロードしました"
+            } else {
+                modelStatus = "\(model.name) をロードしました"
+            }
+        } catch {
+            await syncLoadedLLMState()
+            modelStatus = error.localizedDescription
+        }
+    }
+
+    func unloadModel() async {
+        guard !isPreparingModel else { return }
+        await languageModel.unload()
+        loadedModelID = nil
+        loadedArchitecture = nil
+        modelStatus = "LLMをメモリから解放しました"
+    }
+
+    func deleteModel(_ model: InstalledLLM) async {
+        guard !isPreparingModel else { return }
+        do {
+            try await languageModel.delete(model)
+            await syncLoadedLLMState()
+            refreshStorage()
+            modelStatus = "\(model.name) を削除しました"
         } catch {
             modelStatus = error.localizedDescription
         }
@@ -336,6 +404,7 @@ final class AudioProbe: ObservableObject {
         transcript = text
         report("応答を生成中")
         let response = try await languageModel.reply(to: text, system: system, history: history)
+        await syncLoadedLLMState()
         try Task.checkCancellation()
         reply = response
         report("応答音声を合成中")
@@ -344,7 +413,7 @@ final class AudioProbe: ObservableObject {
         guard wave.count <= 4_000_000 else {
             throw ConversationError.message("合成音声が長すぎます")
         }
-        history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(4))
+        history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(8))
         return (text, response, wave)
     }
 
@@ -452,10 +521,11 @@ final class AudioProbe: ObservableObject {
                 try Task.checkCancellation()
                 try await stream.send(kind: 0, data: audio)
             case let .finished(final):
+                await syncLoadedLLMState()
                 reply = final
                 let event = try JSONEncoder().encode(["transcript": text, "reply": final])
                 try await stream.send(kind: 1, data: event)
-                history = Array((history + [ConversationTurn(user: text, assistant: final)]).suffix(4))
+                history = Array((history + [ConversationTurn(user: text, assistant: final)]).suffix(8))
             }
         }
         try Task.checkCancellation()

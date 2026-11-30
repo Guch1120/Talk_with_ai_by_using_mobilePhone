@@ -5,43 +5,51 @@ import UniformTypeIdentifiers
 
 struct MainTabs: View {
     @ObservedObject var probe: AudioProbe
+    @ObservedObject var speechModels: SpeechModelStore
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("conversation.language") private var language = "ja"
 
     var body: some View {
         TabView {
             NavigationStack {
-                ConversationTab(probe: probe)
+                ConversationTab(probe: probe, speechModels: speechModels)
             }
             .tabItem { Label("会話", systemImage: "bubble.left.and.text.bubble.right") }
 
             NavigationStack {
-                ModelsTab(probe: probe)
+                ModelsTab(probe: probe, speechModels: speechModels)
             }
-            .tabItem { Label("モデル", systemImage: "shippingbox") }
+            .tabItem { Label("モデル", systemImage: "cpu") }
 
             NavigationStack {
-                Form {
-                    Section("USB接続") {
-                        LabeledContent("状態", value: probe.status)
-                        ConnectionButton(probe: probe)
-                    }
-                    Section("音声の疎通確認") {
-                        Text("PC側のテストを通常モードで実行すると、受け取ったPCMをPCへ返します。")
-                    }
-                }
-                .navigationTitle("接続")
+                ConnectionTab(probe: probe, speechModels: speechModels)
             }
             .tabItem { Label("接続", systemImage: "cable.connector") }
 
             NavigationStack {
                 Form {
                     SpeechPermissionSection(probe: probe)
-                    Picker("会話言語", selection: $language) {
-                        Text("日本語").tag("ja")
-                        Text("英語").tag("en")
+                    Section("会話設定") {
+                        Picker("会話言語", selection: $language) {
+                            Text("日本語").tag("ja")
+                            Text("英語").tag("en")
+                        }
+                        NavigationLink {
+                            CharacterSettingsView()
+                        } label: {
+                            Label("キャラクター設定", systemImage: "person.text.rectangle")
+                        }
                     }
-                    NavigationLink("キャラクター設定") { CharacterSettingsView() }
+                    Section("端末情報") {
+                        LabeledContent(
+                            "物理メモリ",
+                            value: modelBytes(Int64(ProcessInfo.processInfo.physicalMemory))
+                        )
+                        LabeledContent(
+                            "空きストレージ",
+                            value: probe.freeStorage.map(modelBytes) ?? "取得できません"
+                        )
+                    }
                 }
                 .navigationTitle("設定")
             }
@@ -55,49 +63,640 @@ struct MainTabs: View {
     }
 }
 
-private struct ConversationTab: View {
+// MARK: - Active Models Dashboard
+
+struct ActiveModelsSummaryCard: View {
     @ObservedObject var probe: AudioProbe
+    @ObservedObject var speechModels: SpeechModelStore
 
     var body: some View {
-        Form {
-            Section("PCとの会話") {
-                LabeledContent("状態", value: probe.status)
-                ConnectionButton(probe: probe)
-                Button("会話履歴をリセット") { probe.resetConversation() }
-            }
-            Section("iPhone単体で試す") {
-                LabeledContent("状態", value: probe.standaloneStatus)
-                Button(probe.isRecording ? "録音を終えて送る" : "マイクで話す") {
-                    Task { await probe.toggleStandaloneRecording() }
+        VStack(alignment: .leading, spacing: 10) {
+            modelRow(
+                icon: "waveform",
+                role: "ASR",
+                name: speechModels.activeASRDisplayName,
+                badgeText: asrBadge.text,
+                badgeColor: asrBadge.color
+            )
+            Divider()
+            modelRow(
+                icon: "brain",
+                role: "LLM",
+                name: probe.activeLLMDisplayName,
+                detail: probe.loadedArchitecture,
+                badgeText: llmBadge.text,
+                badgeColor: llmBadge.color
+            )
+            Divider()
+            modelRow(
+                icon: "speaker.wave.2.fill",
+                role: "TTS",
+                name: speechModels.activeTTSDisplayName,
+                badgeText: ttsBadge.text,
+                badgeColor: ttsBadge.color
+            )
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var asrBadge: (text: String, color: Color) {
+        if speechModels.transcriptionModel == nil {
+            return ("標準", .teal)
+        }
+        return speechModels.isASRLoaded ? ("ロード済", .green) : ("未ロード", .blue)
+    }
+
+    private var llmBadge: (text: String, color: Color) {
+        if probe.isLLMLoaded {
+            return ("ロード済", .green)
+        }
+        if probe.hasSelectedLLMFile {
+            return ("未ロード", .blue)
+        }
+        return ("未設定", .orange)
+    }
+
+    private var ttsBadge: (text: String, color: Color) {
+        if speechModels.synthesisEngine == .apple {
+            return ("標準", .teal)
+        }
+        return speechModels.isTTSLoaded ? ("ロード済", .green) : ("未ロード", .blue)
+    }
+
+    private func modelRow(
+        icon: String,
+        role: String,
+        name: String,
+        detail: String? = nil,
+        badgeText: String,
+        badgeColor: Color
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.subheadline)
+                .foregroundStyle(badgeColor)
+                .frame(width: 24)
+
+            Text(role)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.secondary)
+                .frame(width: 32, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
-                .disabled(probe.isRunning || (probe.isStandaloneBusy && !probe.isRecording))
-                if probe.isStandaloneBusy && !probe.isRecording {
-                    Button("中止") { probe.cancelStandalonePlayback() }
-                }
-                Text("最大5秒録音し、応答をiPhoneで再生します。USB待ち受けを停止してから使えます。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
-            SpeechPermissionSection(probe: probe)
-            if probe.installedModelSize == nil {
+
+            Spacer(minLength: 8)
+
+            StatusBadge(text: badgeText, color: badgeColor)
+        }
+    }
+}
+
+struct StatusBadge: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.14), in: Capsule())
+            .foregroundStyle(color)
+    }
+}
+
+// MARK: - Conversation Tab
+
+private struct ConversationTab: View {
+    @ObservedObject var probe: AudioProbe
+    @ObservedObject var speechModels: SpeechModelStore
+
+    var body: some View {
+        List {
+            Section("現在のモデル構成") {
+                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels)
+            }
+
+            if !probe.hasSelectedLLMFile && !probe.isLLMLoaded {
                 Section {
-                    Text("「モデル」タブで会話用のGGUFを登録してください。")
+                    Label("「モデル」タブでLLM（GGUF）をダウンロードまたはロードしてください。", systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
                 }
             }
-            if !probe.transcript.isEmpty {
-                Section("文字起こし") {
-                    Text(probe.transcript).textSelection(.enabled)
+
+            if speechModels.transcriptionModel == nil && probe.speechAuthorization != .authorized {
+                SpeechPermissionSection(probe: probe)
+            }
+
+            Section("iPhone単体で話す") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Circle()
+                            .fill(probe.isRecording ? Color.red : (probe.isStandaloneBusy ? Color.orange : Color.secondary.opacity(0.4)))
+                            .frame(width: 10, height: 10)
+                        Text(probe.standaloneStatus)
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                    }
+
+                    Button {
+                        Task { await probe.toggleStandaloneRecording() }
+                    } label: {
+                        HStack {
+                            Image(systemName: probe.isRecording ? "stop.circle.fill" : "mic.fill")
+                                .font(.title3)
+                            Text(probe.isRecording ? "録音を終えて送る" : "マイクで話す")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(probe.isRecording ? .red : .accentColor)
+                    .disabled(probe.isRunning || (probe.isStandaloneBusy && !probe.isRecording))
+
+                    if probe.isStandaloneBusy && !probe.isRecording {
+                        Button(role: .destructive) {
+                            probe.cancelStandalonePlayback()
+                        } label: {
+                            Label("処理を中止", systemImage: "xmark.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    Text("最大5秒録音し、応答をiPhoneで再生します。PCとのUSB待ち受けを停止してから使えます。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section("PCとのUSB会話") {
+                HStack {
+                    Circle()
+                        .fill(probe.isRunning ? Color.green : Color.secondary.opacity(0.4))
+                        .frame(width: 10, height: 10)
+                    Text(probe.status)
+                        .font(.subheadline)
+                    Spacer()
+                    ConnectionButton(probe: probe)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
             }
-            if !probe.reply.isEmpty {
-                Section("応答") {
-                    Text(probe.reply).textSelection(.enabled)
+
+            if !probe.history.isEmpty || !probe.transcript.isEmpty || !probe.reply.isEmpty {
+                Section {
+                    ForEach(probe.history) { turn in
+                        VStack(alignment: .leading, spacing: 8) {
+                            chatBubble(role: "あなた", text: turn.user, isUser: true)
+                            chatBubble(role: "AI", text: turn.assistant, isUser: false)
+                        }
+                        .padding(.vertical, 4)
+                    }
+
+                    if !probe.transcript.isEmpty, probe.history.last?.user != probe.transcript {
+                        chatBubble(role: "あなた", text: probe.transcript, isUser: true)
+                    }
+                    if !probe.reply.isEmpty, probe.history.last?.assistant != probe.reply {
+                        chatBubble(role: "AI", text: probe.reply, isUser: false)
+                    }
+
+                    Button(role: .destructive) {
+                        probe.resetConversation()
+                    } label: {
+                        Label("会話履歴をリセット", systemImage: "trash")
+                    }
+                } header: {
+                    Text("会話ログ")
                 }
             }
         }
         .navigationTitle("会話")
     }
+
+    private func chatBubble(role: String, text: String, isUser: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(role)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(isUser ? Color.accentColor : Color.secondary)
+            Text(text)
+                .font(.subheadline)
+                .textSelection(.enabled)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isUser ? Color.accentColor.opacity(0.10) : Color(.secondarySystemBackground),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+    }
 }
+
+// MARK: - Models Tab
+
+private struct ModelsTab: View {
+    enum Category: String, CaseIterable, Identifiable {
+        case llm = "LLM"
+        case asr = "ASR"
+        case tts = "TTS"
+        var id: String { rawValue }
+    }
+
+    @ObservedObject var probe: AudioProbe
+    @ObservedObject var speechModels: SpeechModelStore
+    @State private var selectedCategory: Category = .llm
+    @State private var importingLLM = false
+    @State private var importingVoice = false
+
+    var body: some View {
+        List {
+            if let progress = probe.downloadProgress ?? speechModels.downloadProgress {
+                Section("進行中のダウンロード・準備") {
+                    DownloadStatusView(progress: progress)
+                }
+            }
+
+            Section {
+                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels)
+                LabeledContent("端末の空き容量", value: probe.freeStorage.map(modelBytes) ?? "取得できません")
+                    .font(.footnote)
+            } header: {
+                Text("ロード状況")
+            }
+
+            Section {
+                Picker("カテゴリ", selection: $selectedCategory) {
+                    ForEach(Category.allCases) { category in
+                        Text(category.rawValue).tag(category)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            switch selectedCategory {
+            case .llm:
+                llmSections
+            case .asr:
+                asrSections
+            case .tts:
+                ttsSections
+            }
+        }
+        .navigationTitle("モデル")
+        .onAppear { probe.refreshStorage() }
+        .fileImporter(isPresented: $importingLLM, allowedContentTypes: [.data]) { result in
+            Task { await probe.importModel(result) }
+        }
+        .fileImporter(isPresented: $importingVoice, allowedContentTypes: [.audio, .data]) { result in
+            Task { await speechModels.importClonedVoice(result) }
+        }
+    }
+
+    @ViewBuilder
+    private var llmSections: some View {
+        Section {
+            if !probe.modelStatus.isEmpty {
+                Text(probe.modelStatus)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            if probe.installedModels.isEmpty {
+                Text("GGUFモデルがまだ保存されていません。下のHugging Face検索またはスターターモデルから取得できます。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(probe.installedModels) { model in
+                let isLoaded = probe.loadedModelID == model.id
+                let isSelected = probe.activeModelID == model.id
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top) {
+                        Text(model.name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        if isLoaded {
+                            StatusBadge(text: "ロード済", color: .green)
+                        } else if isSelected {
+                            StatusBadge(text: "選択中", color: .blue)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text(modelBytes(model.size))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        StatusBadge(
+                            text: model.fit.label,
+                            color: model.fit == .comfortable ? .green : (model.fit == .tight ? .orange : .red)
+                        )
+                        if isLoaded, let arch = probe.loadedArchitecture {
+                            StatusBadge(text: arch, color: .purple)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        if isLoaded {
+                            Button(role: .destructive) {
+                                Task { await probe.unloadModel() }
+                            } label: {
+                                Label("メモリから解放", systemImage: "eject")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(probe.isPreparingModel)
+                        } else {
+                            Button {
+                                Task { await probe.selectModel(model) }
+                            } label: {
+                                Label("このモデルをロード", systemImage: "play.fill")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(probe.isPreparingModel)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        Task { await probe.deleteModel(model) }
+                    } label: {
+                        Label("削除", systemImage: "trash")
+                    }
+                    .disabled(probe.isPreparingModel)
+                }
+            }
+        } header: {
+            Text("保存済みLLM（左スワイプで削除）")
+        }
+
+        Section("LLMを追加") {
+            NavigationLink {
+                HubBrowser(probe: probe)
+            } label: {
+                Label("Hugging Faceでモデルを検索", systemImage: "magnifyingglass")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("おすすめスターター")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(modelBytes(HubModelFile.starter.size))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(HubModelFile.starter.name)
+                    .font(.subheadline.weight(.medium))
+                Button {
+                    Task { await probe.downloadModel(.starter) }
+                } label: {
+                    Label("ダウンロード", systemImage: "arrow.down.circle.fill")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(probe.isPreparingModel)
+            }
+            .padding(.vertical, 4)
+
+            Button {
+                importingLLM = true
+            } label: {
+                Label("ファイルからGGUFを読み込む", systemImage: "folder")
+            }
+            .disabled(probe.isPreparingModel)
+        }
+    }
+
+    @ViewBuilder
+    private var asrSections: some View {
+        Section("音声認識（ASR）") {
+            if !speechModels.status.isEmpty {
+                Text(speechModels.status)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("iPhone標準（オンデバイス）")
+                        .font(.subheadline.weight(.semibold))
+                    Text("追加ダウンロード不要・省メモリ")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if speechModels.transcriptionModel == nil {
+                    StatusBadge(text: "使用中", color: .teal)
+                } else {
+                    Button("使う") {
+                        speechModels.useAppleRecognition()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(speechModels.isPreparing)
+                }
+            }
+            .padding(.vertical, 2)
+
+            ForEach(speechModels.installedWhisperModels) { model in
+                let isSelected = speechModels.transcriptionModel == model.id
+                let isLoaded = isSelected && speechModels.isASRLoaded
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(model.displayName)
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        if isLoaded {
+                            StatusBadge(text: "ロード済", color: .green)
+                        } else if isSelected {
+                            StatusBadge(text: "選択中", color: .blue)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Text(model.repository)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if model.size > 0 {
+                            Text(modelBytes(model.size))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        if isLoaded {
+                            Button(role: .destructive) {
+                                speechModels.unloadASR()
+                            } label: {
+                                Label("メモリから解放", systemImage: "eject")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(speechModels.isPreparing)
+                        } else {
+                            Button {
+                                Task { await speechModels.selectInstalledWhisper(model) }
+                            } label: {
+                                Label("ロードして使う", systemImage: "play.fill")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(speechModels.isPreparing)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        speechModels.deleteInstalledWhisper(model)
+                    } label: {
+                        Label("削除", systemImage: "trash")
+                    }
+                    .disabled(speechModels.isPreparing)
+                }
+            }
+        }
+
+        Section("WhisperKitモデルを追加") {
+            NavigationLink {
+                WhisperHubBrowser(models: speechModels)
+            } label: {
+                Label("Hugging FaceでASRモデルを検索", systemImage: "magnifyingglass")
+            }
+            .disabled(speechModels.isPreparing)
+        }
+    }
+
+    @ViewBuilder
+    private var ttsSections: some View {
+        Section("音声合成（TTS）") {
+            if !speechModels.status.isEmpty {
+                Text(speechModels.status)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(SynthesisEngine.allCases) { engine in
+                let isSelected = speechModels.synthesisEngine == engine
+                let isLoaded = isSelected && (engine.isBuiltIn || speechModels.isTTSLoaded)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(engine.rawValue)
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        if isLoaded {
+                            StatusBadge(text: engine.isBuiltIn ? "使用中" : "ロード済", color: engine.isBuiltIn ? .teal : .green)
+                        } else if isSelected {
+                            StatusBadge(text: "選択中", color: .blue)
+                        }
+                    }
+
+                    Text(engine.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 10) {
+                        if isLoaded && !engine.isBuiltIn {
+                            Button(role: .destructive) {
+                                speechModels.unloadTTS()
+                            } label: {
+                                Label("メモリから解放", systemImage: "eject")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(speechModels.isPreparing)
+                        } else if !isLoaded {
+                            Button {
+                                Task { await speechModels.prepareSynthesis(engine) }
+                            } label: {
+                                Label(engine.isBuiltIn ? "切り替える" : "取得してロード", systemImage: engine.isBuiltIn ? "checkmark" : "arrow.down.circle.fill")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(speechModels.isPreparing || (engine == .pocketClone && !speechModels.hasClonedVoice))
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+
+        Section("ボイスクローニング（英語）") {
+            Button {
+                importingVoice = true
+            } label: {
+                Label("声を複製する（音声 / PocketTTS .bin）", systemImage: "waveform.badge.plus")
+            }
+            .disabled(speechModels.isPreparing)
+
+            if speechModels.hasClonedVoice {
+                Label("複製音声データ登録済み", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            }
+
+            Text("PocketTTSの複製音声は英語用です。自分の声、または利用許諾のある音声を選んでください。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Connection Tab
+
+private struct ConnectionTab: View {
+    @ObservedObject var probe: AudioProbe
+    @ObservedObject var speechModels: SpeechModelStore
+
+    var body: some View {
+        Form {
+            Section("USB接続（localhost:8765）") {
+                HStack {
+                    Circle()
+                        .fill(probe.isRunning ? Color.green : Color.secondary.opacity(0.4))
+                        .frame(width: 10, height: 10)
+                    LabeledContent("状態", value: probe.status)
+                }
+                ConnectionButton(probe: probe)
+            }
+
+            Section("現在のモデル構成") {
+                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels)
+            }
+
+            Section("音声の疎通確認") {
+                Text("PC側のテストを通常モードで実行すると、受け取ったPCMをPCへ返します。USB接続を開始した状態でPCから `iproxy 8765 8765` 経由で接続してください。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("接続")
+    }
+}
+
+// MARK: - Shared Controls
 
 private struct ConnectionButton: View {
     @ObservedObject var probe: AudioProbe
@@ -111,7 +710,7 @@ private struct ConnectionButton: View {
             }
         } label: {
             Label(probe.isRunning ? "停止" : "開始",
-                  systemImage: probe.isRunning ? "stop.circle" : "play.circle")
+                  systemImage: probe.isRunning ? "stop.circle.fill" : "play.circle.fill")
         }
     }
 }
@@ -148,80 +747,63 @@ private struct SpeechPermissionSection: View {
     }
 }
 
-private struct ModelsTab: View {
-    @ObservedObject var probe: AudioProbe
-    @State private var importing = false
-
-    var body: some View {
-        Form {
-            Section("端末ストレージ") {
-                LabeledContent("空き容量", value: probe.freeStorage.map(modelBytes) ?? "取得できません")
-            }
-            Section("音声モデル") {
-                NavigationLink("ASR・TTSモデル") { SpeechModelBrowser(models: probe.speechModels) }
-            }
-            Section("端末のLLM") {
-                Text(probe.modelStatus)
-                ForEach(probe.installedModels) { model in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(model.name)
-                        Text(modelBytes(model.size)).font(.caption).foregroundStyle(.secondary)
-                        if probe.activeModelID == model.id {
-                            Label("使用中", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                        } else {
-                            Button("このモデルをロード") { Task { await probe.selectModel(model) } }
-                                .disabled(probe.isPreparingModel)
-                        }
-                    }
-                }
-                Button("GGUFファイルを読み込む") { importing = true }
-                    .disabled(probe.isPreparingModel)
-            }
-            Section("Hugging Face") {
-                NavigationLink("モデルを検索") { HubBrowser(probe: probe) }
-                Text(HubModelFile.starter.name)
-                LabeledContent("ダウンロード容量", value: modelBytes(HubModelFile.starter.size))
-                if let progress = probe.downloadProgress {
-                    DownloadStatusView(progress: progress)
-                } else {
-                    Button("ダウンロード") {
-                        Task { await probe.downloadModel(.starter) }
-                    }
-                    .disabled(probe.isPreparingModel)
-                }
-            }
-        }
-        .navigationTitle("モデル")
-        .onAppear { probe.refreshStorage() }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
-            Task { await probe.importModel(result) }
-        }
-    }
-}
-
 struct DownloadStatusView: View {
     let progress: ModelDownloadProgress
 
     var body: some View {
-        ProgressView(value: progress.fraction) {
-            Text("ダウンロード中")
-        } currentValueLabel: {
-            Text(progress.fraction.formatted(.percent.precision(.fractionLength(0))))
-                .monospacedDigit()
+        VStack(alignment: .leading, spacing: 8) {
+            if !progress.title.isEmpty {
+                Text(progress.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+            }
+
+            if let fraction = progress.fraction {
+                ProgressView(value: fraction) {
+                    Text(progress.phase)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } currentValueLabel: {
+                    Text(fraction.formatted(.percent.precision(.fractionLength(0))))
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(progress.phase)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let total = progress.total {
+                LabeledContent("受信済み", value: "\(modelBytes(progress.received)) / \(modelBytes(total))")
+                    .font(.caption)
+            } else if progress.received > 0 {
+                LabeledContent("受信済み", value: modelBytes(progress.received))
+                    .font(.caption)
+            }
+
+            if let rate = progress.bytesPerSecond, rate > 0 {
+                let perSecond = modelBytes(Int64(rate))
+                LabeledContent("転送速度", value: "\(perSecond)/秒")
+                    .font(.caption)
+            }
+
+            if let remaining = progress.secondsRemaining {
+                let estimate = Date().addingTimeInterval(remaining)
+                let seconds = Int(ceil(remaining))
+                LabeledContent("残り時間", value: Duration.seconds(seconds).formatted(.units()))
+                    .font(.caption)
+                LabeledContent("完了予定", value: estimate.formatted(date: .omitted, time: .shortened))
+                    .font(.caption)
+            } else if let fraction = progress.fraction {
+                LabeledContent("完了予定", value: fraction >= 1 ? "受信完了・準備中" : "転送速度を測定中")
+                    .font(.caption)
+            }
         }
-        LabeledContent("受信済み", value: "\(modelBytes(progress.received)) / \(modelBytes(progress.total))")
-        if let rate = progress.bytesPerSecond, rate > 0 {
-            let perSecond = modelBytes(Int64(rate))
-            LabeledContent("転送速度", value: "\(perSecond)/秒")
-        }
-        if let remaining = progress.secondsRemaining {
-            let estimate = Date().addingTimeInterval(remaining)
-            let seconds = Int(ceil(remaining))
-            LabeledContent("残り時間", value: Duration.seconds(seconds).formatted(.units()))
-            LabeledContent("完了予定", value: estimate.formatted(date: .omitted, time: .shortened))
-        } else {
-            LabeledContent("完了予定", value: progress.fraction >= 1 ? "受信完了" : "転送速度を測定中")
-        }
+        .padding(.vertical, 4)
     }
 }
 

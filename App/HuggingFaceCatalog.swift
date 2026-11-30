@@ -1,7 +1,62 @@
 import Foundation
 
-struct HubRepository: Decodable, Identifiable, Sendable {
+enum HubSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case downloads
+    case likes
+    case trending
+    case lastModified
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .downloads: return "ダウンロード順"
+        case .likes: return "いいね順"
+        case .trending: return "トレンド順"
+        case .lastModified: return "更新日順"
+        }
+    }
+
+    var apiValue: String {
+        switch self {
+        case .downloads: return "downloads"
+        case .likes: return "likes"
+        case .trending: return "trendingScore"
+        case .lastModified: return "lastModified"
+        }
+    }
+}
+
+enum LLMTaskFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case textGeneration
+    case multimodal
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "すべて"
+        case .textGeneration: return "テキスト"
+        case .multimodal: return "マルチモーダル"
+        }
+    }
+
+    var pipelineTag: String? {
+        switch self {
+        case .all: return nil
+        case .textGeneration: return "text-generation"
+        case .multimodal: return "image-text-to-text"
+        }
+    }
+}
+
+struct HubRepository: Decodable, Identifiable, Sendable, Equatable {
     let id: String
+    let downloads: Int
+    let likes: Int
+    let lastModified: String?
+    let pipelineTag: String?
     let gated: Gate?
 
     enum Gate: Decodable, Equatable, Sendable {
@@ -12,9 +67,45 @@ struct HubRepository: Decodable, Identifiable, Sendable {
             self = (try? value.decode(Bool.self)) == false ? .open : .restricted
         }
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, downloads, likes, lastModified, gated
+        case pipelineTag = "pipeline_tag"
+    }
+
+    init(
+        id: String,
+        downloads: Int = 0,
+        likes: Int = 0,
+        lastModified: String? = nil,
+        pipelineTag: String? = nil,
+        gated: Gate? = .open
+    ) {
+        self.id = id
+        self.downloads = downloads
+        self.likes = likes
+        self.lastModified = lastModified
+        self.pipelineTag = pipelineTag
+        self.gated = gated
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        downloads = (try? container.decode(Int.self, forKey: .downloads)) ?? 0
+        likes = (try? container.decode(Int.self, forKey: .likes)) ?? 0
+        lastModified = try? container.decode(String.self, forKey: .lastModified)
+        pipelineTag = try? container.decode(String.self, forKey: .pipelineTag)
+        gated = try? container.decode(Gate.self, forKey: .gated)
+    }
+
+    var shortModifiedDate: String? {
+        guard let lastModified, lastModified.count >= 10 else { return nil }
+        return String(lastModified.prefix(10))
+    }
 }
 
-struct HubModelFile: Identifiable, Sendable {
+struct HubModelFile: Identifiable, Sendable, Equatable {
     let repository: String
     let revision: String
     let path: String
@@ -22,6 +113,7 @@ struct HubModelFile: Identifiable, Sendable {
 
     var id: String { "\(repository)@\(revision):\(path)" }
     var name: String { (path as NSString).lastPathComponent }
+    var fit: ModelMemoryFit { ModelMemoryFit.estimate(sizeBytes: size) }
 
     var url: URL? {
         var components = URLComponents(string: "https://huggingface.co")
@@ -38,16 +130,24 @@ struct HubModelFile: Identifiable, Sendable {
 }
 
 enum HuggingFaceCatalog {
-    static func search(_ query: String) async throws -> [HubRepository] {
+    static func search(
+        _ query: String,
+        sort: HubSortOrder = .downloads,
+        taskFilter: LLMTaskFilter = .all
+    ) async throws -> [HubRepository] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var items = [
             URLQueryItem(name: "filter", value: "gguf"),
-            URLQueryItem(name: "pipeline_tag", value: "text-generation"),
-            URLQueryItem(name: "sort", value: "downloads"),
+            URLQueryItem(name: "sort", value: sort.apiValue),
             URLQueryItem(name: "direction", value: "-1"),
             URLQueryItem(name: "limit", value: "40")
         ]
-        if !trimmed.isEmpty { items.append(URLQueryItem(name: "search", value: trimmed)) }
+        if let pipelineTag = taskFilter.pipelineTag {
+            items.append(URLQueryItem(name: "pipeline_tag", value: pipelineTag))
+        }
+        if !trimmed.isEmpty {
+            items.append(URLQueryItem(name: "search", value: trimmed))
+        }
         let models: [HubRepository] = try await read("/api/models", items: items)
         return models.filter { $0.gated != .restricted && validRepository($0.id) }
     }
@@ -75,6 +175,7 @@ enum HuggingFaceCatalog {
             let components = entry.path.split(separator: "/", omittingEmptySubsequences: false)
             guard entry.type == "file", filename.hasSuffix(".gguf"), size > 0,
                   !filename.contains("mmproj"),
+                  !filename.hasPrefix("mtp-"),
                   filename.range(of: "-[0-9]{5}-of-[0-9]{5}\\.gguf$", options: .regularExpression) == nil,
                   !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }
             return HubModelFile(repository: repository, revision: revision.sha, path: entry.path, size: size)
@@ -82,11 +183,16 @@ enum HuggingFaceCatalog {
         .sorted { $0.size < $1.size }
     }
 
-    static func whisperRepositories(_ query: String) async throws -> [HubRepository] {
+    static func whisperRepositories(
+        _ query: String,
+        sort: HubSortOrder = .downloads
+    ) async throws -> [HubRepository] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let models: [HubRepository] = try await read("/api/models", items: [
             .init(name: "search", value: trimmed.isEmpty ? "whisperkit" : trimmed),
             .init(name: "pipeline_tag", value: "automatic-speech-recognition"),
+            .init(name: "sort", value: sort.apiValue),
+            .init(name: "direction", value: "-1"),
             .init(name: "limit", value: "30")
         ])
         return models.filter { $0.gated != .restricted && validRepository($0.id) }
@@ -103,6 +209,76 @@ enum HuggingFaceCatalog {
             }
             return WhisperVariant(repository: repository, folder: entry.path)
         }
+        .sorted { $0.folder.localizedStandardCompare($1.folder) == .orderedAscending }
+    }
+
+    static func whisperVariantSize(in repository: String, folder: String) async -> Int64? {
+        struct Entry: Decodable {
+            struct LFS: Decodable { let size: Int64 }
+            let type: String
+            let size: Int64?
+            let lfs: LFS?
+        }
+        guard validRepository(repository) else { return nil }
+        do {
+            let entries: [Entry] = try await read(
+                "/api/models/\(repository)/tree/main/\(folder)",
+                items: [.init(name: "recursive", value: "true")]
+            )
+            let total = entries.reduce(Int64(0)) { sum, entry in
+                guard entry.type == "file" else { return sum }
+                return sum + (entry.lfs?.size ?? entry.size ?? 0)
+            }
+            return total > 0 ? total : nil
+        } catch {
+            return nil
+        }
+    }
+
+    static func readme(for repository: String, revision: String = "main") async throws -> String {
+        guard validRepository(repository) else { throw URLError(.badURL) }
+        var components = URLComponents(string: "https://huggingface.co")
+        components?.path = "/\(repository)/raw/\(revision)/README.md"
+        guard let url = components?.url else { throw URLError(.badURL) }
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard let status = (response as? HTTPURLResponse)?.statusCode else {
+            throw ConversationError.message("モデル説明を取得できませんでした")
+        }
+        if status == 404 {
+            throw ConversationError.message("このリポジトリには README.md がありません")
+        }
+        guard status == 200 else {
+            throw ConversationError.message("モデル説明を取得できませんでした (HTTP \(status))")
+        }
+        let raw = String(decoding: data, as: UTF8.self)
+        return stripFrontmatter(raw)
+    }
+
+    static func webURL(for repository: String) -> URL? {
+        guard validRepository(repository) else { return nil }
+        var components = URLComponents(string: "https://huggingface.co")
+        components?.path = "/\(repository)"
+        return components?.url
+    }
+
+    static func compactCount(_ value: Int) -> String {
+        if value >= 1_000_000 {
+            return String(format: "%.1fM", Double(value) / 1_000_000)
+        }
+        if value >= 1_000 {
+            return String(format: "%.1fK", Double(value) / 1_000)
+        }
+        return String(value)
+    }
+
+    private static func stripFrontmatter(_ markdown: String) -> String {
+        let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
+        guard normalized.hasPrefix("---\n") else { return normalized.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let searchStart = normalized.index(normalized.startIndex, offsetBy: 4)
+        if let endRange = normalized.range(of: "\n---\n", range: searchStart..<normalized.endIndex) {
+            return String(normalized[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return normalized.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func validRepository(_ name: String) -> Bool {
@@ -113,7 +289,7 @@ enum HuggingFaceCatalog {
     private static func read<T: Decodable>(_ path: String, items: [URLQueryItem]) async throws -> T {
         var components = URLComponents(string: "https://huggingface.co")
         components?.path = path
-        components?.queryItems = items
+        components?.queryItems = items.isEmpty ? nil : items
         guard let url = components?.url else { throw URLError(.badURL) }
         let (data, response) = try await URLSession.shared.data(from: url)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
