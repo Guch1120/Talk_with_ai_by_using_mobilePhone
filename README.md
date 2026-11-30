@@ -74,3 +74,4 @@ PCのハンズフリーコマンドに `--stream` を追加します。PCは発�
 「モデル」→「ASR・TTSモデル」→「声を複製する」で、利用許諾のある参照音声またはFluidAudio PocketTTS対応の `_audio_prompt.bin` をファイルから取り込みます。参照音声はiPhone上で特徴量に変換し、特徴量を端末に保存します。初回にHugging FaceからPocketTTSモデルを準備します。合成言語は英語です。「設定」の会話言語を英語にしてから試します。PCで試作したQwen3-TTSと日本語の複製音声はこの取り込み形式に対応していません。
 
 [実機チェック表](Docs/DeviceTest-6.1.md)
+[開発・検証状況](Docs/Status.md)
