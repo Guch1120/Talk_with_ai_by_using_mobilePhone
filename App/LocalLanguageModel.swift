@@ -239,12 +239,14 @@ private final class GGUFSession: @unchecked Sendable {
         }
         let threads = Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)))
         let preferQ8KV = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
+        let ctxSize = UInt32(2048)
+        let bSize = UInt32(512)
 
         func makeContext(quantizedKV: Bool) -> OpaquePointer? {
             var options = llama_context_default_params()
-            options.n_ctx = UInt32(contextSize)
-            options.n_batch = UInt32(batchSize)
-            options.n_ubatch = UInt32(batchSize)
+            options.n_ctx = ctxSize
+            options.n_batch = bSize
+            options.n_ubatch = bSize
             options.n_threads = threads
             options.n_threads_batch = threads
             options.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
