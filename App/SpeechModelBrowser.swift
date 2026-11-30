@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct WhisperHubBrowser: View {
     @ObservedObject var models: SpeechModelStore
+    var otherModelsBytes: Int64 = 0
     @State private var query = "whisperkit"
     @State private var sortOrder: HubSortOrder = .downloads
     @State private var languageFilter: ASRLanguageFilter = .all
@@ -34,15 +35,16 @@ struct WhisperHubBrowser: View {
                 }
             }
 
-            Section("おすすめ・直接指定") {
+            Section {
                 NavigationLink {
                     WhisperRepositoryDetailView(
                         repository: HubRepository(id: manualRepository.trimmingCharacters(in: .whitespaces)),
-                        models: models
+                        models: models,
+                        otherModelsBytes: otherModelsBytes
                     )
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("公式 WhisperKit CoreML")
+                        Text("公式 WhisperKit CoreML（ANE最適化）")
                             .font(.subheadline.weight(.semibold))
                         Text("argmaxinc/whisperkit-coreml")
                             .font(.caption)
@@ -58,11 +60,16 @@ struct WhisperHubBrowser: View {
                     NavigationLink("開く") {
                         WhisperRepositoryDetailView(
                             repository: HubRepository(id: manualRepository.trimmingCharacters(in: .whitespaces)),
-                            models: models
+                            models: models,
+                            otherModelsBytes: otherModelsBytes
                         )
                     }
                     .disabled(manualRepository.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
+            } header: {
+                Text("おすすめ・直接指定")
+            } footer: {
+                Text("WhisperKit は Core ML / Apple Neural Engine (ANE) 向けに最適化されており、CPU・GPU の負荷を抑えつつオフラインで高精度・高速に音声認識できます。")
             }
 
             Section("検索結果（\(sortOrder.label)）") {
@@ -81,7 +88,11 @@ struct WhisperHubBrowser: View {
                 }
                 ForEach(repositories) { repository in
                     NavigationLink {
-                        WhisperRepositoryDetailView(repository: repository, models: models)
+                        WhisperRepositoryDetailView(
+                            repository: repository,
+                            models: models,
+                            otherModelsBytes: otherModelsBytes
+                        )
                     } label: {
                         HubRepositoryRow(repository: repository)
                     }
@@ -146,6 +157,7 @@ private struct WhisperRepositoryDetailView: View {
 
     let repository: HubRepository
     @ObservedObject var models: SpeechModelStore
+    var otherModelsBytes: Int64 = 0
     @AppStorage("conversation.language") private var conversationLanguage = "ja"
     @State private var selectedTab: Tab = .variants
     @State private var variantLanguageFilter: VariantLanguageFilter = .multilingual
@@ -271,10 +283,10 @@ private struct WhisperRepositoryDetailView: View {
                             )
                         }
 
-                        ModelMemoryBar(
-                            estimatedBytes: ModelMemoryEstimator.asrMemoryBytes(modelLabel: variant.folder, installedSize: nil),
-                            limitBytes: DeviceMemorySnapshot.capture().processLimit,
-                            label: "ロード時メモリ目安"
+                        FastResponseFitView(
+                            candidateBytes: ModelMemoryEstimator.asrMemoryBytes(modelLabel: variant.folder, installedSize: nil),
+                            otherModelsBytes: otherModelsBytes,
+                            limitBytes: DeviceMemorySnapshot.capture().processLimit
                         )
 
                         Button {

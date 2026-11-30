@@ -51,6 +51,90 @@ enum LLMTaskFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum LLMStyleFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case qat
+    case uncensored
+    case japanese
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "すべて"
+        case .qat: return "QAT"
+        case .uncensored: return "無検閲"
+        case .japanese: return "日本語"
+        }
+    }
+
+    var searchKeyword: String? {
+        switch self {
+        case .all: return nil
+        case .qat: return "qat"
+        case .uncensored: return "abliterated"
+        case .japanese: return nil
+        }
+    }
+
+    var filterTag: String? {
+        switch self {
+        case .japanese: return "ja"
+        default: return nil
+        }
+    }
+}
+
+enum GGUFQuantFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case q4
+    case q5q6
+    case q8
+    case iq
+    case qat
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "すべて"
+        case .q4: return "Q4"
+        case .q5q6: return "Q5/Q6"
+        case .q8: return "Q8"
+        case .iq: return "IQ (超軽量)"
+        case .qat: return "QAT"
+        }
+    }
+
+    func matches(_ file: HubModelFile) -> Bool {
+        let lower = file.name.lowercased()
+        switch self {
+        case .all: return true
+        case .q4: return lower.contains("q4_") || lower.contains("q4-") || lower.contains("q4.")
+        case .q5q6: return lower.contains("q5_") || lower.contains("q6_") || lower.contains("q5-") || lower.contains("q6-")
+        case .q8: return lower.contains("q8_") || lower.contains("q8-")
+        case .iq: return lower.contains("iq")
+        case .qat: return file.isQAT
+        }
+    }
+}
+
+enum GGUFFileSort: String, CaseIterable, Identifiable, Sendable {
+    case sizeAsc
+    case sizeDesc
+    case nameAsc
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .sizeAsc: return "容量が小さい順"
+        case .sizeDesc: return "容量が大きい順"
+        case .nameAsc: return "ファイル名順"
+        }
+    }
+}
+
 enum ASRLanguageFilter: String, CaseIterable, Identifiable, Sendable {
     case all
     case japanese
@@ -139,6 +223,19 @@ struct HubModelFile: Identifiable, Sendable, Equatable {
     var name: String { (path as NSString).lastPathComponent }
     var fit: ModelMemoryFit { ModelMemoryFit.estimate(sizeBytes: size) }
 
+    var isQAT: Bool {
+        name.lowercased().contains("qat") || repository.lowercased().contains("qat")
+    }
+
+    var quantTag: String? {
+        let upper = name.uppercased()
+        let pattern = "(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|BF16|F16|F32)"
+        if let range = upper.range(of: pattern, options: .regularExpression) {
+            return String(upper[range])
+        }
+        return nil
+    }
+
     var url: URL? {
         var components = URLComponents(string: "https://huggingface.co")
         components?.path = "/\(repository)/resolve/\(revision)/\(path)"
@@ -157,20 +254,28 @@ enum HuggingFaceCatalog {
     static func search(
         _ query: String,
         sort: HubSortOrder = .downloads,
-        taskFilter: LLMTaskFilter = .all
+        taskFilter: LLMTaskFilter = .all,
+        styleFilter: LLMStyleFilter = .all
     ) async throws -> [HubRepository] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveQuery = trimmed
+        if let keyword = styleFilter.searchKeyword, !effectiveQuery.localizedCaseInsensitiveContains(keyword) {
+            effectiveQuery = effectiveQuery.isEmpty ? keyword : "\(effectiveQuery) \(keyword)"
+        }
         var items = [
             URLQueryItem(name: "filter", value: "gguf"),
             URLQueryItem(name: "sort", value: sort.apiValue),
             URLQueryItem(name: "direction", value: "-1"),
             URLQueryItem(name: "limit", value: "40")
         ]
+        if let tag = styleFilter.filterTag {
+            items.append(URLQueryItem(name: "filter", value: tag))
+        }
         if let pipelineTag = taskFilter.pipelineTag {
             items.append(URLQueryItem(name: "pipeline_tag", value: pipelineTag))
         }
-        if !trimmed.isEmpty {
-            items.append(URLQueryItem(name: "search", value: trimmed))
+        if !effectiveQuery.isEmpty {
+            items.append(URLQueryItem(name: "search", value: effectiveQuery))
         }
         let models: [HubRepository] = try await read("/api/models", items: items)
         return models.filter { $0.gated != .restricted && validRepository($0.id) }

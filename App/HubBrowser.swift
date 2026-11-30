@@ -5,16 +5,67 @@ struct HubBrowser: View {
     @State private var query = ""
     @State private var sortOrder: HubSortOrder = .downloads
     @State private var taskFilter: LLMTaskFilter = .all
+    @State private var styleFilter: LLMStyleFilter = .all
     @State private var repositories: [HubRepository] = []
     @State private var message: String?
     @State private var loading = false
 
+    private let quickTags: [(label: String, query: String)] = [
+        ("Gemma 4", "gemma-4"),
+        ("Qwen3", "qwen3"),
+        ("LFM2", "lfm2"),
+        ("Phi-4", "phi-4-mini"),
+        ("Llama 3.2", "llama-3.2"),
+        ("SmolLM3", "smollm3"),
+        ("QAT", "qat"),
+        ("無検閲", "abliterated"),
+        ("日本語", "japanese")
+    ]
+
     var body: some View {
         List {
-            Section {
+            Section("クイック検索タグ") {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(quickTags, id: \.label) { tag in
+                            Button {
+                                query = tag.query
+                                Task { await search() }
+                            } label: {
+                                Text(tag.label)
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        query.localizedCaseInsensitiveContains(tag.query)
+                                            ? Color.accentColor
+                                            : Color(.secondarySystemFill),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(
+                                        query.localizedCaseInsensitiveContains(tag.query)
+                                            ? Color.white
+                                            : Color.primary
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            Section("絞り込み・並び替え") {
                 Picker("用途", selection: $taskFilter) {
                     ForEach(LLMTaskFilter.allCases) { filter in
                         Text(filter.label).tag(filter)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Picker("種類・タグ", selection: $styleFilter) {
+                    ForEach(LLMStyleFilter.allCases) { style in
+                        Text(style.label).tag(style)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -59,12 +110,13 @@ struct HubBrowser: View {
         }
         .navigationTitle("Hugging Face LLM")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "例: gemma-4, qwen2.5, lfm")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "例: gemma-4, qwen3, lfm2, qat, abliterated")
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .onSubmit(of: .search) { Task { await search() } }
         .onChange(of: sortOrder) { _, _ in Task { await search() } }
         .onChange(of: taskFilter) { _, _ in Task { await search() } }
+        .onChange(of: styleFilter) { _, _ in Task { await search() } }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("検索") { Task { await search() } }
@@ -83,7 +135,12 @@ struct HubBrowser: View {
         message = nil
         defer { loading = false }
         do {
-            repositories = try await HuggingFaceCatalog.search(query, sort: sortOrder, taskFilter: taskFilter)
+            repositories = try await HuggingFaceCatalog.search(
+                query,
+                sort: sortOrder,
+                taskFilter: taskFilter,
+                styleFilter: styleFilter
+            )
             if repositories.isEmpty {
                 message = "公開GGUFの検索結果がありません"
             }
@@ -137,12 +194,26 @@ private struct HubRepositoryDetailView: View {
     let repository: HubRepository
     @ObservedObject var probe: AudioProbe
     @State private var selectedTab: Tab = .files
+    @State private var quantFilter: GGUFQuantFilter = .all
+    @State private var fileSort: GGUFFileSort = .sizeAsc
     @State private var files: [HubModelFile] = []
     @State private var filesLoading = false
     @State private var filesMessage: String?
     @State private var readmeText: String?
     @State private var readmeLoading = false
     @State private var readmeError: String?
+
+    private var displayedFiles: [HubModelFile] {
+        let filtered = files.filter { quantFilter.matches($0) }
+        switch fileSort {
+        case .sizeAsc:
+            return filtered.sorted { $0.size < $1.size }
+        case .sizeDesc:
+            return filtered.sorted { $0.size > $1.size }
+        case .nameAsc:
+            return filtered.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -185,7 +256,11 @@ private struct HubRepositoryDetailView: View {
     }
 
     private var filesContent: some View {
-        List {
+        let memSnapshot = DeviceMemorySnapshot.capture()
+        let otherModelsBytes = probe.estimatedASRBytes + probe.estimatedTTSBytes
+        let kvQuantized = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
+
+        return List {
             Section {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(repository.id)
@@ -203,6 +278,11 @@ private struct HubRepositoryDetailView: View {
                 if let size = probe.freeStorage {
                     LabeledContent("端末の空き容量", value: modelBytes(size))
                 }
+                LabeledContent(
+                    "現在のASR+TTS推定メモリ",
+                    value: modelBytes(otherModelsBytes)
+                )
+                .font(.caption)
             }
 
             if let progress = probe.downloadProgress {
@@ -220,39 +300,59 @@ private struct HubRepositoryDetailView: View {
             }
 
             Section("GGUFファイル") {
+                if !files.isEmpty {
+                    Picker("量子化フィルタ", selection: $quantFilter) {
+                        ForEach(GGUFQuantFilter.allCases) { filter in
+                            Text(filter.label).tag(filter)
+                        }
+                    }
+                    Picker("並び替え", selection: $fileSort) {
+                        ForEach(GGUFFileSort.allCases) { sort in
+                            Text(sort.label).tag(sort)
+                        }
+                    }
+                }
+
                 if filesLoading {
                     ProgressView("ファイル一覧を取得中...")
                 } else if let filesMessage {
                     Text(filesMessage)
                         .foregroundStyle(.secondary)
+                } else if !files.isEmpty && displayedFiles.isEmpty {
+                    Text("選択した量子化フィルタに一致するファイルがありません。「すべて」に切り替えてください。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
 
-                ForEach(files) { file in
+                ForEach(displayedFiles) { file in
                     let isInstalled = probe.installedModels.contains { $0.id == file.name }
-                    let kvQuantized = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
-                    let memLimit = DeviceMemorySnapshot.capture().processLimit
                     let estMem = ModelMemoryEstimator.llmMemoryBytes(fileSize: file.size, kvQuantized: kvQuantized)
                     VStack(alignment: .leading, spacing: 8) {
                         Text(file.name)
                             .font(.subheadline.weight(.medium))
                             .lineLimit(2)
 
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             Text(modelBytes(file.size))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
 
-                            StatusBadge(
-                                text: file.fit.label,
-                                color: fitColor(file.fit)
-                            )
-
+                            if let quant = file.quantTag {
+                                StatusBadge(text: quant, color: .indigo)
+                            }
+                            if file.isQAT {
+                                StatusBadge(text: "QAT", color: .purple)
+                            }
                             if isInstalled {
                                 StatusBadge(text: "保存済", color: .green)
                             }
                         }
 
-                        ModelMemoryBar(estimatedBytes: estMem, limitBytes: memLimit, label: "ロード時メモリ目安")
+                        FastResponseFitView(
+                            candidateBytes: estMem,
+                            otherModelsBytes: otherModelsBytes,
+                            limitBytes: memSnapshot.processLimit
+                        )
 
                         Button {
                             Task { await probe.downloadModel(file) }
@@ -322,14 +422,6 @@ private struct HubRepositoryDetailView: View {
             if !Task.isCancelled {
                 readmeError = error.localizedDescription
             }
-        }
-    }
-
-    private func fitColor(_ fit: ModelMemoryFit) -> Color {
-        switch fit {
-        case .comfortable: return .green
-        case .tight: return .orange
-        case .tooLarge: return .red
         }
     }
 }

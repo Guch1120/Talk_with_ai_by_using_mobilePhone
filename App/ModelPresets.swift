@@ -7,7 +7,8 @@ struct RecommendedPreset: Identifiable, Sendable {
             llmRepository: String,
             llmPreferredQuant: String,
             whisperVariant: WhisperVariant?,
-            ttsEngine: SynthesisEngine
+            ttsEngine: SynthesisEngine,
+            recommendedMode: MemoryManagementMode
         )
         case fullDuplex(engine: HaruEngine)
     }
@@ -23,8 +24,8 @@ struct RecommendedPreset: Identifiable, Sendable {
     static let all: [RecommendedPreset] = [
         RecommendedPreset(
             id: "fast-qwen3-0.6b",
-            title: "軽量・爆速",
-            badge: "iPhone 11 / 省メモリ",
+            title: "軽量・爆速（高速応答モード）",
+            badge: "iPhone 11 / 最速",
             subtitle: "全モデル常駐で最速応答。まず試すのに最適です。",
             estimatedMemoryBytes: 750 * 1_048_576,
             summaryLine: "ASR: iPhone標準 ・ LLM: Qwen3-0.6B ・ TTS: iPhone標準",
@@ -32,14 +33,30 @@ struct RecommendedPreset: Identifiable, Sendable {
                 llmRepository: "unsloth/Qwen3-0.6B-GGUF",
                 llmPreferredQuant: "q4_k_m",
                 whisperVariant: nil,
-                ttsEngine: .apple
+                ttsEngine: .apple,
+                recommendedMode: .fastResponse
+            )
+        ),
+        RecommendedPreset(
+            id: "fast-lfm2-1.2b",
+            title: "超高速ハイブリッド（LFM2）",
+            badge: "高速応答・軽量",
+            subtitle: "LiquidAI の LFM2-1.2B。生成が非常に速く音声会話と好相性です。",
+            estimatedMemoryBytes: 1_250 * 1_048_576,
+            summaryLine: "ASR: iPhone標準 ・ LLM: LFM2-1.2B ・ TTS: Kokoro 日本語",
+            kind: .pipeline(
+                llmRepository: "LiquidAI/LFM2-1.2B-GGUF",
+                llmPreferredQuant: "q4_k_m",
+                whisperVariant: nil,
+                ttsEngine: .kokoroJapanese,
+                recommendedMode: .fastResponse
             )
         ),
         RecommendedPreset(
             id: "balanced-qwen3-1.7b",
-            title: "バランス日本語",
+            title: "バランス日本語（高速応答モード）",
             badge: "iPhone 16 おすすめ",
-            subtitle: "自然な日本語音声と高精度な認識・応答を両立します。",
+            subtitle: "全常駐のまま自然な日本語音声と高精度な認識・応答を両立します。",
             estimatedMemoryBytes: 2_700 * 1_048_576,
             summaryLine: "ASR: whisper-small (多言語) ・ LLM: Qwen3-1.7B ・ TTS: Kokoro 日本語",
             kind: .pipeline(
@@ -49,14 +66,15 @@ struct RecommendedPreset: Identifiable, Sendable {
                     repository: "argmaxinc/whisperkit-coreml",
                     folder: "openai_whisper-small"
                 ),
-                ttsEngine: .kokoroJapanese
+                ttsEngine: .kokoroJapanese,
+                recommendedMode: .fastResponse
             )
         ),
         RecommendedPreset(
             id: "quality-gemma4-e2b",
-            title: "高品質日本語（大型LLM）",
-            badge: "省メモリ自動推奨",
-            subtitle: "表現力の高い Gemma 4 E2B と高精度 Whisper の構成です。",
+            title: "高品質日本語（高知能モード）",
+            badge: "順次ロード・高精度",
+            subtitle: "Gemma 4 E2B + 大型 Whisper + Kokoro。高知能モードで安定動作します。",
             estimatedMemoryBytes: 4_800 * 1_048_576,
             summaryLine: "ASR: whisper-large-v3_turbo ・ LLM: Gemma 4 E2B ・ TTS: Kokoro 日本語",
             kind: .pipeline(
@@ -66,7 +84,8 @@ struct RecommendedPreset: Identifiable, Sendable {
                     repository: "argmaxinc/whisperkit-coreml",
                     folder: "openai_whisper-large-v3_turbo"
                 ),
-                ttsEngine: .kokoroJapanese
+                ttsEngine: .kokoroJapanese,
+                recommendedMode: .highIntelligence
             )
         ),
         RecommendedPreset(

@@ -286,3 +286,72 @@ struct CombinedMemoryBarView: View {
         }
     }
 }
+
+/// Evaluates whether selecting a candidate model will fit in RAM together with the other two active models
+/// under Fast Response (all-resident) mode.
+struct FastResponseFitView: View {
+    let candidateBytes: Int64
+    let otherModelsBytes: Int64
+    let limitBytes: Int64
+
+    private var totalBytes: Int64 {
+        candidateBytes + otherModelsBytes
+    }
+
+    private var ratio: Double {
+        guard limitBytes > 0 else { return 0 }
+        return Double(totalBytes) / Double(limitBytes)
+    }
+
+    private var badge: (text: String, icon: String, color: Color) {
+        if ratio <= 0.82 {
+            return ("高速応答OK（合計約 \(modelBytes(totalBytes))）", "bolt.fill", .green)
+        }
+        if ratio <= 0.95 {
+            return ("高速応答ギリギリ（合計約 \(modelBytes(totalBytes))）", "exclamationmark.triangle.fill", .orange)
+        }
+        return ("高速応答は超過 → 高知能モード推奨（合計約 \(modelBytes(totalBytes))）", "brain.head.profile", .red)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Image(systemName: badge.icon)
+                    .font(.caption2)
+                Text(badge.text)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Text("\(Int(min(999, round(ratio * 100))))%")
+                    .font(.caption2.weight(.bold))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(badge.color)
+
+            GeometryReader { geo in
+                let width = geo.size.width
+                let otherW = width * min(1, Double(otherModelsBytes) / Double(max(1, limitBytes)))
+                let candW = width * min(1, Double(candidateBytes) / Double(max(1, limitBytes)))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color(.tertiarySystemFill))
+                    HStack(spacing: 1) {
+                        if otherModelsBytes > 0 {
+                            Rectangle()
+                                .fill(Color.secondary.opacity(0.45))
+                                .frame(width: max(2, otherW))
+                        }
+                        if candidateBytes > 0 {
+                            Rectangle()
+                                .fill(badge.color)
+                                .frame(width: max(3, candW))
+                        }
+                    }
+                    .frame(maxWidth: width, alignment: .leading)
+                    .clipShape(Capsule())
+                }
+            }
+            .frame(height: 6)
+        }
+    }
+}

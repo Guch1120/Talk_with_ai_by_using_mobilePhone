@@ -10,10 +10,10 @@ struct MainTabs: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("conversation.language") private var language = "ja"
     @AppStorage("llm.kvCacheQuantized") private var kvCacheQuantized = true
-    @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.auto.rawValue
+    @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
 
     private var memoryMode: MemoryManagementMode {
-        MemoryManagementMode(rawValue: memoryModeRaw) ?? .auto
+        MemoryManagementMode.resolve(memoryModeRaw)
     }
 
     var body: some View {
@@ -53,11 +53,12 @@ struct MainTabs: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
-                        Picker("モデル常駐・解放", selection: $memoryModeRaw) {
+                        Picker("実行モード", selection: $memoryModeRaw) {
                             ForEach(MemoryManagementMode.allCases) { mode in
                                 Text(mode.label).tag(mode.rawValue)
                             }
                         }
+                        .pickerStyle(.segmented)
                         Text(memoryMode.description)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -132,7 +133,7 @@ struct ActiveModelsSummaryCard: View {
             if allowQuickLoad && probe.hasAnyPendingModelLoad {
                 Divider()
                 if probe.shouldOffloadBetweenStages {
-                    Label("大型モデル構成のため、会話時に省メモリ順で自動ロード・解放します。", systemImage: "memorychip")
+                    Label("高知能モード中：推論ごとにASR→LLM→TTSを順番にロード・解放します。", systemImage: "brain.head.profile")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -295,9 +296,14 @@ private struct ConversationTab: View {
     @ObservedObject var fullDuplex: FullDuplexStore
     @AppStorage("conversation.language") private var language = "ja"
     @AppStorage("conversation.mode") private var modeRaw = Mode.pipeline.rawValue
+    @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
 
     private var selectedMode: Mode {
         Mode(rawValue: modeRaw) ?? .pipeline
+    }
+
+    private var memoryMode: MemoryManagementMode {
+        MemoryManagementMode.resolve(memoryModeRaw)
     }
 
     var body: some View {
@@ -339,6 +345,25 @@ private struct ConversationTab: View {
                     isSequentialOffload: probe.shouldOffloadBetweenStages
                 )
                 ConversationBudgetView(budget: probe.conversationBudget)
+            }
+
+            Section("実行モード") {
+                Picker("実行モード", selection: $memoryModeRaw) {
+                    ForEach(MemoryManagementMode.allCases) { mode in
+                        Text(mode.label).tag(mode.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(probe.isStandaloneBusy)
+
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: memoryMode == .fastResponse ? "bolt.fill" : "brain.head.profile")
+                        .foregroundStyle(memoryMode == .fastResponse ? .green : .purple)
+                        .padding(.top, 2)
+                    Text(memoryMode.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if language == "ja" && speechModels.isActiveASREnglishOnly {
@@ -642,10 +667,10 @@ private struct ModelsTab: View {
                         }
                     }
 
-                    ModelMemoryBar(
-                        estimatedBytes: ModelMemoryEstimator.llmMemoryBytes(fileSize: model.size, kvQuantized: kvCacheQuantized),
-                        limitBytes: memorySnapshot.processLimit,
-                        label: "推定使用メモリ"
+                    FastResponseFitView(
+                        candidateBytes: ModelMemoryEstimator.llmMemoryBytes(fileSize: model.size, kvQuantized: kvCacheQuantized),
+                        otherModelsBytes: probe.estimatedASRBytes + probe.estimatedTTSBytes,
+                        limitBytes: memorySnapshot.processLimit
                     )
 
                     HStack(spacing: 10) {
@@ -786,10 +811,10 @@ private struct ModelsTab: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    ModelMemoryBar(
-                        estimatedBytes: ModelMemoryEstimator.asrMemoryBytes(modelLabel: model.id, installedSize: model.size),
-                        limitBytes: memorySnapshot.processLimit,
-                        label: "推定使用メモリ"
+                    FastResponseFitView(
+                        candidateBytes: ModelMemoryEstimator.asrMemoryBytes(modelLabel: model.id, installedSize: model.size),
+                        otherModelsBytes: probe.estimatedLLMBytes + probe.estimatedTTSBytes,
+                        limitBytes: memorySnapshot.processLimit
                     )
                     HStack(spacing: 10) {
                         if isLoaded {
@@ -827,13 +852,20 @@ private struct ModelsTab: View {
             }
         }
 
-        Section("WhisperKitモデルを追加") {
+        Section {
             NavigationLink {
-                WhisperHubBrowser(models: speechModels)
+                WhisperHubBrowser(
+                    models: speechModels,
+                    otherModelsBytes: probe.estimatedLLMBytes + probe.estimatedTTSBytes
+                )
             } label: {
-                Label("Hugging FaceでASRモデルを検索", systemImage: "magnifyingglass")
+                Label("Hugging FaceでWhisperKitを検索", systemImage: "magnifyingglass")
             }
             .disabled(speechModels.isPreparing)
+        } header: {
+            Text("WhisperKitモデルを追加")
+        } footer: {
+            Text("WhisperKit は Core ML / Apple Neural Engine (ANE) に最適化されており、CPU・GPUの負荷を抑えながらオフラインで高精度・高速に認識できるためおすすめです。")
         }
     }
 
@@ -865,10 +897,10 @@ private struct ModelsTab: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    ModelMemoryBar(
-                        estimatedBytes: ModelMemoryEstimator.ttsMemoryBytes(engine: engine),
-                        limitBytes: memorySnapshot.processLimit,
-                        label: "推定使用メモリ"
+                    FastResponseFitView(
+                        candidateBytes: ModelMemoryEstimator.ttsMemoryBytes(engine: engine),
+                        otherModelsBytes: probe.estimatedASRBytes + probe.estimatedLLMBytes,
+                        limitBytes: memorySnapshot.processLimit
                     )
 
                     HStack(spacing: 10) {

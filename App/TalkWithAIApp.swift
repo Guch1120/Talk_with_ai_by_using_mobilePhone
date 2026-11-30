@@ -5,28 +5,42 @@ import Speech
 import SwiftUI
 
 enum MemoryManagementMode: String, CaseIterable, Identifiable {
-    case auto
-    case sequential
-    case keepResident
+    case fastResponse
+    case highIntelligence
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .auto: return "自動（推奨）"
-        case .sequential: return "省メモリ（推論ごとに解放）"
-        case .keepResident: return "常駐（速度優先）"
+        case .fastResponse: return "高速応答モード"
+        case .highIntelligence: return "高知能モード"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .fastResponse: return "全常駐・最速"
+        case .highIntelligence: return "順次ロード・省メモリ"
         }
     }
 
     var description: String {
         switch self {
-        case .auto:
-            return "大型LLMと音声モデルを併用する時のみ推論ごとに一時解放してクラッシュを防ぎます。"
-        case .sequential:
-            return "ASR・LLM・TTSを順番にロード・解放します。メモリ4GBの端末や大型モデル向けです。"
-        case .keepResident:
-            return "全モデルをメモリに常駐させます。軽量モデルで最速応答になりますが、大型モデルでは落ちる場合があります。"
+        case .fastResponse:
+            return "ASR・LLM・TTSのすべてをメモリに載せたまま会話します。モデル切り替えの待ち時間がなく最速で応答しますが、3つの合計メモリが端末上限に収まる構成にする必要があります。"
+        case .highIntelligence:
+            return "ASR → LLM → TTSの順に1モデルずつロードし、使い終わったら即解放します。毎ターン数秒の切り替え時間がかかりますが、Gemma 4 E2Bや大型Whisperなど高性能モデル同士でもOOMで落ちずに動かせます。"
+        }
+    }
+
+    static func resolve(_ raw: String?) -> MemoryManagementMode {
+        switch raw {
+        case MemoryManagementMode.fastResponse.rawValue, "keepResident":
+            return .fastResponse
+        case MemoryManagementMode.highIntelligence.rawValue, "sequential":
+            return .highIntelligence
+        default:
+            return .fastResponse
         }
     }
 }
@@ -105,22 +119,12 @@ final class AudioProbe: ObservableObject {
         needsLLMLoad || speechModels.needsASRLoad || speechModels.needsTTSLoad
     }
 
+    var currentMemoryMode: MemoryManagementMode {
+        MemoryManagementMode.resolve(UserDefaults.standard.string(forKey: "memory.managementMode"))
+    }
+
     var shouldOffloadBetweenStages: Bool {
-        let raw = UserDefaults.standard.string(forKey: "memory.managementMode") ?? MemoryManagementMode.auto.rawValue
-        let mode = MemoryManagementMode(rawValue: raw) ?? .auto
-        switch mode {
-        case .sequential:
-            return true
-        case .keepResident:
-            return false
-        case .auto:
-            let hasHeavySpeech = speechModels.transcriptionModel != nil || !speechModels.synthesisEngine.isBuiltIn
-            guard hasHeavySpeech else { return false }
-            let llmSize = installedModels.first(where: { $0.id == (loadedModelID ?? activeModelID) })?.size
-                ?? installedModelSize ?? 0
-            let threshold = Int64(Double(ProcessInfo.processInfo.physicalMemory) * 0.22)
-            return llmSize >= threshold
-        }
+        currentMemoryMode == .highIntelligence
     }
 
     func loadActiveLLM() async {
@@ -162,8 +166,9 @@ final class AudioProbe: ObservableObject {
                 modelStatus = "プリセット「\(preset.title)」を適用しました。会話タブから開始できます。"
             }
 
-        case let .pipeline(llmRepository, preferredQuant, whisperVariant, ttsEngine):
+        case let .pipeline(llmRepository, preferredQuant, whisperVariant, ttsEngine, recommendedMode):
             UserDefaults.standard.set("ASR+LLM+TTS", forKey: "conversation.mode")
+            UserDefaults.standard.set(recommendedMode.rawValue, forKey: "memory.managementMode")
             modelStatus = "プリセット「\(preset.title)」: モデル情報を取得中..."
 
             // 1. ASR
