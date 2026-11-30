@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SpeechModelBrowser: View {
     @ObservedObject var models: SpeechModelStore
@@ -8,6 +9,7 @@ struct SpeechModelBrowser: View {
     @State private var repositories: [HubRepository] = []
     @State private var variants: [WhisperVariant] = []
     @State private var loading = false
+    @State private var importingVoice = false
     @State private var message: String?
 
     var body: some View {
@@ -55,13 +57,17 @@ struct SpeechModelBrowser: View {
                 ForEach(SynthesisEngine.allCases) { engine in
                     Button(engine.rawValue) { Task { await models.prepareSynthesis(engine) } }
                 }
-                Text("Kokoroの日本語・英語モデルはHugging Faceから取得します。")
+                Button("声を複製する（音声／PocketTTS .bin）") { importingVoice = true }
+                Text("PocketTTSの複製音声は英語用です。自分の声、または利用許諾のある音声を選びます。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             .disabled(models.isPreparing)
         }
         .navigationTitle("音声モデル")
+        .fileImporter(isPresented: $importingVoice, allowedContentTypes: [.audio, .data]) { result in
+            Task { await models.importClonedVoice(result) }
+        }
     }
 
     private func searchRepositories() async {

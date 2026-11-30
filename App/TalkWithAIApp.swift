@@ -18,6 +18,13 @@ struct TalkWithAIApp: App {
 @MainActor
 final class AudioProbe: ObservableObject {
     @Published private(set) var status = "停止中"
+    @Published private(set) var standaloneStatus = "待機中"
+    @Published private(set) var isRecording = false
+    @Published private(set) var isStandaloneBusy = false
+
+    private let standaloneAudio = StandaloneAudio()
+    private var standaloneTask: Task<Void, Never>?
+    private var recordingTimer: Task<Void, Never>?
     @Published private(set) var isRunning = false
 
     @Published private(set) var modelStatus = FileManager.default.fileExists(
@@ -134,7 +141,57 @@ final class AudioProbe: ObservableObject {
         speechAuthorization = SFSpeechRecognizer.authorizationStatus()
     }
 
+    func toggleStandaloneRecording() async {
+        if isRecording {
+            finishStandaloneRecording()
+            return
+        }
+        guard !isRunning, !isStandaloneBusy else { return }
+        isStandaloneBusy = true
+        do {
+            try await standaloneAudio.record()
+            standaloneStatus = "録音中"
+            isRecording = true
+            recordingTimer = Task {
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                    finishStandaloneRecording()
+                } catch {}
+            }
+        } catch {
+            isStandaloneBusy = false
+            standaloneStatus = error.localizedDescription
+        }
+    }
+
+    private func finishStandaloneRecording() {
+        guard isRecording else { return }
+        recordingTimer?.cancel()
+        recordingTimer = nil
+        isRecording = false
+        standaloneTask = Task {
+            defer {
+                isStandaloneBusy = false
+                standaloneTask = nil
+            }
+            do {
+                let pcm = try standaloneAudio.endRecording()
+                let result = try await generateTurn(pcm) { standaloneStatus = $0 }
+                standaloneStatus = "応答を再生中"
+                try await standaloneAudio.play(result.wave)
+                standaloneStatus = "待機中"
+            } catch {
+                standaloneStatus = Task.isCancelled ? "停止しました" : error.localizedDescription
+            }
+        }
+    }
+
+    func cancelStandalonePlayback() {
+        standaloneTask?.cancel()
+    }
+
     func start() {
+        guard !isStandaloneBusy else { return }
         do {
             let parameters = NWParameters.tcp
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: 8765)
@@ -199,6 +256,10 @@ final class AudioProbe: ObservableObject {
                     return
                 }
                 let header = data.reduce(0) { ($0 << 8) | Int($1) }
+                if header == 0x2000_0000 {
+                    self.startStreaming(connection)
+                    return
+                }
                 let isConversation = (header & 0x8000_0000) != 0
                 let includeText = isConversation && (header & 0x4000_0000) != 0
                 let byteCount = header & 0x3fff_ffff
@@ -233,59 +294,18 @@ final class AudioProbe: ObservableObject {
     }
 
     private func startConversation(_ audio: Data, includeText: Bool, connection: NWConnection) {
-        transcript = ""
-        reply = ""
-        status = "音声を認識中"
-        let defaults = UserDefaults.standard
-        let name = defaults.string(forKey: "character.name") ?? ""
-        let instruction = defaults.string(forKey: "character.systemPrompt") ?? ""
-        let memory = defaults.string(forKey: "character.longTermMemory") ?? ""
-        let language = defaults.string(forKey: "conversation.language") ?? "ja"
-        let instructionLanguage = language == "en" ? "Answer naturally and briefly in English."
-            : "日本語で短く自然に答えてください。"
-        let system = instructionLanguage
-            + (name.isEmpty ? "" : "\n名前: " + name)
-            + (instruction.isEmpty ? "" : "\n" + instruction)
-            + (memory.isEmpty ? "" : "\n長期メモリ:\n" + memory)
-
         conversation = Task {
             do {
-                let text: String
-                if let recognized = try await speechModels.recognize(audio) {
-                    text = recognized
-                } else {
-                    guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
-                        throw ConversationError.message("iPhoneで音声認識を許可してください")
-                    }
-                    text = try await speech.recognize(audio)
-                }
-                try Task.checkCancellation()
-                transcript = text
-                status = "応答を生成中"
-                let response = try await languageModel.reply(to: text, system: system, history: history)
-                try Task.checkCancellation()
-                reply = response
-                status = "応答音声を合成中"
-                let wave: Data
-                if let generated = try await speechModels.synthesize(response) {
-                    wave = generated
-                } else {
-                    wave = try await speech.synthesize(response)
-                }
-                try Task.checkCancellation()
-                guard wave.count <= 4_000_000 else {
-                    throw ConversationError.message("合成音声が長すぎます")
-                }
-                history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(4))
+                let result = try await generateTurn(audio) { status = $0 }
                 if includeText {
-                    let event = try JSONEncoder().encode(["transcript": text, "reply": response])
+                    let event = try JSONEncoder().encode(["transcript": result.text, "reply": result.response])
                     var count = UInt32(event.count).bigEndian
                     var payload = Data(bytes: &count, count: 4)
                     payload.append(event)
-                    payload.append(wave)
+                    payload.append(result.wave)
                     sendTurn(payload, failed: false, connection: connection)
                 } else {
-                    sendTurn(wave, failed: false, connection: connection)
+                    sendTurn(result.wave, failed: false, connection: connection)
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -303,6 +323,142 @@ final class AudioProbe: ObservableObject {
             guard let connection else { return }
             self?.finish(connection, status: "会話処理がタイムアウトしました")
         }
+    }
+
+    private func generateTurn(_ audio: Data, report: (String) -> Void) async throws
+        -> (text: String, response: String, wave: Data) {
+        transcript = ""
+        reply = ""
+        report("音声を認識中")
+        let system = systemPrompt()
+        let text = try await recognizeTurn(audio)
+        try Task.checkCancellation()
+        transcript = text
+        report("応答を生成中")
+        let response = try await languageModel.reply(to: text, system: system, history: history)
+        try Task.checkCancellation()
+        reply = response
+        report("応答音声を合成中")
+        let wave = try await synthesizeTurn(response)
+        try Task.checkCancellation()
+        guard wave.count <= 4_000_000 else {
+            throw ConversationError.message("合成音声が長すぎます")
+        }
+        history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(4))
+        return (text, response, wave)
+    }
+
+    private func systemPrompt() -> String {
+        let defaults = UserDefaults.standard
+        let name = defaults.string(forKey: "character.name") ?? ""
+        let instruction = defaults.string(forKey: "character.systemPrompt") ?? ""
+        let memory = defaults.string(forKey: "character.longTermMemory") ?? ""
+        let language = defaults.string(forKey: "conversation.language") ?? "ja"
+        let instructionLanguage = language == "en" ? "Answer naturally and briefly in English."
+            : "日本語で短く自然に答えてください。"
+        return instructionLanguage
+            + (name.isEmpty ? "" : "\n名前: " + name)
+            + (instruction.isEmpty ? "" : "\n" + instruction)
+            + (memory.isEmpty ? "" : "\n長期メモリ:\n" + memory)
+
+    }
+
+    private func recognizeTurn(_ audio: Data) async throws -> String {
+        let text: String
+        if let recognized = try await speechModels.recognize(audio) {
+            text = recognized
+        } else {
+            guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+                throw ConversationError.message("iPhoneで音声認識を許可してください")
+            }
+            text = try await speech.recognize(audio)
+        }
+        return text
+    }
+
+    private func synthesizeTurn(_ response: String) async throws -> Data {
+        if let generated = try await speechModels.synthesize(response) {
+            return generated
+        } else {
+            return try await speech.synthesize(response)
+        }
+    }
+
+    private func startStreaming(_ connection: NWConnection) {
+        conversation = Task {
+            do {
+                status = "音声を受信中"
+                let stream = StreamingConnection(connection)
+                let pcm = try await stream.readUtterance(maximumBytes: maximumBytes)
+                monitorStreamingDisconnect(connection)
+                try await streamReply(pcm, stream: stream)
+                finish(connection, status: "応答音声を返送しました")
+            } catch {
+                guard !Task.isCancelled else { return }
+                try? await StreamingConnection(connection).send(kind: 2, data: Data(error.localizedDescription.utf8))
+                finish(connection, status: error.localizedDescription)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 65) { [weak self, weak connection] in
+            guard let connection else { return }
+            self?.finish(connection, status: "ストリーミングがタイムアウトしました")
+        }
+    }
+
+    private func monitorStreamingDisconnect(_ connection: NWConnection) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self, weak connection] _, _, _, _ in
+            MainActor.assumeIsolated {
+                guard let connection else { return }
+                self?.finish(connection, status: "PCとの音声接続を終了しました")
+            }
+        }
+    }
+
+    private enum ReplyPart: Sendable {
+        case phrase(String)
+        case finished(String)
+    }
+
+    private func streamReply(_ pcm: Data, stream: StreamingConnection) async throws {
+        transcript = ""
+        reply = ""
+        status = "音声を認識中"
+        let text = try await recognizeTurn(pcm)
+        try Task.checkCancellation()
+        transcript = text
+        status = "応答音声を配信中"
+        let system = systemPrompt()
+        let context = history
+        let (segments, output) = AsyncThrowingStream<ReplyPart, Error>.makeStream()
+        let generation = Task {
+            do {
+                let final = try await languageModel.reply(to: text, system: system, history: context) {
+                    output.yield(.phrase($0))
+                }
+                output.yield(.finished(final))
+                output.finish()
+            } catch {
+                output.finish(throwing: error)
+            }
+        }
+        defer { generation.cancel() }
+        for try await segment in segments {
+            try Task.checkCancellation()
+            switch segment {
+            case let .phrase(phrase):
+                let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let audio = try await synthesizeTurn(trimmed)
+                try Task.checkCancellation()
+                try await stream.send(kind: 0, data: audio)
+            case let .finished(final):
+                reply = final
+                let event = try JSONEncoder().encode(["transcript": text, "reply": final])
+                try await stream.send(kind: 1, data: event)
+                history = Array((history + [ConversationTurn(user: text, assistant: final)]).suffix(4))
+            }
+        }
+        try Task.checkCancellation()
     }
 
     private func sendTurn(_ data: Data, failed: Bool, connection: NWConnection) {

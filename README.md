@@ -58,3 +58,19 @@ Dockerの音声コマンドを `bash run_probe.sh --hands-free --input-device �
 ## ROS 2へ会話テキストを流す
 
 既存のROS 2 Humbleネットワークを使う場合は `docker build -t talk-with-ai-ros pc/ros` で中継を用意します。ハンズフリーのコマンドに `--events` を加え、その標準出力を `docker run --rm -i --network host -e ROS_DOMAIN_ID talk-with-ai-ros` にパイプします。 `ROS_DOMAIN_ID` は既存のROSネットワークに合わせます。`talk_with_ai/transcript` と `talk_with_ai/reply` が `std_msgs/msg/String` で配信されます。音声コンテナは `--network none` のまま利用できます。
+
+## iPhone単体で試す
+
+USB待ち受けを停止し、「会話」→「マイクで話す」を押してマイクを許可します。「録音を終えて送る」または5秒の自動終了後、端末で認識・生成・合成して音声を再生します。
+
+## USBで音声を逐次送受信する
+
+PCのハンズフリーコマンドに `--stream` を追加します。PCは発話を検出した時点からPCMを送り、発話の終わりを通知します。iPhoneは発話を確定してからASRを実行し、LLMで生成した返答を文節単位で合成・転送します。PCは受信した文節から再生します。次の発話が始まると旧応答を停止します。再生中もマイクを読んでいるため、ヘッドセットまたはエコーキャンセル済み入力を使用します。既存の `--conversation` と `--hands-free` も使用できます。
+
+ストリーミング接続は先頭に `0x20000000` を送り、続く各PCMフレームに4バイトのbig-endian長を付け、長さ0で発話終了を示します。応答は4バイトの長さ、種別1バイト、内容の順です。種別0がWAV、1が完了と会話テキストのJSON、2がUTF-8エラーです。
+
+## iPhone上で声を複製する
+
+「モデル」→「ASR・TTSモデル」→「声を複製する」で、利用許諾のある参照音声またはFluidAudio PocketTTS対応の `_audio_prompt.bin` をファイルから取り込みます。参照音声はiPhone上で特徴量に変換し、特徴量を端末に保存します。初回にHugging FaceからPocketTTSモデルを準備します。合成言語は英語です。「設定」の会話言語を英語にしてから試します。PCで試作したQwen3-TTSと日本語の複製音声はこの取り込み形式に対応していません。
+
+[実機チェック表](Docs/DeviceTest-6.1.md)

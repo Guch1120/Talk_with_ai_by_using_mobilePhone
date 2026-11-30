@@ -108,6 +108,43 @@ async def turn(args, pcm):
         print(f"会話エラー: {error}", file=sys.stderr, flush=True)
 
 
+async def stream_turn(args, frames):
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", args.port), 5)
+        writer.write(FRAME.pack(0x20000000))
+        while True:
+            frame = await frames.get()
+            writer.write(FRAME.pack(len(frame)) + frame)
+            await writer.drain()
+            if not frame:
+                break
+
+        while True:
+            (size,) = FRAME.unpack(await asyncio.wait_for(reader.readexactly(FRAME.size), 65))
+            if not 1 <= size <= 4_000_001:
+                raise ValueError("ストリーム応答のサイズが範囲外です")
+            data = await asyncio.wait_for(reader.readexactly(size), 10)
+            kind, payload = data[0], data[1:]
+            if kind == 0 and payload[:4] == b"RIFF" and payload[8:12] == b"WAVE":
+                await play_reply(args.output_device, payload)
+            elif kind == 1:
+                if args.events:
+                    print(json.dumps(json.loads(payload), ensure_ascii=False), flush=True)
+                return
+            elif kind == 2:
+                raise ValueError(payload.decode("utf-8", errors="replace"))
+            else:
+                raise ValueError("iPhoneからのストリーム応答形式が不明です")
+    except (OSError, ValueError, asyncio.IncompleteReadError) as error:
+        print(f"ストリーミングエラー: {error}", file=sys.stderr, flush=True)
+    finally:
+        if writer is not None:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+
 async def listen(args):
     microphone = await asyncio.create_subprocess_exec(
         "arecord", "-q", "-D", args.input_device, "-t", "raw", "-f", "S16_LE",
@@ -116,6 +153,7 @@ async def listen(args):
     )
     detector = VoiceActivity(args.threshold)
     pending = None
+    frames = None
     try:
         print("発話待ち", file=sys.stderr, flush=True)
         while True:
@@ -126,12 +164,23 @@ async def listen(args):
             if pending and not args.interrupt:
                 continue
             event, pcm = detector.accept(frame)
-            if event == "started" and pending:
-                pending.cancel()
-                with suppress(asyncio.CancelledError):
-                    await pending
-                pending = None
-                print("割り込みを検出しました", file=sys.stderr, flush=True)
+            if event == "started":
+                if pending:
+                    pending.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await pending
+                    pending = None
+                    print("割り込みを検出しました", file=sys.stderr, flush=True)
+                if args.stream:
+                    frames = asyncio.Queue()
+                    for initial in detector.recent:
+                        frames.put_nowait(initial)
+                    pending = asyncio.create_task(stream_turn(args, frames))
+            elif args.stream and frames is not None and event in ("recording", "finished"):
+                frames.put_nowait(frame)
+                if event == "finished":
+                    frames.put_nowait(b"")
+                    frames = None
             elif event == "finished":
                 pending = asyncio.create_task(turn(args, pcm))
     finally:
@@ -154,9 +203,12 @@ def main():
     parser.add_argument("--threshold", type=int, default=550)
     parser.add_argument("--interrupt", action="store_true",
                         help="Keep detecting speech during generation and playback")
+    parser.add_argument("--stream", action="store_true",
+                        help="Send microphone frames during capture and play reply phrases as they arrive")
     parser.add_argument("--events", action="store_true",
                         help="Send completed transcript and reply as JSON lines to stdout")
     args = parser.parse_args()
+    args.interrupt = args.interrupt or args.stream
     if not 1 <= args.threshold <= 32767:
         parser.error("--threshold must be between 1 and 32767")
     try:

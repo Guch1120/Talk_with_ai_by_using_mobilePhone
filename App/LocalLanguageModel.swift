@@ -75,7 +75,8 @@ actor LocalLanguageModel {
         session = loaded
     }
 
-    func reply(to text: String, system: String, history: [ConversationTurn]) throws -> String {
+    func reply(to text: String, system: String, history: [ConversationTurn],
+               onPhrase: (@Sendable (String) -> Void)? = nil) throws -> String {
         let runtime: GGUFSession
         if let session {
             runtime = session
@@ -86,7 +87,7 @@ actor LocalLanguageModel {
             runtime = try GGUFSession(url: Self.modelURL)
             session = runtime
         }
-        return try runtime.generate(system: system, user: text, history: history)
+        return try runtime.generate(system: system, user: text, history: history, onPhrase: onPhrase)
     }
 }
 
@@ -153,7 +154,8 @@ private final class GGUFSession {
         return Int(length) < buffer.count ? String(cString: buffer) : nil
     }
 
-    func generate(system: String, user: String, history: [ConversationTurn]) throws -> String {
+    func generate(system: String, user: String, history: [ConversationTurn],
+                  onPhrase: (@Sendable (String) -> Void)?) throws -> String {
         let budget = contextSize - replyLimit
         var tokens = [llama_token](repeating: 0, count: budget)
         var promptCount: Int32 = 0
@@ -176,6 +178,7 @@ private final class GGUFSession {
         defer { llama_sampler_free(sampler) }
 
         var bytes = [UInt8]()
+        var phraseStart = 0
         for _ in 0..<replyLimit {
             try Task.checkCancellation()
             var token = llama_sampler_sample(sampler, context, -1)
@@ -186,9 +189,17 @@ private final class GGUFSession {
                 throw ConversationError.message("LLMの出力を変換できません")
             }
             bytes.append(contentsOf: piece.prefix(Int(count)).map { UInt8(bitPattern: $0) })
+            if let onPhrase, let phrase = String(bytes: bytes[phraseStart...], encoding: .utf8),
+               phrase.count >= 36 || (phrase.count >= 6 && phrase.last.map({ "。！？.!?\n".contains($0) }) == true) {
+                onPhrase(phrase)
+                phraseStart = bytes.count
+            }
             try decode(&token, count: 1)
         }
 
+        if let onPhrase, phraseStart < bytes.count {
+            onPhrase(String(decoding: bytes[phraseStart...], as: UTF8.self))
+        }
         let response = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !response.isEmpty else { throw ConversationError.message("LLMの応答が空です") }
         return response

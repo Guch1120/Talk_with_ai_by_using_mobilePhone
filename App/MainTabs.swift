@@ -65,6 +65,19 @@ private struct ConversationTab: View {
                 ConnectionButton(probe: probe)
                 Button("会話履歴をリセット") { probe.resetConversation() }
             }
+            Section("iPhone単体で試す") {
+                LabeledContent("状態", value: probe.standaloneStatus)
+                Button(probe.isRecording ? "録音を終えて送る" : "マイクで話す") {
+                    Task { await probe.toggleStandaloneRecording() }
+                }
+                .disabled(probe.isRunning || (probe.isStandaloneBusy && !probe.isRecording))
+                if probe.isStandaloneBusy && !probe.isRecording {
+                    Button("中止") { probe.cancelStandalonePlayback() }
+                }
+                Text("最大5秒録音し、応答をiPhoneで再生します。USB待ち受けを停止してから使えます。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             SpeechPermissionSection(probe: probe)
             if probe.installedModelSize == nil {
                 Section {
