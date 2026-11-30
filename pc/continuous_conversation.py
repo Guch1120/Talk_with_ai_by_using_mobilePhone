@@ -104,7 +104,7 @@ async def turn(args, pcm):
             print(json.dumps(event, ensure_ascii=False), flush=True)
         print("応答を再生中", file=sys.stderr, flush=True)
         await play_reply(args.output_device, wav)
-    except (OSError, ValueError, asyncio.IncompleteReadError) as error:
+    except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError) as error:
         print(f"会話エラー: {error}", file=sys.stderr, flush=True)
 
 
@@ -136,7 +136,7 @@ async def stream_turn(args, frames):
                 raise ValueError(payload.decode("utf-8", errors="replace"))
             else:
                 raise ValueError("iPhoneからのストリーム応答形式が不明です")
-    except (OSError, ValueError, asyncio.IncompleteReadError) as error:
+    except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError) as error:
         print(f"ストリーミングエラー: {error}", file=sys.stderr, flush=True)
     finally:
         if writer is not None:
