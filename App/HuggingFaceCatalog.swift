@@ -227,6 +227,10 @@ struct HubModelFile: Identifiable, Sendable, Equatable {
         name.lowercased().contains("qat") || repository.lowercased().contains("qat")
     }
 
+    var isProjector: Bool {
+        name.lowercased().contains("mmproj")
+    }
+
     var quantTag: String? {
         let upper = name.uppercased()
         let pattern = "(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|BF16|F16|F32)"
@@ -303,7 +307,6 @@ enum HuggingFaceCatalog {
             let size = entry.lfs?.size ?? entry.size
             let components = entry.path.split(separator: "/", omittingEmptySubsequences: false)
             guard entry.type == "file", filename.hasSuffix(".gguf"), size > 0,
-                  !filename.contains("mmproj"),
                   !filename.hasPrefix("mtp-"),
                   filename.range(of: "-[0-9]{5}-of-[0-9]{5}\\.gguf$", options: .regularExpression) == nil,
                   !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }

@@ -73,9 +73,12 @@ final class AudioProbe: ObservableObject {
     ) ? "GGUFモデルを登録済み" : "GGUFモデルが未登録"
     @Published private(set) var isPreparingModel = false
     @Published private(set) var installedModels: [InstalledLLM] = []
+    @Published private(set) var installedProjectors: [InstalledLLM] = []
     @Published private(set) var activeModelID = LocalLanguageModel.modelURL.lastPathComponent
+    @Published private(set) var activeProjectorID = LocalLanguageModel.projectorURL?.lastPathComponent
     @Published private(set) var loadedModelID: String?
     @Published private(set) var loadedArchitecture: String?
+    @Published private(set) var loadedLLMSupportsAudio = false
     @Published private(set) var downloadProgress: ModelDownloadProgress?
     @Published private(set) var freeStorage: Int64?
     @Published private(set) var installedModelSize: Int64?
@@ -189,7 +192,7 @@ final class AudioProbe: ObservableObject {
 
             // 3. LLM (download preferred quant if not already installed)
             do {
-                let files = try await HuggingFaceCatalog.files(in: llmRepository)
+                let files = try await HuggingFaceCatalog.files(in: llmRepository).filter { !$0.isProjector }
                 let chosen = files.first(where: { $0.name.lowercased().contains(preferredQuant) })
                     ?? files.first(where: { $0.name.lowercased().contains("q4_k") })
                     ?? files.first
@@ -221,14 +224,23 @@ final class AudioProbe: ObservableObject {
         }
     }
 
+    var useDirectAudioInput: Bool {
+        UserDefaults.standard.bool(forKey: "conversation.directAudioInput")
+            && (loadedLLMSupportsAudio || activeProjectorID != nil)
+    }
+
     var estimatedLLMBytes: Int64 {
         let size = installedModels.first(where: { $0.id == (loadedModelID ?? activeModelID) })?.size
             ?? installedModelSize ?? 0
         let kvQuantized = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
-        return ModelMemoryEstimator.llmMemoryBytes(fileSize: size, kvQuantized: kvQuantized)
+        let base = ModelMemoryEstimator.llmMemoryBytes(fileSize: size, kvQuantized: kvQuantized)
+        let projSize = installedProjectors.first(where: { $0.id == activeProjectorID })?.size ?? 0
+        let projMem = Int64(Double(projSize) * 1.1)
+        return base + projMem
     }
 
     var estimatedASRBytes: Int64 {
+        if useDirectAudioInput { return 0 }
         let installedSize = speechModels.installedWhisperModels
             .first(where: { $0.id == speechModels.transcriptionModel })?.size
         return ModelMemoryEstimator.asrMemoryBytes(
@@ -298,7 +310,9 @@ final class AudioProbe: ObservableObject {
         let size = (try? LocalLanguageModel.modelURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
         installedModelSize = size.map(Int64.init)
         installedModels = LocalLanguageModel.registeredModels()
+        installedProjectors = LocalLanguageModel.registeredProjectors()
         activeModelID = LocalLanguageModel.modelURL.lastPathComponent
+        activeProjectorID = LocalLanguageModel.projectorURL?.lastPathComponent
         speechModels.refreshInstalled()
         Task { await syncLoadedLLMState() }
     }
@@ -307,6 +321,23 @@ final class AudioProbe: ObservableObject {
         let state = await languageModel.loadedState()
         loadedModelID = state.modelID
         loadedArchitecture = state.architecture
+        loadedLLMSupportsAudio = state.supportsAudio
+    }
+
+    func selectProjector(_ projector: InstalledLLM?) async {
+        guard !isPreparingModel else { return }
+        await languageModel.setProjector(projector)
+        activeProjectorID = projector?.id
+        loadedModelID = nil
+        loadedArchitecture = nil
+        loadedLLMSupportsAudio = false
+        if let projector {
+            modelStatus = "プロジェクタ \(projector.name) を設定しました。LLMをロードすると直接音声入力が使えます。"
+        } else {
+            UserDefaults.standard.set(false, forKey: "conversation.directAudioInput")
+            modelStatus = "プロジェクタ（mmproj）を解除しました"
+        }
+        refreshStorage()
     }
 
     func importModel(_ result: Result<URL, Error>) async {
@@ -334,14 +365,16 @@ final class AudioProbe: ObservableObject {
         }
         modelStatus = "\(model.name) をロード中..."
         do {
-            let arch = try await languageModel.select(model)
+            let result = try await languageModel.select(model)
             loadedModelID = model.id
-            loadedArchitecture = arch
+            loadedArchitecture = result.architecture
+            loadedLLMSupportsAudio = result.supportsAudio
             resetConversation()
-            if let arch, !arch.isEmpty {
-                modelStatus = "\(model.name)（\(arch)）をロードしました"
+            let audioSuffix = result.supportsAudio ? "・直接音声入力対応" : ""
+            if let arch = result.architecture, !arch.isEmpty {
+                modelStatus = "\(model.name)（\(arch)\(audioSuffix)）をロードしました"
             } else {
-                modelStatus = "\(model.name) をロードしました"
+                modelStatus = "\(model.name)\(audioSuffix) をロードしました"
             }
         } catch {
             await syncLoadedLLMState()
@@ -575,24 +608,43 @@ final class AudioProbe: ObservableObject {
     private func generateTurn(_ audio: Data, report: (String) -> Void) async throws
         -> (text: String, response: String, wave: Data) {
         let offload = shouldOffloadBetweenStages
+        let directAudio = useDirectAudioInput
         transcript = ""
         reply = ""
-        if offload, speechModels.transcriptionModel != nil {
-            await unloadModel()
-            speechModels.unloadTTS()
-        }
-        report("音声を認識中")
         let system = systemPrompt()
-        let text = try await recognizeTurn(audio)
-        if offload, speechModels.transcriptionModel != nil {
-            speechModels.unloadASR()
+        let text: String
+        let response: String
+
+        if directAudio {
+            if offload {
+                speechModels.unloadASR()
+                speechModels.unloadTTS()
+            }
+            let seconds = Double(audio.count) / 32_000.0
+            text = String(format: "（直接音声入力・%.1f秒）", seconds)
+            transcript = text
+            report("LLMへ音声を直接入力して生成中")
+            response = try await languageModel.replyToAudio(audio, system: system, history: history)
+            await syncLoadedLLMState()
+            try Task.checkCancellation()
+        } else {
+            if offload, speechModels.transcriptionModel != nil {
+                await unloadModel()
+                speechModels.unloadTTS()
+            }
+            report("音声を認識中")
+            text = try await recognizeTurn(audio)
+            if offload, speechModels.transcriptionModel != nil {
+                speechModels.unloadASR()
+            }
+            try Task.checkCancellation()
+            transcript = text
+            report("応答を生成中")
+            response = try await languageModel.reply(to: text, system: system, history: history)
+            await syncLoadedLLMState()
+            try Task.checkCancellation()
         }
-        try Task.checkCancellation()
-        transcript = text
-        report("応答を生成中")
-        let response = try await languageModel.reply(to: text, system: system, history: history)
-        await syncLoadedLLMState()
-        try Task.checkCancellation()
+
         reply = response
         if offload, !speechModels.synthesisEngine.isBuiltIn {
             await unloadModel()
@@ -616,8 +668,9 @@ final class AudioProbe: ObservableObject {
         let instruction = defaults.string(forKey: "character.systemPrompt") ?? ""
         let memory = defaults.string(forKey: "character.longTermMemory") ?? ""
         let language = defaults.string(forKey: "conversation.language") ?? "ja"
-        let instructionLanguage = language == "en" ? "Answer naturally and briefly in English."
-            : "日本語で短く自然に答えてください。"
+        let instructionLanguage = language == "en"
+            ? "Answer naturally and briefly in English without markdown symbols."
+            : "日本語で短く自然に答えてください。音声で読み上げるため、マークダウン記号は使わず、英単語や略語は自然なカタカナで書いてください。"
         return instructionLanguage
             + (name.isEmpty ? "" : "\n名前: " + name)
             + (instruction.isEmpty ? "" : "\n" + instruction)
@@ -639,10 +692,13 @@ final class AudioProbe: ObservableObject {
     }
 
     private func synthesizeTurn(_ response: String) async throws -> Data {
-        if let generated = try await speechModels.synthesize(response) {
+        let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+        let spoken = SpeechTextPreprocessor.prepare(response, language: language)
+        let target = spoken.isEmpty ? response : spoken
+        if let generated = try await speechModels.synthesize(target) {
             return generated
         } else {
-            return try await speech.synthesize(response)
+            return try await speech.synthesize(target)
         }
     }
 

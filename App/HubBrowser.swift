@@ -203,8 +203,12 @@ private struct HubRepositoryDetailView: View {
     @State private var readmeLoading = false
     @State private var readmeError: String?
 
+    private var projectorFiles: [HubModelFile] {
+        files.filter(\.isProjector).sorted { $0.size < $1.size }
+    }
+
     private var displayedFiles: [HubModelFile] {
-        let filtered = files.filter { quantFilter.matches($0) }
+        let filtered = files.filter { !$0.isProjector && quantFilter.matches($0) }
         switch fileSort {
         case .sizeAsc:
             return filtered.sorted { $0.size < $1.size }
@@ -296,6 +300,42 @@ private struct HubRepositoryDetailView: View {
                     Text(probe.modelStatus)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+            }
+
+            if !projectorFiles.isEmpty {
+                Section {
+                    ForEach(projectorFiles) { file in
+                        let isInstalled = probe.installedProjectors.contains { $0.id == file.name }
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(file.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(2)
+                                Spacer()
+                                if isInstalled {
+                                    StatusBadge(text: "保存済", color: .green)
+                                }
+                            }
+                            Text(modelBytes(file.size))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button {
+                                Task { await probe.downloadModel(file) }
+                            } label: {
+                                Label(isInstalled ? "再ダウンロード" : "プロジェクタをダウンロード", systemImage: "waveform.badge.plus")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(probe.isPreparingModel)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("音声・マルチモーダル用プロジェクタ (mmproj)")
+                } footer: {
+                    Text("Gemma 4 などの音声対応モデルと一緒にダウンロードしてモデルタブで設定すると、ASRを通さずに音声を直接LLMへ入力できます。")
                 }
             }
 

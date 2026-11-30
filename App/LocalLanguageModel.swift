@@ -30,6 +30,7 @@ struct InstalledLLM: Identifiable, Sendable, Equatable {
     let size: Int64
     var id: String { url.lastPathComponent }
     var name: String { url.deletingPathExtension().lastPathComponent }
+    var isProjector: Bool { id.lowercased().contains("mmproj") }
     var fit: ModelMemoryFit { ModelMemoryFit.estimate(sizeBytes: size) }
 }
 
@@ -93,13 +94,30 @@ actor LocalLanguageModel {
 
     static let directory = URL.applicationSupportDirectory.appending(path: "Models")
     private static let selectionKey = "models.activeGGUF"
+    private static let projectorKey = "models.activeProjector"
 
     static var modelURL: URL {
         let selection = UserDefaults.standard.string(forKey: selectionKey) ?? "conversation.gguf"
         return directory.appending(path: (selection as NSString).lastPathComponent)
     }
 
+    static var projectorURL: URL? {
+        guard let selection = UserDefaults.standard.string(forKey: projectorKey), !selection.isEmpty else {
+            return nil
+        }
+        let url = directory.appending(path: (selection as NSString).lastPathComponent)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     static func registeredModels() -> [InstalledLLM] {
+        allGGUFFiles().filter { !$0.isProjector }
+    }
+
+    static func registeredProjectors() -> [InstalledLLM] {
+        allGGUFFiles().filter { $0.isProjector }
+    }
+
+    private static func allGGUFFiles() -> [InstalledLLM] {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
             options: [.skipsHiddenFiles]
@@ -112,8 +130,8 @@ actor LocalLanguageModel {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    func loadedState() -> (modelID: String?, architecture: String?) {
-        (loadedID, session?.architecture)
+    func loadedState() -> (modelID: String?, architecture: String?, supportsAudio: Bool) {
+        (loadedID, session?.architecture, session?.supportsAudio ?? false)
     }
 
     func install(_ source: URL, name: String? = nil, move: Bool = false) throws -> InstalledLLM {
@@ -148,21 +166,33 @@ actor LocalLanguageModel {
         return InstalledLLM(url: destination, size: size)
     }
 
-    func select(_ model: InstalledLLM) async throws -> String? {
-        if loadedID == model.id, let session {
+    func setProjector(_ projector: InstalledLLM?) {
+        if let projector {
+            UserDefaults.standard.set(projector.id, forKey: Self.projectorKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.projectorKey)
+        }
+        // Unload current session so the projector change takes effect on next load.
+        session = nil
+        loadedID = nil
+    }
+
+    func select(_ model: InstalledLLM) async throws -> (architecture: String?, supportsAudio: Bool) {
+        let targetURL = model.url
+        let projURL = Self.projectorURL
+        if loadedID == model.id, let session, session.projectorPath == projURL?.path {
             UserDefaults.standard.set(model.id, forKey: Self.selectionKey)
-            return session.architecture
+            return (session.architecture, session.supportsAudio)
         }
         session = nil
         loadedID = nil
-        let targetURL = model.url
         let loaded = try await Task.detached(priority: .userInitiated) {
-            try GGUFSession(url: targetURL)
+            try GGUFSession(url: targetURL, projectorURL: projURL)
         }.value
         UserDefaults.standard.set(model.id, forKey: Self.selectionKey)
         session = loaded
         loadedID = model.id
-        return loaded.architecture
+        return (loaded.architecture, loaded.supportsAudio)
     }
 
     func unload() {
@@ -171,7 +201,7 @@ actor LocalLanguageModel {
     }
 
     func delete(_ model: InstalledLLM) throws {
-        if loadedID == model.id {
+        if loadedID == model.id || (model.isProjector && session?.projectorPath == model.url.path) {
             session = nil
             loadedID = nil
         }
@@ -181,26 +211,36 @@ actor LocalLanguageModel {
         if UserDefaults.standard.string(forKey: Self.selectionKey) == model.id {
             UserDefaults.standard.removeObject(forKey: Self.selectionKey)
         }
+        if UserDefaults.standard.string(forKey: Self.projectorKey) == model.id {
+            UserDefaults.standard.removeObject(forKey: Self.projectorKey)
+        }
     }
 
     func reply(to text: String, system: String, history: [ConversationTurn],
                onPhrase: (@Sendable (String) -> Void)? = nil) async throws -> String {
-        let runtime: GGUFSession
-        if let session {
-            runtime = session
-        } else {
-            let targetURL = Self.modelURL
-            guard FileManager.default.fileExists(atPath: targetURL.path) else {
-                throw ConversationError.message("「モデル」タブからGGUFモデルをロードしてください")
-            }
-            let loaded = try await Task.detached(priority: .userInitiated) {
-                try GGUFSession(url: targetURL)
-            }.value
-            session = loaded
-            loadedID = targetURL.lastPathComponent
-            runtime = loaded
-        }
+        let runtime = try await ensureSession()
         return try runtime.generate(system: system, user: text, history: history, onPhrase: onPhrase)
+    }
+
+    func replyToAudio(_ pcm16k: Data, system: String, history: [ConversationTurn],
+                      onPhrase: (@Sendable (String) -> Void)? = nil) async throws -> String {
+        let runtime = try await ensureSession()
+        return try runtime.generateFromAudio(pcm16k: pcm16k, system: system, history: history, onPhrase: onPhrase)
+    }
+
+    private func ensureSession() async throws -> GGUFSession {
+        if let session { return session }
+        let targetURL = Self.modelURL
+        guard FileManager.default.fileExists(atPath: targetURL.path) else {
+            throw ConversationError.message("「モデル」タブからGGUFモデルをロードしてください")
+        }
+        let projURL = Self.projectorURL
+        let loaded = try await Task.detached(priority: .userInitiated) {
+            try GGUFSession(url: targetURL, projectorURL: projURL)
+        }.value
+        session = loaded
+        loadedID = targetURL.lastPathComponent
+        return loaded
     }
 }
 
@@ -213,16 +253,19 @@ private final class GGUFSession: @unchecked Sendable {
     private let model: OpaquePointer
     private let context: OpaquePointer
     private let vocabulary: OpaquePointer
+    private let multimodal: OpaquePointer?
     private let chatTemplate: String?
     private let usesGemma4Template: Bool
     private var cachedTokens: [llama_token] = []
     let architecture: String?
+    let projectorPath: String?
+    var supportsAudio: Bool { multimodal.map { mtmd_support_audio($0) } ?? false }
 
     private let contextSize = 2048
     private let batchSize: Int32 = 512
     private let replyLimit = 192
 
-    init(url: URL) throws {
+    init(url: URL, projectorURL: URL? = nil) throws {
         _ = Self.backend
         LlamaLogCapture.reset()
         var parameters = llama_model_default_params()
@@ -277,15 +320,40 @@ private final class GGUFSession: @unchecked Sendable {
                 detail.map { "LLMのコンテキストを初期化できません: \($0)" } ?? "LLMのコンテキストを初期化できません"
             )
         }
+        var createdMultimodal: OpaquePointer?
+        if let projectorURL {
+            var mtmdParams = mtmd_context_params_default()
+            #if targetEnvironment(simulator)
+            mtmdParams.use_gpu = false
+            #else
+            mtmdParams.use_gpu = true
+            #endif
+            mtmdParams.n_threads = threads
+            mtmdParams.print_timings = false
+            guard let mtmd = mtmd_init_from_file(projectorURL.path, model, mtmdParams) else {
+                let detail = LlamaLogCapture.summary()
+                llama_free(context)
+                llama_model_free(model)
+                throw ConversationError.message(
+                    detail.map { "音声プロジェクタ(mmproj)をロードできません: \($0)" }
+                        ?? "音声プロジェクタ(mmproj)をロードできません"
+                )
+            }
+            createdMultimodal = mtmd
+        }
+
         self.model = model
         self.context = context
         self.vocabulary = llama_model_get_vocab(model)
+        self.multimodal = createdMultimodal
+        self.projectorPath = projectorURL?.path
         self.chatTemplate = llama_model_chat_template(model, nil).map { String(cString: $0) }
         self.architecture = Self.metadata(model, "general.architecture")
         self.usesGemma4Template = self.architecture == "gemma4"
     }
 
     deinit {
+        if let multimodal { mtmd_free(multimodal) }
         llama_free(context)
         llama_model_free(model)
     }
@@ -372,12 +440,103 @@ private final class GGUFSession: @unchecked Sendable {
             nextPosition = try decodeTokens(promptTokens, from: 0)
         }
 
+        return try sampleResponse(from: nextPosition, promptTokens: promptTokens, cacheResult: true, onPhrase: onPhrase)
+    }
+
+    func generateFromAudio(pcm16k: Data, system: String, history: [ConversationTurn],
+                           onPhrase: (@Sendable (String) -> Void)?) throws -> String {
+        guard let multimodal, mtmd_support_audio(multimodal) else {
+            throw ConversationError.message("現在のLLMまたはmmprojは直接音声入力に対応していません")
+        }
+        // Convert 16kHz 16-bit PCM into float samples (clamped to 30 seconds max for Gemma 4 audio encoder).
+        let maxSamples = 16_000 * 30
+        let totalSamples = pcm16k.count / 2
+        let startSample = max(0, totalSamples - maxSamples)
+        let sampleCount = totalSamples - startSample
+        guard sampleCount > 0 else {
+            throw ConversationError.message("音声データが空です")
+        }
+        let samples: [Float] = pcm16k.withUnsafeBytes { bytes in
+            (startSample..<totalSamples).map { index in
+                let bits = bytes.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)
+                return Float(Int16(littleEndian: bits)) / 32768.0
+            }
+        }
+        guard let bitmap = samples.withUnsafeBufferPointer({ buffer in
+            mtmd_bitmap_init_from_audio(buffer.count, buffer.baseAddress)
+        }) else {
+            throw ConversationError.message("音声データをマルチモーダル入力に変換できませんでした")
+        }
+        defer { mtmd_bitmap_free(bitmap) }
+
+        let marker = String(cString: mtmd_default_marker())
+        let prompt = formatPrompt(system: system, user: "\n\(marker)\n", history: history[...])
+
+        guard let chunks = mtmd_input_chunks_init() else {
+            throw ConversationError.message("マルチモーダルチャンクを初期化できません")
+        }
+        defer { mtmd_input_chunks_free(chunks) }
+
+        var bitmaps: [OpaquePointer?] = [bitmap]
+        let tokenizeStatus: Int32 = prompt.withCString { cString in
+            var inputText = mtmd_input_text(
+                text: cString,
+                text_len: strlen(cString),
+                add_special: true,
+                parse_special: true
+            )
+            return bitmaps.withUnsafeMutableBufferPointer { buffer in
+                mtmd_tokenize(multimodal, chunks, &inputText, buffer.baseAddress, buffer.count)
+            }
+        }
+        guard tokenizeStatus == 0 else {
+            throw ConversationError.message("音声プロンプトのトークン化に失敗しました（code: \(tokenizeStatus)）")
+        }
+
+        llama_memory_clear(llama_get_memory(context), true)
+        cachedTokens.removeAll()
+
+        var position: llama_pos = 0
+        let chunkCount = mtmd_input_chunks_size(chunks)
+        for index in 0..<chunkCount {
+            guard let chunk = mtmd_input_chunks_get(chunks, index) else { continue }
+            let isLast = index == chunkCount - 1
+            if mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT {
+                var count = 0
+                if let ptr = mtmd_input_chunk_get_tokens_text(chunk, &count), count > 0 {
+                    let tokens = Array(UnsafeBufferPointer(start: ptr, count: count))
+                    position = try decodeTokens(tokens, from: position)
+                }
+            } else {
+                var newPosition: llama_pos = position
+                let status = mtmd_helper_eval_chunk_single(
+                    multimodal, context, chunk, position, 0, batchSize, isLast, &newPosition
+                )
+                guard status == 0 else {
+                    let detail = LlamaLogCapture.summary()
+                    throw ConversationError.message(
+                        detail.map { "音声エンコード処理に失敗しました: \($0)" } ?? "音声エンコード処理に失敗しました"
+                    )
+                }
+                position = newPosition
+            }
+        }
+        return try sampleResponse(from: position, promptTokens: [], cacheResult: false, onPhrase: onPhrase)
+    }
+
+    private func sampleResponse(
+        from startPosition: llama_pos,
+        promptTokens: [llama_token],
+        cacheResult: Bool,
+        onPhrase: (@Sendable (String) -> Void)?
+    ) throws -> String {
         guard let sampler = llama_sampler_init_greedy() else {
             cachedTokens.removeAll()
             throw ConversationError.message("LLMのサンプラーを初期化できません")
         }
         defer { llama_sampler_free(sampler) }
 
+        var nextPosition = startPosition
         var bytes = [UInt8]()
         var generatedTokens: [llama_token] = []
         var phraseStart = 0
@@ -405,7 +564,11 @@ private final class GGUFSession: @unchecked Sendable {
             nextPosition = try decodeTokens([token], from: nextPosition)
         }
 
-        cachedTokens = promptTokens + generatedTokens
+        if cacheResult {
+            cachedTokens = promptTokens + generatedTokens
+        } else {
+            cachedTokens.removeAll()
+        }
 
         if let onPhrase, phraseStart < bytes.count {
             let tail = Self.stripThinking(String(decoding: bytes[phraseStart...], as: UTF8.self))

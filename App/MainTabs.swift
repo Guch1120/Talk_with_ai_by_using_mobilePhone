@@ -102,10 +102,10 @@ struct ActiveModelsSummaryCard: View {
             modelRow(
                 icon: "waveform",
                 role: "ASR",
-                name: speechModels.activeASRDisplayName,
+                name: probe.useDirectAudioInput ? "スキップ（LLMへ直接入力）" : speechModels.activeASRDisplayName,
                 badgeText: asrBadge.text,
                 badgeColor: asrBadge.color,
-                canLoad: allowQuickLoad && speechModels.needsASRLoad,
+                canLoad: allowQuickLoad && !probe.useDirectAudioInput && speechModels.needsASRLoad,
                 onLoad: { Task { await speechModels.loadActiveASR() } }
             )
             Divider()
@@ -113,7 +113,7 @@ struct ActiveModelsSummaryCard: View {
                 icon: "brain",
                 role: "LLM",
                 name: probe.activeLLMDisplayName,
-                detail: probe.loadedArchitecture,
+                detail: llmDetail,
                 badgeText: llmBadge.text,
                 badgeColor: llmBadge.color,
                 canLoad: allowQuickLoad && probe.needsLLMLoad,
@@ -160,7 +160,23 @@ struct ActiveModelsSummaryCard: View {
         .padding(.vertical, 4)
     }
 
+    private var llmDetail: String? {
+        var parts: [String] = []
+        if let arch = probe.loadedArchitecture, !arch.isEmpty {
+            parts.append(arch)
+        }
+        if probe.loadedLLMSupportsAudio {
+            parts.append("直接音声入力対応")
+        } else if probe.activeProjectorID != nil {
+            parts.append("mmproj設定済")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ・ ")
+    }
+
     private var asrBadge: (text: String, color: Color) {
+        if probe.useDirectAudioInput {
+            return ("直接入力", .purple)
+        }
         if speechModels.transcriptionModel == nil {
             return ("標準", .teal)
         }
@@ -297,6 +313,7 @@ private struct ConversationTab: View {
     @AppStorage("conversation.language") private var language = "ja"
     @AppStorage("conversation.mode") private var modeRaw = Mode.pipeline.rawValue
     @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
+    @AppStorage("conversation.directAudioInput") private var directAudioInput = false
 
     private var selectedMode: Mode {
         Mode(rawValue: modeRaw) ?? .pipeline
@@ -361,6 +378,14 @@ private struct ConversationTab: View {
                         .foregroundStyle(memoryMode == .fastResponse ? .green : .purple)
                         .padding(.top, 2)
                     Text(memoryMode.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if probe.loadedLLMSupportsAudio || probe.activeProjectorID != nil {
+                    Toggle("LLMへ直接音声入力（ASRをスキップ）", isOn: $directAudioInput)
+                        .disabled(probe.isStandaloneBusy)
+                    Text("Gemma 4 などの音声対応 mmproj を使って ASR を通さずに直接応答します（最大30秒）。ON/OFF で精度とメモリ消費を比較できます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -709,6 +734,64 @@ private struct ModelsTab: View {
             }
         } header: {
             Text("保存済みLLM（左スワイプで削除）")
+        }
+
+        if !probe.installedProjectors.isEmpty {
+            Section {
+                ForEach(probe.installedProjectors) { proj in
+                    let isSelected = probe.activeProjectorID == proj.id
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(proj.name)
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(2)
+                            Spacer()
+                            if isSelected {
+                                StatusBadge(text: "設定中", color: .purple)
+                            }
+                        }
+                        Text(modelBytes(proj.size))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            if isSelected {
+                                Button(role: .destructive) {
+                                    Task { await probe.selectProjector(nil) }
+                                } label: {
+                                    Label("解除", systemImage: "xmark.circle")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(probe.isPreparingModel)
+                            } else {
+                                Button {
+                                    Task { await probe.selectProjector(proj) }
+                                } label: {
+                                    Label("このプロジェクタを使う", systemImage: "waveform.badge.plus")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(probe.isPreparingModel)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            Task { await probe.deleteModel(proj) }
+                        } label: {
+                            Label("削除", systemImage: "trash")
+                        }
+                        .disabled(probe.isPreparingModel)
+                    }
+                }
+            } header: {
+                Text("音声プロジェクタ mmproj（左スワイプで削除）")
+            } footer: {
+                Text("設定後に対象LLMをロードすると、会話タブで「LLMへ直接音声入力（ASRをスキップ）」を切り替えられます。")
+            }
         }
 
         Section("LLMを追加") {
