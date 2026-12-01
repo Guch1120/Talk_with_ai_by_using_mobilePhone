@@ -85,6 +85,41 @@ enum LLMStyleFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum LLMParameterFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case upTo1B
+    case from1To2B
+    case from2To4B
+    case from4To8B
+    case over8B
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "すべて"
+        case .upTo1B: return "〜1B"
+        case .from1To2B: return "1B〜2B"
+        case .from2To4B: return "2B〜4B"
+        case .from4To8B: return "4B〜8B"
+        case .over8B: return "8B+"
+        }
+    }
+
+    func matches(_ repository: HubRepository) -> Bool {
+        guard self != .all else { return true }
+        guard let params = repository.estimatedParameterBillions else { return false }
+        switch self {
+        case .all: return true
+        case .upTo1B: return params <= 1.05
+        case .from1To2B: return params > 1.0 && params <= 2.2
+        case .from2To4B: return params > 2.0 && params <= 4.5
+        case .from4To8B: return params > 4.0 && params <= 8.5
+        case .over8B: return params > 8.5
+        }
+    }
+}
+
 enum GGUFQuantFilter: String, CaseIterable, Identifiable, Sendable {
     case all
     case q4
@@ -211,6 +246,45 @@ struct HubRepository: Decodable, Identifiable, Sendable, Equatable {
         guard let lastModified, lastModified.count >= 10 else { return nil }
         return String(lastModified.prefix(10))
     }
+
+    /// Extracts an approximate parameter count in billions from the repository name (e.g. `1.7B`, `E2B`, `500M`).
+    var estimatedParameterBillions: Double? {
+        let modelName = id.split(separator: "/").last.map(String.init) ?? id
+        let upper = modelName.uppercased()
+
+        // Match patterns like "1.7B", "4B", "E2B", "E4B", "0.6B" delimited by non-alphanumeric boundaries.
+        let billionPattern = "(?:^|[^A-Z0-9])E?([0-9]+(?:\\.[0-9]+)?)B(?:[^A-Z0-9]|$)"
+        if let regex = try? NSRegularExpression(pattern: billionPattern),
+           let match = regex.firstMatch(in: upper, range: NSRange(upper.startIndex..., in: upper)),
+           let range = Range(match.range(at: 1), in: upper),
+           let value = Double(upper[range]),
+           value > 0, value <= 1000 {
+            return value
+        }
+
+        // Match million-scale models like "500M", "360M", "270M".
+        let millionPattern = "(?:^|[^A-Z0-9])([0-9]{2,4})M(?:[^A-Z0-9]|$)"
+        if let regex = try? NSRegularExpression(pattern: millionPattern),
+           let match = regex.firstMatch(in: upper, range: NSRange(upper.startIndex..., in: upper)),
+           let range = Range(match.range(at: 1), in: upper),
+           let value = Double(upper[range]),
+           value >= 50, value < 1000 {
+            return value / 1000.0
+        }
+
+        return nil
+    }
+
+    var parameterBadge: String? {
+        guard let value = estimatedParameterBillions else { return nil }
+        if value < 1.0 {
+            return String(format: "%.1fB", value)
+        }
+        if abs(value.rounded() - value) < 0.05 {
+            return "\(Int(value.rounded()))B"
+        }
+        return String(format: "%.1fB", value)
+    }
 }
 
 struct HubModelFile: Identifiable, Sendable, Equatable {
@@ -270,7 +344,7 @@ enum HuggingFaceCatalog {
             URLQueryItem(name: "filter", value: "gguf"),
             URLQueryItem(name: "sort", value: sort.apiValue),
             URLQueryItem(name: "direction", value: "-1"),
-            URLQueryItem(name: "limit", value: "40")
+            URLQueryItem(name: "limit", value: "60")
         ]
         if let tag = styleFilter.filterTag {
             items.append(URLQueryItem(name: "filter", value: tag))

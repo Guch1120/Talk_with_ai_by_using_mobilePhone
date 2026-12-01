@@ -72,7 +72,10 @@ async def request_reply(port, pcm, include_text=False):
             end = FRAME.size + metadata_size
             event = json.loads(wave[FRAME.size:end])
             wave = wave[end:]
-        if wave[:4] != b"RIFF" or wave[8:12] != b"WAVE":
+        if wave:
+            if wave[:4] != b"RIFF" or wave[8:12] != b"WAVE":
+                raise ValueError("iPhoneからWAVが返りませんでした")
+        elif not include_text:
             raise ValueError("iPhoneからWAVが返りませんでした")
         return wave, event
     finally:
@@ -102,8 +105,11 @@ async def turn(args, pcm):
         wav, event = await request_reply(args.port, pcm, args.events)
         if event is not None:
             print(json.dumps(event, ensure_ascii=False), flush=True)
-        print("応答を再生中", file=sys.stderr, flush=True)
-        await play_reply(args.output_device, wav)
+        if wav:
+            print("応答を再生中", file=sys.stderr, flush=True)
+            await play_reply(args.output_device, wav)
+        else:
+            print("応答テキストを受信しました（PC側TTSモード）", file=sys.stderr, flush=True)
     except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError) as error:
         print(f"会話エラー: {error}", file=sys.stderr, flush=True)
 

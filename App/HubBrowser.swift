@@ -6,9 +6,14 @@ struct HubBrowser: View {
     @State private var sortOrder: HubSortOrder = .downloads
     @State private var taskFilter: LLMTaskFilter = .all
     @State private var styleFilter: LLMStyleFilter = .all
+    @State private var parameterFilter: LLMParameterFilter = .all
     @State private var repositories: [HubRepository] = []
     @State private var message: String?
     @State private var loading = false
+
+    private var displayedRepositories: [HubRepository] {
+        repositories.filter { parameterFilter.matches($0) }
+    }
 
     private let quickTags: [(label: String, query: String)] = [
         ("Gemma 4", "gemma-4"),
@@ -70,6 +75,39 @@ struct HubBrowser: View {
                 }
                 .pickerStyle(.segmented)
 
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("パラメータ数（サイズ目安）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(LLMParameterFilter.allCases) { filter in
+                                Button {
+                                    parameterFilter = filter
+                                } label: {
+                                    Text(filter.label)
+                                        .font(.caption.weight(.medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            parameterFilter == filter
+                                                ? Color.accentColor
+                                                : Color(.secondarySystemFill),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(
+                                            parameterFilter == filter
+                                                ? Color.white
+                                                : Color.primary
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+
                 Picker("並び替え", selection: $sortOrder) {
                     ForEach(HubSortOrder.allCases) { order in
                         Text(order.label).tag(order)
@@ -96,8 +134,12 @@ struct HubBrowser: View {
                     Label(message, systemImage: "info.circle")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                } else if !loading, !repositories.isEmpty, displayedRepositories.isEmpty {
+                    Label("「\(parameterFilter.label)」に一致するモデルが現在の検索結果に見つかりません。検索語を変えるか「すべて」に戻してください。", systemImage: "line.3.horizontal.decrease.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-                ForEach(repositories) { repository in
+                ForEach(displayedRepositories) { repository in
                     NavigationLink {
                         HubRepositoryDetailView(repository: repository, probe: probe)
                     } label: {
@@ -105,7 +147,8 @@ struct HubBrowser: View {
                     }
                 }
             } header: {
-                Text(query.trimmingCharacters(in: .whitespaces).isEmpty ? sortOrder.label : "検索結果（\(sortOrder.label)）")
+                let baseTitle = query.trimmingCharacters(in: .whitespaces).isEmpty ? sortOrder.label : "検索結果（\(sortOrder.label)）"
+                Text(parameterFilter == .all ? baseTitle : "\(baseTitle) ・ \(parameterFilter.label) (\(displayedRepositories.count)件)")
             }
         }
         .navigationTitle("Hugging Face LLM")
@@ -171,13 +214,23 @@ struct HubRepositoryRow: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            if let tag = repository.pipelineTag {
-                Text(tag)
-                    .font(.caption2.weight(.medium))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+            HStack(spacing: 6) {
+                if let params = repository.parameterBadge {
+                    Text(params)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.purple)
+                }
+                if let tag = repository.pipelineTag {
+                    Text(tag)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
             }
         }
         .padding(.vertical, 2)

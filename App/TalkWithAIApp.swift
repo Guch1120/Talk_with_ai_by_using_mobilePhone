@@ -58,10 +58,20 @@ struct TalkWithAIApp: App {
 
 @MainActor
 final class AudioProbe: ObservableObject {
+    static let usbSkipDeviceTTSKey = "usb.skipDeviceTTS"
+
     @Published private(set) var status = "停止中"
     @Published private(set) var standaloneStatus = "待機中"
     @Published private(set) var isRecording = false
     @Published private(set) var isStandaloneBusy = false
+    @Published var skipDeviceTTSForUSB: Bool = UserDefaults.standard.bool(forKey: usbSkipDeviceTTSKey) {
+        didSet {
+            UserDefaults.standard.set(skipDeviceTTSForUSB, forKey: Self.usbSkipDeviceTTSKey)
+            if skipDeviceTTSForUSB {
+                speechModels.unloadTTS()
+            }
+        }
+    }
 
     private let standaloneAudio = StandaloneAudio()
     private var standaloneTask: Task<Void, Never>?
@@ -121,7 +131,9 @@ final class AudioProbe: ObservableObject {
     }
 
     var hasAnyPendingModelLoad: Bool {
-        needsLLMLoad || speechModels.needsASRLoad || speechModels.needsTTSLoad
+        let needsASR = !useDirectAudioInput && speechModels.needsASRLoad
+        let needsTTS = !skipDeviceTTSForUSB && speechModels.needsTTSLoad
+        return needsLLMLoad || needsASR || needsTTS
     }
 
     var hasAnyLoadedModel: Bool {
@@ -145,13 +157,13 @@ final class AudioProbe: ObservableObject {
     }
 
     func loadAllPendingModels() async {
-        if speechModels.needsASRLoad {
+        if !useDirectAudioInput, speechModels.needsASRLoad {
             await speechModels.loadActiveASR()
         }
         if needsLLMLoad {
             await loadActiveLLM()
         }
-        if speechModels.needsTTSLoad {
+        if !skipDeviceTTSForUSB, speechModels.needsTTSLoad {
             await speechModels.loadActiveTTS()
         }
     }
@@ -256,7 +268,8 @@ final class AudioProbe: ObservableObject {
     }
 
     var estimatedTTSBytes: Int64 {
-        ModelMemoryEstimator.ttsMemoryBytes(engine: speechModels.synthesisEngine)
+        if skipDeviceTTSForUSB { return 0 }
+        return ModelMemoryEstimator.ttsMemoryBytes(engine: speechModels.synthesisEngine)
     }
 
     var conversationBudget: ConversationBudgetEstimate {
@@ -486,6 +499,9 @@ final class AudioProbe: ObservableObject {
 
     func start() {
         guard !isStandaloneBusy else { return }
+        if skipDeviceTTSForUSB {
+            speechModels.unloadTTS()
+        }
         do {
             let parameters = NWParameters.tcp
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: 8765)
@@ -588,9 +604,18 @@ final class AudioProbe: ObservableObject {
     }
 
     private func startConversation(_ audio: Data, includeText: Bool, connection: NWConnection) {
+        let skipTTS = skipDeviceTTSForUSB
+        if skipTTS && !includeText {
+            sendTurn(
+                Data("PC側TTSモードが有効です。PC側で --events または --stream を指定してください".utf8),
+                failed: true,
+                connection: connection
+            )
+            return
+        }
         conversation = Task {
             do {
-                let result = try await generateTurn(audio) { status = $0 }
+                let result = try await generateTurn(audio, skipTTS: skipTTS) { status = $0 }
                 if includeText {
                     let event = try JSONEncoder().encode(["transcript": result.text, "reply": result.response])
                     var count = UInt32(event.count).bigEndian
@@ -619,7 +644,7 @@ final class AudioProbe: ObservableObject {
         }
     }
 
-    private func generateTurn(_ audio: Data, report: (String) -> Void) async throws
+    private func generateTurn(_ audio: Data, skipTTS: Bool = false, report: (String) -> Void) async throws
         -> (text: String, response: String, wave: Data) {
         let offload = shouldOffloadBetweenStages
         let directAudio = useDirectAudioInput
@@ -660,17 +685,22 @@ final class AudioProbe: ObservableObject {
         }
 
         reply = response
-        if offload, !speechModels.synthesisEngine.isBuiltIn {
-            await unloadModel()
-        }
-        report("応答音声を合成中")
-        let wave = try await synthesizeTurn(response)
-        if offload, !speechModels.synthesisEngine.isBuiltIn {
-            speechModels.unloadTTS()
-        }
-        try Task.checkCancellation()
-        guard wave.count <= 4_000_000 else {
-            throw ConversationError.message("合成音声が長すぎます")
+        let wave: Data
+        if skipTTS {
+            wave = Data()
+        } else {
+            if offload, !speechModels.synthesisEngine.isBuiltIn {
+                await unloadModel()
+            }
+            report("応答音声を合成中")
+            wave = try await synthesizeTurn(response)
+            if offload, !speechModels.synthesisEngine.isBuiltIn {
+                speechModels.unloadTTS()
+            }
+            try Task.checkCancellation()
+            guard wave.count <= 4_000_000 else {
+                throw ConversationError.message("合成音声が長すぎます")
+            }
         }
         history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(8))
         return (text, response, wave)
@@ -758,14 +788,17 @@ final class AudioProbe: ObservableObject {
         let text = try await recognizeTurn(pcm)
         try Task.checkCancellation()
         transcript = text
-        status = "応答音声を配信中"
+        let skipTTS = skipDeviceTTSForUSB
+        status = skipTTS ? "応答テキストを生成中（PC側TTS）" : "応答音声を配信中"
         let system = systemPrompt()
         let context = history
         let (segments, output) = AsyncThrowingStream<ReplyPart, Error>.makeStream()
         let generation = Task {
             do {
                 let final = try await languageModel.reply(to: text, system: system, history: context) {
-                    output.yield(.phrase($0))
+                    if !skipTTS {
+                        output.yield(.phrase($0))
+                    }
                 }
                 output.yield(.finished(final))
                 output.finish()
@@ -778,6 +811,7 @@ final class AudioProbe: ObservableObject {
             try Task.checkCancellation()
             switch segment {
             case let .phrase(phrase):
+                guard !skipTTS else { continue }
                 let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
                 let audio = try await synthesizeTurn(trimmed)

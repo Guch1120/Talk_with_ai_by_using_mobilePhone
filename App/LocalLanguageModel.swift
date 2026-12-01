@@ -78,6 +78,7 @@ enum LLMSamplingPreset: String, CaseIterable, Identifiable, Sendable {
 
 struct LLMGenerationSettings: Sendable, Equatable {
     static let thinkingEnabledKey = "llm.thinkingEnabled"
+    static let thinkingBudgetTokensKey = "llm.thinkingBudgetTokens"
     static let maxResponseTokensKey = "llm.maxResponseTokens"
     static let temperatureKey = "llm.temperature"
     static let topPKey = "llm.topP"
@@ -86,9 +87,10 @@ struct LLMGenerationSettings: Sendable, Equatable {
     static let repeatPenaltyKey = "llm.repeatPenalty"
 
     static let defaultMaxResponseTokens = 192
-    static let thinkingExtraTokens = 384
+    static let defaultThinkingBudgetTokens = 384
 
     let thinkingEnabled: Bool
+    let thinkingBudgetTokens: Int
     let maxResponseTokens: Int
     let temperature: Double
     let topP: Double
@@ -99,6 +101,8 @@ struct LLMGenerationSettings: Sendable, Equatable {
     static func load(from defaults: UserDefaults = .standard) -> LLMGenerationSettings {
         let preset = LLMSamplingPreset.natural.values
         let thinking = defaults.object(forKey: thinkingEnabledKey) as? Bool ?? false
+        let rawThinkBudget = defaults.object(forKey: thinkingBudgetTokensKey) as? Int ?? defaultThinkingBudgetTokens
+        let thinkBudget = min(1024, max(128, rawThinkBudget))
         let rawMax = defaults.object(forKey: maxResponseTokensKey) as? Int ?? defaultMaxResponseTokens
         let maxTokens = min(1024, max(64, rawMax))
         let temp = defaults.object(forKey: temperatureKey) as? Double ?? preset.temperature
@@ -108,6 +112,7 @@ struct LLMGenerationSettings: Sendable, Equatable {
         let repeatPenalty = defaults.object(forKey: repeatPenaltyKey) as? Double ?? preset.repeatPenalty
         return LLMGenerationSettings(
             thinkingEnabled: thinking,
+            thinkingBudgetTokens: thinkBudget,
             maxResponseTokens: maxTokens,
             temperature: min(1.5, max(0.0, temp)),
             topP: min(1.0, max(0.1, topP)),
@@ -118,7 +123,7 @@ struct LLMGenerationSettings: Sendable, Equatable {
     }
 
     var effectiveGenerationLimit: Int {
-        thinkingEnabled ? maxResponseTokens + Self.thinkingExtraTokens : maxResponseTokens
+        thinkingEnabled ? maxResponseTokens + thinkingBudgetTokens : maxResponseTokens
     }
 
     var matchedPreset: LLMSamplingPreset? {

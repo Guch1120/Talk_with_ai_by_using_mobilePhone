@@ -118,8 +118,10 @@ struct MainTabs: View {
     }
 }
 
-private struct LLMInferenceSettingsSection: View {
+private struct LLMInferenceSettingsContent: View {
+    var includeThinkingToggle: Bool = true
     @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
+    @AppStorage(LLMGenerationSettings.thinkingBudgetTokensKey) private var thinkingBudgetTokens = LLMGenerationSettings.defaultThinkingBudgetTokens
     @AppStorage(LLMGenerationSettings.maxResponseTokensKey) private var maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
     @AppStorage(LLMGenerationSettings.temperatureKey) private var temperature = LLMSamplingPreset.natural.values.temperature
     @AppStorage(LLMGenerationSettings.topPKey) private var topP = LLMSamplingPreset.natural.values.topP
@@ -131,6 +133,7 @@ private struct LLMInferenceSettingsSection: View {
     private var currentSettings: LLMGenerationSettings {
         LLMGenerationSettings(
             thinkingEnabled: thinkingEnabled,
+            thinkingBudgetTokens: thinkingBudgetTokens,
             maxResponseTokens: maxResponseTokens,
             temperature: temperature,
             topP: topP,
@@ -150,22 +153,41 @@ private struct LLMInferenceSettingsSection: View {
     }
 
     var body: some View {
-        Section {
-            Toggle("思考モード（Thinking）", isOn: $thinkingEnabled)
-            Text(
-                thinkingEnabled
-                    ? "Qwen3 などの思考対応モデルで <think> 推論を有効にします。しりとり等のルール理解が上がりますが、応答が数秒長くなります（思考用に +384 トークン自動確保）。"
-                    : "思考ブロックをスキップして高速に応答します。しりとり等で頭を使わせたいときは ON にしてください。"
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 12) {
+            if includeThinkingToggle {
+                Toggle("思考モード（Thinking）", isOn: $thinkingEnabled)
+                Text(
+                    thinkingEnabled
+                        ? "Qwen3 などの思考対応モデルで <think> 推論を有効にします。しりとり等のルール理解が上がりますが、応答が数秒長くなります。"
+                        : "思考ブロックをスキップして高速に応答します。しりとり等で頭を使わせたいときは ON にしてください。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            if thinkingEnabled {
+                Stepper(value: $thinkingBudgetTokens, in: 128...1024, step: 64) {
+                    HStack {
+                        Text("思考トークン上限")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("+\(thinkingBudgetTokens)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("思考モード ON 時に <think> ブロックへ追加確保するトークン枠です（標準 +384）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             Stepper(value: $maxResponseTokens, in: 64...1024, step: 32) {
                 HStack {
                     Text("応答上限トークン")
+                        .font(.subheadline)
                     Spacer()
                     Text("\(maxResponseTokens)")
-                        .monospacedDigit()
+                        .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
             }
@@ -203,7 +225,6 @@ private struct LLMInferenceSettingsSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .padding(.vertical, 2)
 
             DisclosureGroup("サンプラー詳細パラメータ", isExpanded: $showSamplerDetails) {
                 VStack(alignment: .leading, spacing: 12) {
@@ -257,6 +278,7 @@ private struct LLMInferenceSettingsSection: View {
                     Button {
                         apply(.natural)
                         maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
+                        thinkingBudgetTokens = LLMGenerationSettings.defaultThinkingBudgetTokens
                         thinkingEnabled = false
                     } label: {
                         Label("推奨設定にリセット", systemImage: "arrow.counterclockwise")
@@ -268,9 +290,8 @@ private struct LLMInferenceSettingsSection: View {
                 .padding(.vertical, 4)
             }
             .font(.subheadline)
-        } header: {
-            Text("LLM推論・品質設定（再ロード不要）")
         }
+        .padding(.vertical, 2)
     }
 
     private func sliderRow(
@@ -290,6 +311,16 @@ private struct LLMInferenceSettingsSection: View {
                     .foregroundStyle(.secondary)
             }
             Slider(value: value, in: range, step: step)
+        }
+    }
+}
+
+private struct LLMInferenceSettingsSection: View {
+    var body: some View {
+        Section {
+            LLMInferenceSettingsContent(includeThinkingToggle: true)
+        } header: {
+            Text("LLM推論・品質設定（再ロード不要）")
         }
     }
 }
@@ -379,10 +410,10 @@ struct ActiveModelsSummaryCard: View {
             modelRow(
                 icon: "speaker.wave.2.fill",
                 role: "TTS",
-                name: speechModels.activeTTSDisplayName,
+                name: probe.skipDeviceTTSForUSB ? "PC側でTTS（iPhone側スキップ）" : speechModels.activeTTSDisplayName,
                 badgeText: ttsBadge.text,
                 badgeColor: ttsBadge.color,
-                canLoad: allowQuickLoad && speechModels.needsTTSLoad,
+                canLoad: allowQuickLoad && !probe.skipDeviceTTSForUSB && speechModels.needsTTSLoad,
                 canUnload: allowQuickLoad && speechModels.isTTSLoaded,
                 onLoad: { Task { await speechModels.loadActiveTTS() } },
                 onUnload: { speechModels.unloadTTS() }
@@ -469,6 +500,9 @@ struct ActiveModelsSummaryCard: View {
     }
 
     private var ttsBadge: (text: String, color: Color) {
+        if probe.skipDeviceTTSForUSB {
+            return ("PC側TTS", .indigo)
+        }
         if speechModels.synthesisEngine == .apple {
             return ("標準", .teal)
         }
@@ -604,9 +638,11 @@ private struct ConversationTab: View {
     @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
     @AppStorage("conversation.directAudioInput") private var directAudioInput = false
     @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
+    @AppStorage(LLMGenerationSettings.thinkingBudgetTokensKey) private var thinkingBudgetTokens = LLMGenerationSettings.defaultThinkingBudgetTokens
     @AppStorage(LLMGenerationSettings.maxResponseTokensKey) private var maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
     @AppStorage(LLMGenerationSettings.temperatureKey) private var temperature = LLMSamplingPreset.natural.values.temperature
     @State private var showModeGuide = false
+    @State private var showInferenceSettings = false
 
     private var selectedMode: Mode {
         Mode(rawValue: modeRaw) ?? .pipeline
@@ -788,11 +824,17 @@ private struct ConversationTab: View {
                     .disabled(probe.isStandaloneBusy)
                 Text(
                     thinkingEnabled
-                        ? "ON：しりとり等のルール理解・正確さが上がります（応答は数秒長くなります）。設定タブでサンプラー・上限トークンも調整できます。"
-                        : String(format: "OFF（高速） ・ 温度 %.2f ・ 上限 %d トークン（詳細調整は設定タブ）", temperature, maxResponseTokens)
+                        ? String(format: "ON（思考 +%d / 応答 %d トークン ・ 温度 %.2f）", thinkingBudgetTokens, maxResponseTokens, temperature)
+                        : String(format: "OFF（高速 ・ 応答 %d トークン ・ 温度 %.2f）", maxResponseTokens, temperature)
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+                DisclosureGroup("推論・思考トークン・サンプラー設定", isExpanded: $showInferenceSettings) {
+                    LLMInferenceSettingsContent(includeThinkingToggle: false)
+                }
+                .font(.caption.weight(.medium))
+                .disabled(probe.isStandaloneBusy)
             }
 
             Section("PCとのUSB会話") {
@@ -807,6 +849,12 @@ private struct ConversationTab: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
+
+                Toggle("PC側でTTSを行う（iPhoneのTTSをロードしない）", isOn: $probe.skipDeviceTTSForUSB)
+                    .disabled(probe.isStandaloneBusy)
+                Text("PC側の VOICEVOX 等で発話する場合に ON にすると、iPhone 側の TTS を解放・スキップして LLM 用のメモリを確保できます（PC側は --events または --stream で接続）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
     }
 
@@ -1340,6 +1388,11 @@ private struct ConnectionTab: View {
                     LabeledContent("状態", value: probe.status)
                 }
                 ConnectionButton(probe: probe)
+                Toggle("PC側でTTSを行う（iPhoneのTTSをロードしない）", isOn: $probe.skipDeviceTTSForUSB)
+                    .disabled(probe.isStandaloneBusy)
+                Text("VOICEVOX 等を PC 側で使う構成向けです。ON にすると iPhone の TTS メモリを節約し、応答テキスト（JSON）のみ PC へ返します（--events / --stream 対応）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("現在のモデル構成") {
