@@ -103,7 +103,8 @@ struct ConversationBudgetEstimate: Sendable, Equatable {
     }
 
     static func estimate(systemPrompt: String, history: [ConversationTurn], maxHistoryTurns: Int = 8) -> ConversationBudgetEstimate {
-        let inputLimit = 2048 - 192
+        let generationLimit = min(2048 - 256, LLMGenerationSettings.load().effectiveGenerationLimit)
+        let inputLimit = 2048 - generationLimit
         let baseOverhead = 48
         let systemTokens = ModelMemoryEstimator.estimateTokens(for: systemPrompt)
         let historyTokens = history.reduce(0) { sum, turn in

@@ -40,6 +40,102 @@ struct ConversationTurn: Identifiable, Sendable, Equatable {
     let assistant: String
 }
 
+enum LLMSamplingPreset: String, CaseIterable, Identifiable, Sendable {
+    case natural
+    case stable
+    case creative
+    case greedy
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .natural: return "自然（推奨）"
+        case .stable: return "安定・正確"
+        case .creative: return "創造的"
+        case .greedy: return "Greedy"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .natural: return "日本語会話向けの標準バランス（Qwen3/Gemma 4推奨寄り）"
+        case .stable: return "低温度で言い回しを安定させ、しりとり等のルール遵守を重視"
+        case .creative: return "表現の幅を広げて雑談のバリエーションを増やす"
+        case .greedy: return "常に確率最大のトークンを選択（再現テスト用・繰り返し注意）"
+        }
+    }
+
+    var values: (temperature: Double, topP: Double, topK: Int, minP: Double, repeatPenalty: Double) {
+        switch self {
+        case .natural: return (0.70, 0.85, 40, 0.05, 1.10)
+        case .stable: return (0.35, 0.80, 20, 0.10, 1.08)
+        case .creative: return (0.90, 0.95, 64, 0.03, 1.12)
+        case .greedy: return (0.00, 1.00, 0, 0.00, 1.00)
+        }
+    }
+}
+
+struct LLMGenerationSettings: Sendable, Equatable {
+    static let thinkingEnabledKey = "llm.thinkingEnabled"
+    static let maxResponseTokensKey = "llm.maxResponseTokens"
+    static let temperatureKey = "llm.temperature"
+    static let topPKey = "llm.topP"
+    static let topKKey = "llm.topK"
+    static let minPKey = "llm.minP"
+    static let repeatPenaltyKey = "llm.repeatPenalty"
+
+    static let defaultMaxResponseTokens = 192
+    static let thinkingExtraTokens = 384
+
+    let thinkingEnabled: Bool
+    let maxResponseTokens: Int
+    let temperature: Double
+    let topP: Double
+    let topK: Int
+    let minP: Double
+    let repeatPenalty: Double
+
+    static func load(from defaults: UserDefaults = .standard) -> LLMGenerationSettings {
+        let preset = LLMSamplingPreset.natural.values
+        let thinking = defaults.object(forKey: thinkingEnabledKey) as? Bool ?? false
+        let rawMax = defaults.object(forKey: maxResponseTokensKey) as? Int ?? defaultMaxResponseTokens
+        let maxTokens = min(1024, max(64, rawMax))
+        let temp = defaults.object(forKey: temperatureKey) as? Double ?? preset.temperature
+        let topP = defaults.object(forKey: topPKey) as? Double ?? preset.topP
+        let topK = defaults.object(forKey: topKKey) as? Int ?? preset.topK
+        let minP = defaults.object(forKey: minPKey) as? Double ?? preset.minP
+        let repeatPenalty = defaults.object(forKey: repeatPenaltyKey) as? Double ?? preset.repeatPenalty
+        return LLMGenerationSettings(
+            thinkingEnabled: thinking,
+            maxResponseTokens: maxTokens,
+            temperature: min(1.5, max(0.0, temp)),
+            topP: min(1.0, max(0.1, topP)),
+            topK: min(100, max(0, topK)),
+            minP: min(0.5, max(0.0, minP)),
+            repeatPenalty: min(1.5, max(1.0, repeatPenalty))
+        )
+    }
+
+    var effectiveGenerationLimit: Int {
+        thinkingEnabled ? maxResponseTokens + Self.thinkingExtraTokens : maxResponseTokens
+    }
+
+    var matchedPreset: LLMSamplingPreset? {
+        for preset in LLMSamplingPreset.allCases {
+            let v = preset.values
+            if abs(temperature - v.temperature) < 0.015,
+               abs(topP - v.topP) < 0.015,
+               topK == v.topK,
+               abs(minP - v.minP) < 0.015,
+               abs(repeatPenalty - v.repeatPenalty) < 0.015 {
+                return preset
+            }
+        }
+        return nil
+    }
+}
+
 /// Captures llama.cpp warnings and errors so load failures can explain their root cause on-device.
 private enum LlamaLogCapture {
     private static let lock = NSLock()
@@ -263,7 +359,6 @@ private final class GGUFSession: @unchecked Sendable {
 
     private let contextSize = 2048
     private let batchSize: Int32 = 512
-    private let replyLimit = 192
 
     init(url: URL, projectorURL: URL? = nil) throws {
         _ = Self.backend
@@ -364,7 +459,12 @@ private final class GGUFSession: @unchecked Sendable {
         return String(cString: buffer)
     }
 
-    private func formatPrompt(system: String, user: String, history: ArraySlice<ConversationTurn>) -> String {
+    private func formatPrompt(
+        system: String,
+        user: String,
+        history: ArraySlice<ConversationTurn>,
+        thinkingEnabled: Bool
+    ) -> String {
         let rows: [(role: String, content: String)] = [("system", system)]
             + history.flatMap { [("user", $0.user), ("assistant", $0.assistant)] }
             + [("user", user)]
@@ -376,6 +476,9 @@ private final class GGUFSession: @unchecked Sendable {
                 result += "<|turn>\(mappedRole)\n\(content.trimmingCharacters(in: .whitespacesAndNewlines))<turn|>\n"
             }
             result += "<|turn>model\n"
+            if !thinkingEnabled, chatTemplate?.contains("<|thought>") == true {
+                result += "<|thought>\n<thought|>\n"
+            }
             return result
         }
 
@@ -383,8 +486,8 @@ private final class GGUFSession: @unchecked Sendable {
             ?? Self.applyTemplate("chatml", to: rows)
             ?? rows.map { "\($0.role): \($0.content)" }.joined(separator: "\n") + "\nassistant: "
 
-        // Suppress verbose reasoning blocks for spoken replies on thinking-capable models.
-        if chatTemplate?.contains("</think>") == true {
+        // Suppress verbose reasoning blocks for spoken replies unless thinking mode is enabled.
+        if !thinkingEnabled, chatTemplate?.contains("</think>") == true {
             formatted += "<think>\n\n</think>\n\n"
         }
         return formatted
@@ -412,11 +515,18 @@ private final class GGUFSession: @unchecked Sendable {
 
     func generate(system: String, user: String, history: [ConversationTurn],
                   onPhrase: (@Sendable (String) -> Void)?) throws -> String {
-        let budget = contextSize - replyLimit
+        let settings = LLMGenerationSettings.load()
+        let generationLimit = min(contextSize - 256, settings.effectiveGenerationLimit)
+        let budget = contextSize - generationLimit
         var tokens = [llama_token](repeating: 0, count: budget)
         var promptCount: Int32 = 0
         for dropped in 0...history.count {
-            let prompt = formatPrompt(system: system, user: user, history: history.dropFirst(dropped))
+            let prompt = formatPrompt(
+                system: system,
+                user: user,
+                history: history.dropFirst(dropped),
+                thinkingEnabled: settings.thinkingEnabled
+            )
             promptCount = llama_tokenize(vocabulary, prompt, Int32(prompt.utf8.count), &tokens, Int32(budget), true, true)
             if promptCount > 0 { break }
         }
@@ -440,7 +550,14 @@ private final class GGUFSession: @unchecked Sendable {
             nextPosition = try decodeTokens(promptTokens, from: 0)
         }
 
-        return try sampleResponse(from: nextPosition, promptTokens: promptTokens, cacheResult: true, onPhrase: onPhrase)
+        return try sampleResponse(
+            from: nextPosition,
+            promptTokens: promptTokens,
+            cacheResult: true,
+            settings: settings,
+            generationLimit: generationLimit,
+            onPhrase: onPhrase
+        )
     }
 
     func generateFromAudio(pcm16k: Data, system: String, history: [ConversationTurn],
@@ -469,8 +586,15 @@ private final class GGUFSession: @unchecked Sendable {
         }
         defer { mtmd_bitmap_free(bitmap) }
 
+        let settings = LLMGenerationSettings.load()
+        let generationLimit = min(contextSize - 256, settings.effectiveGenerationLimit)
         let marker = String(cString: mtmd_default_marker())
-        let prompt = formatPrompt(system: system, user: "\n\(marker)\n", history: history[...])
+        let prompt = formatPrompt(
+            system: system,
+            user: "\n\(marker)\n",
+            history: history[...],
+            thinkingEnabled: settings.thinkingEnabled
+        )
 
         guard let chunks = mtmd_input_chunks_init() else {
             throw ConversationError.message("マルチモーダルチャンクを初期化できません")
@@ -521,16 +645,60 @@ private final class GGUFSession: @unchecked Sendable {
                 position = newPosition
             }
         }
-        return try sampleResponse(from: position, promptTokens: [], cacheResult: false, onPhrase: onPhrase)
+        return try sampleResponse(
+            from: position,
+            promptTokens: [],
+            cacheResult: false,
+            settings: settings,
+            generationLimit: generationLimit,
+            onPhrase: onPhrase
+        )
+    }
+
+    private func makeSampler(settings: LLMGenerationSettings) -> UnsafeMutablePointer<llama_sampler>? {
+        let chainParams = llama_sampler_chain_default_params()
+        guard let chain = llama_sampler_chain_init(chainParams) else { return nil }
+
+        if settings.repeatPenalty > 1.001 {
+            if let penalty = llama_sampler_init_penalties(64, Float(settings.repeatPenalty), 0.0, 0.0) {
+                llama_sampler_chain_add(chain, penalty)
+            }
+        }
+
+        if settings.temperature <= 0.001 {
+            if let greedy = llama_sampler_init_greedy() {
+                llama_sampler_chain_add(chain, greedy)
+            }
+            return chain
+        }
+
+        if settings.topK > 0, let topK = llama_sampler_init_top_k(Int32(settings.topK)) {
+            llama_sampler_chain_add(chain, topK)
+        }
+        if settings.topP < 0.999, let topP = llama_sampler_init_top_p(Float(settings.topP), 1) {
+            llama_sampler_chain_add(chain, topP)
+        }
+        if settings.minP > 0.001, let minP = llama_sampler_init_min_p(Float(settings.minP), 1) {
+            llama_sampler_chain_add(chain, minP)
+        }
+        if let temp = llama_sampler_init_temp(Float(settings.temperature)) {
+            llama_sampler_chain_add(chain, temp)
+        }
+        if let dist = llama_sampler_init_dist(UInt32.random(in: 0..<UInt32.max)) {
+            llama_sampler_chain_add(chain, dist)
+        }
+        return chain
     }
 
     private func sampleResponse(
         from startPosition: llama_pos,
         promptTokens: [llama_token],
         cacheResult: Bool,
+        settings: LLMGenerationSettings,
+        generationLimit: Int,
         onPhrase: (@Sendable (String) -> Void)?
     ) throws -> String {
-        guard let sampler = llama_sampler_init_greedy() else {
+        guard let sampler = makeSampler(settings: settings) else {
             cachedTokens.removeAll()
             throw ConversationError.message("LLMのサンプラーを初期化できません")
         }
@@ -539,8 +707,8 @@ private final class GGUFSession: @unchecked Sendable {
         var nextPosition = startPosition
         var bytes = [UInt8]()
         var generatedTokens: [llama_token] = []
-        var phraseStart = 0
-        for _ in 0..<replyLimit {
+        var emittedAnswerLength = 0
+        for _ in 0..<generationLimit {
             if Task.isCancelled {
                 cachedTokens.removeAll()
                 throw CancellationError()
@@ -555,11 +723,18 @@ private final class GGUFSession: @unchecked Sendable {
                 throw ConversationError.message("LLMの出力を変換できません")
             }
             bytes.append(contentsOf: piece.prefix(Int(count)).map { UInt8(bitPattern: $0) })
-            if let onPhrase, let phrase = String(bytes: bytes[phraseStart...], encoding: .utf8),
-               !phrase.contains("<think>"),
-               phrase.count >= 36 || (phrase.count >= 6 && phrase.last.map({ "。！？.!?\n".contains($0) }) == true) {
-                onPhrase(phrase)
-                phraseStart = bytes.count
+            if let onPhrase, let fullText = String(bytes: bytes, encoding: .utf8),
+               !Self.hasOpenThinkingBlock(fullText) {
+                let visible = Self.stripThinking(fullText)
+                if visible.count > emittedAnswerLength {
+                    let startIdx = visible.index(visible.startIndex, offsetBy: emittedAnswerLength)
+                    let pending = String(visible[startIdx...])
+                    if pending.count >= 36
+                        || (pending.count >= 6 && pending.last.map({ "。！？.!?\n".contains($0) }) == true) {
+                        onPhrase(pending)
+                        emittedAnswerLength = visible.count
+                    }
+                }
             }
             nextPosition = try decodeTokens([token], from: nextPosition)
         }
@@ -570,19 +745,58 @@ private final class GGUFSession: @unchecked Sendable {
             cachedTokens.removeAll()
         }
 
-        if let onPhrase, phraseStart < bytes.count {
-            let tail = Self.stripThinking(String(decoding: bytes[phraseStart...], as: UTF8.self))
-            if !tail.isEmpty { onPhrase(tail) }
-        }
         let raw = String(decoding: bytes, as: UTF8.self)
         let response = Self.stripThinking(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !response.isEmpty else { throw ConversationError.message("LLMの応答が空です") }
+        if let onPhrase, response.count > emittedAnswerLength {
+            let startIdx = response.index(response.startIndex, offsetBy: emittedAnswerLength)
+            let tail = String(response[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty { onPhrase(tail) }
+        }
+        if response.isEmpty {
+            if Self.hasOpenThinkingBlock(raw) {
+                throw ConversationError.message("思考が長すぎて回答まで到達しませんでした。応答上限トークンを増やすか思考モードをオフにしてください")
+            }
+            throw ConversationError.message("LLMの応答が空です")
+        }
         return response
     }
 
+    private static func hasOpenThinkingBlock(_ text: String) -> Bool {
+        if let open = text.range(of: "<think>", options: .backwards) {
+            if let close = text.range(of: "</think>", options: .backwards) {
+                if open.lowerBound > close.lowerBound { return true }
+            } else {
+                return true
+            }
+        }
+        if let open = text.range(of: "<|thought>", options: .backwards) {
+            if let close = text.range(of: "<thought|>", options: .backwards) {
+                if open.lowerBound > close.lowerBound { return true }
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func stripThinking(_ text: String) -> String {
-        text.replacingOccurrences(of: "<think>[\\s\\S]*?</think>", with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = text.replacingOccurrences(
+            of: "<think>[\\s\\S]*?</think>",
+            with: "",
+            options: .regularExpression
+        )
+        cleaned = cleaned.replacingOccurrences(
+            of: "<\\|thought>[\\s\\S]*?<thought\\|>",
+            with: "",
+            options: .regularExpression
+        )
+        if let open = cleaned.range(of: "<think>") {
+            cleaned = String(cleaned[..<open.lowerBound])
+        }
+        if let open = cleaned.range(of: "<|thought>") {
+            cleaned = String(cleaned[..<open.lowerBound])
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func decodeTokens(_ tokens: [llama_token], from start: llama_pos) throws -> llama_pos {

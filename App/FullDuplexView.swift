@@ -125,7 +125,7 @@ struct FullDuplexSectionView: View {
 
                     if memorySnapshot.availableBudget > 0 && memorySnapshot.availableBudget < store.requiredMemoryBytes {
                         Label(
-                            "現在の空きメモリ（約 \(modelBytes(memorySnapshot.availableBudget))）が必要量（約 \(modelBytes(store.requiredMemoryBytes))）を下回っています。他のアプリをすべて閉じ、下の「省メモリ版 Q4_K (約4.5GB)」をお試しください。",
+                            "現在の空きメモリ（約 \(modelBytes(memorySnapshot.availableBudget))）が必要量（約 \(modelBytes(store.requiredMemoryBytes))）を下回っています。Haru-4B は最小の Q4_K でも約 5.1 GB 以上必要なため、12 GB RAM 以上の端末向けです（4 GB の iPhone 11 / 8 GB の iPhone 16 では OOM になります）。",
                             systemImage: "exclamationmark.triangle.fill"
                         )
                         .font(.caption)

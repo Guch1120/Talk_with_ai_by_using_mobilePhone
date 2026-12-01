@@ -60,6 +60,7 @@ struct MainTabs: View {
                             Label("キャラクター設定", systemImage: "person.text.rectangle")
                         }
                     }
+                    LLMInferenceSettingsSection()
                     Section("パフォーマンス・メモリ最適化") {
                         Toggle("KVキャッシュ Q8_0 量子化", isOn: $kvCacheQuantized)
                         Text("Metal Flash Attention と組み合わせて KV キャッシュのメモリ消費を約半分に抑えます（次回のLLMロードから反映）。")
@@ -114,6 +115,182 @@ struct MainTabs: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: activeLoadingOverlay?.title)
+    }
+}
+
+private struct LLMInferenceSettingsSection: View {
+    @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
+    @AppStorage(LLMGenerationSettings.maxResponseTokensKey) private var maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
+    @AppStorage(LLMGenerationSettings.temperatureKey) private var temperature = LLMSamplingPreset.natural.values.temperature
+    @AppStorage(LLMGenerationSettings.topPKey) private var topP = LLMSamplingPreset.natural.values.topP
+    @AppStorage(LLMGenerationSettings.topKKey) private var topK = LLMSamplingPreset.natural.values.topK
+    @AppStorage(LLMGenerationSettings.minPKey) private var minP = LLMSamplingPreset.natural.values.minP
+    @AppStorage(LLMGenerationSettings.repeatPenaltyKey) private var repeatPenalty = LLMSamplingPreset.natural.values.repeatPenalty
+    @State private var showSamplerDetails = false
+
+    private var currentSettings: LLMGenerationSettings {
+        LLMGenerationSettings(
+            thinkingEnabled: thinkingEnabled,
+            maxResponseTokens: maxResponseTokens,
+            temperature: temperature,
+            topP: topP,
+            topK: topK,
+            minP: minP,
+            repeatPenalty: repeatPenalty
+        )
+    }
+
+    private func apply(_ preset: LLMSamplingPreset) {
+        let v = preset.values
+        temperature = v.temperature
+        topP = v.topP
+        topK = v.topK
+        minP = v.minP
+        repeatPenalty = v.repeatPenalty
+    }
+
+    var body: some View {
+        Section {
+            Toggle("思考モード（Thinking）", isOn: $thinkingEnabled)
+            Text(
+                thinkingEnabled
+                    ? "Qwen3 などの思考対応モデルで <think> 推論を有効にします。しりとり等のルール理解が上がりますが、応答が数秒長くなります（思考用に +384 トークン自動確保）。"
+                    : "思考ブロックをスキップして高速に応答します。しりとり等で頭を使わせたいときは ON にしてください。"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            Stepper(value: $maxResponseTokens, in: 64...1024, step: 32) {
+                HStack {
+                    Text("応答上限トークン")
+                    Spacer()
+                    Text("\(maxResponseTokens)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("1回の返答で生成する最大トークン数（標準 192）。長くすると詳しい回答になりますが、コンテキスト枠と読み上げ時間も増えます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("サンプラー方式")
+                        .font(.subheadline)
+                    Spacer()
+                    Text(currentSettings.matchedPreset?.label ?? "カスタム")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(LLMSamplingPreset.allCases) { preset in
+                        let isSelected = currentSettings.matchedPreset == preset
+                        Button {
+                            apply(preset)
+                        } label: {
+                            Text(preset.label.replacingOccurrences(of: "（推奨）", with: ""))
+                                .font(.caption2.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(isSelected ? .accentColor : .secondary)
+                    }
+                }
+
+                Text(currentSettings.matchedPreset?.summary ?? "詳細パラメータをカスタム調整中です。次の応答から即座に反映されます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 2)
+
+            DisclosureGroup("サンプラー詳細パラメータ", isExpanded: $showSamplerDetails) {
+                VStack(alignment: .leading, spacing: 12) {
+                    sliderRow(
+                        title: "Temperature（温度）",
+                        valueText: temperature <= 0.001 ? "0.00 (Greedy)" : String(format: "%.2f", temperature),
+                        value: $temperature,
+                        range: 0.0...1.5,
+                        step: 0.05
+                    )
+                    sliderRow(
+                        title: "Top-P",
+                        valueText: String(format: "%.2f", topP),
+                        value: $topP,
+                        range: 0.1...1.0,
+                        step: 0.05
+                    )
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Top-K")
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Text(topK == 0 ? "無効 (0)" : "\(topK)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(topK) },
+                                set: { topK = Int($0.rounded()) }
+                            ),
+                            in: 0...100,
+                            step: 5
+                        )
+                    }
+                    sliderRow(
+                        title: "Min-P",
+                        valueText: String(format: "%.2f", minP),
+                        value: $minP,
+                        range: 0.0...0.5,
+                        step: 0.01
+                    )
+                    sliderRow(
+                        title: "Repeat Penalty（繰り返し抑制）",
+                        valueText: String(format: "%.2f", repeatPenalty),
+                        value: $repeatPenalty,
+                        range: 1.0...1.5,
+                        step: 0.02
+                    )
+
+                    Button {
+                        apply(.natural)
+                        maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
+                        thinkingEnabled = false
+                    } label: {
+                        Label("推奨設定にリセット", systemImage: "arrow.counterclockwise")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 4)
+            }
+            .font(.subheadline)
+        } header: {
+            Text("LLM推論・品質設定（再ロード不要）")
+        }
+    }
+
+    private func sliderRow(
+        title: String,
+        valueText: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Text(valueText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: step)
+        }
     }
 }
 
@@ -426,6 +603,9 @@ private struct ConversationTab: View {
     @AppStorage("conversation.mode") private var modeRaw = Mode.pipeline.rawValue
     @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
     @AppStorage("conversation.directAudioInput") private var directAudioInput = false
+    @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
+    @AppStorage(LLMGenerationSettings.maxResponseTokensKey) private var maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
+    @AppStorage(LLMGenerationSettings.temperatureKey) private var temperature = LLMSamplingPreset.natural.values.temperature
     @State private var showModeGuide = false
 
     private var selectedMode: Mode {
@@ -603,6 +783,16 @@ private struct ConversationTab: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                Toggle("思考モード（Thinking）", isOn: $thinkingEnabled)
+                    .disabled(probe.isStandaloneBusy)
+                Text(
+                    thinkingEnabled
+                        ? "ON：しりとり等のルール理解・正確さが上がります（応答は数秒長くなります）。設定タブでサンプラー・上限トークンも調整できます。"
+                        : String(format: "OFF（高速） ・ 温度 %.2f ・ 上限 %d トークン（詳細調整は設定タブ）", temperature, maxResponseTokens)
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             Section("PCとのUSB会話") {

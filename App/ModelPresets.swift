@@ -55,7 +55,7 @@ struct RecommendedPreset: Identifiable, Sendable {
         RecommendedPreset(
             id: "balanced-qwen3-1.7b",
             title: "バランス日本語（高速応答モード）",
-            badge: "iPhone 16 おすすめ",
+            badge: "軽量・日本語",
             subtitle: "全常駐のまま自然な日本語音声と高精度な認識・応答を両立します。",
             estimatedMemoryBytes: 2_700 * 1_048_576,
             summaryLine: "ASR: whisper-small (多言語) ・ LLM: Qwen3-1.7B ・ TTS: Kokoro 日本語",
@@ -66,6 +66,21 @@ struct RecommendedPreset: Identifiable, Sendable {
                     repository: "argmaxinc/whisperkit-coreml",
                     folder: "openai_whisper-small"
                 ),
+                ttsEngine: .kokoroJapanese,
+                recommendedMode: .fastResponse
+            )
+        ),
+        RecommendedPreset(
+            id: "smart-qwen3-4b",
+            title: "賢い日本語（Qwen3-4B・高速応答）",
+            badge: "iPhone 16 おすすめ",
+            subtitle: "iPhone標準ASRでメモリを節約し、4Bクラスの高い日本語力と応答速度を両立します。",
+            estimatedMemoryBytes: 3_300 * 1_048_576,
+            summaryLine: "ASR: iPhone標準 ・ LLM: Qwen3-4B ・ TTS: Kokoro 日本語",
+            kind: .pipeline(
+                llmRepository: "unsloth/Qwen3-4B-GGUF",
+                llmPreferredQuant: "q4_k_m",
+                whisperVariant: nil,
                 ttsEngine: .kokoroJapanese,
                 recommendedMode: .fastResponse
             )
