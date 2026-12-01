@@ -660,7 +660,8 @@ private final class GGUFSession: @unchecked Sendable {
         guard let chain = llama_sampler_chain_init(chainParams) else { return nil }
 
         if settings.repeatPenalty > 1.001 {
-            if let penalty = llama_sampler_init_penalties(64, Float(settings.repeatPenalty), 0.0, 0.0) {
+            let vocabSize = llama_vocab_n_tokens(vocabulary)
+            if let penalty = llama_sampler_init_penalties(vocabSize, 64, Float(settings.repeatPenalty), 0.0, 0.0) {
                 llama_sampler_chain_add(chain, penalty)
             }
         }
