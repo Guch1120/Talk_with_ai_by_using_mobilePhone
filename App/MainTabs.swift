@@ -636,13 +636,6 @@ private struct ConversationTab: View {
     @AppStorage("conversation.language") private var language = "ja"
     @AppStorage("conversation.mode") private var modeRaw = Mode.pipeline.rawValue
     @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
-    @AppStorage("conversation.directAudioInput") private var directAudioInput = false
-    @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
-    @AppStorage(LLMGenerationSettings.thinkingBudgetTokensKey) private var thinkingBudgetTokens = LLMGenerationSettings.defaultThinkingBudgetTokens
-    @AppStorage(LLMGenerationSettings.maxResponseTokensKey) private var maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
-    @AppStorage(LLMGenerationSettings.temperatureKey) private var temperature = LLMSamplingPreset.natural.values.temperature
-    @State private var showModeGuide = false
-    @State private var showInferenceSettings = false
 
     private var selectedMode: Mode {
         Mode(rawValue: modeRaw) ?? .pipeline
@@ -779,63 +772,15 @@ private struct ConversationTab: View {
 
             Section("現在のモデル構成") {
                 ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
+                NavigationLink {
+                    ComponentBenchmarkView(probe: probe, speechModels: speechModels)
+                } label: {
+                    Label("ASR / LLM / TTS 単体テスト", systemImage: "gauge.with.dots.needle.67percent")
+                        .font(.subheadline.weight(.medium))
+                }
             }
 
-            Section("メモリ・実行モード") {
-                CombinedMemoryBarView(
-                    asrBytes: probe.estimatedASRBytes,
-                    llmBytes: probe.estimatedLLMBytes,
-                    ttsBytes: probe.estimatedTTSBytes,
-                    snapshot: DeviceMemorySnapshot.capture(),
-                    isSequentialOffload: probe.shouldOffloadBetweenStages
-                )
-                ConversationBudgetView(budget: probe.conversationBudget)
-
-                Picker("実行モード", selection: $memoryModeRaw) {
-                    ForEach(MemoryManagementMode.allCases) { mode in
-                        Text(mode.label).tag(mode.rawValue)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .disabled(probe.isStandaloneBusy)
-
-                DisclosureGroup("モードの解説", isExpanded: $showModeGuide) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: memoryMode == .fastResponse ? "bolt.fill" : "brain.head.profile")
-                            .foregroundStyle(memoryMode == .fastResponse ? .green : .purple)
-                            .padding(.top, 2)
-                        Text(memoryMode.description)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 2)
-                }
-                .font(.caption.weight(.medium))
-
-                if probe.loadedLLMSupportsAudio || probe.activeProjectorID != nil {
-                    Toggle("LLMへ直接音声入力（ASRをスキップ）", isOn: $directAudioInput)
-                        .disabled(probe.isStandaloneBusy)
-                    Text("音声対応 mmproj を使って ASR なしで直接応答します（最大30秒）。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Toggle("思考モード（Thinking）", isOn: $thinkingEnabled)
-                    .disabled(probe.isStandaloneBusy)
-                Text(
-                    thinkingEnabled
-                        ? String(format: "ON（思考 +%d / 応答 %d トークン ・ 温度 %.2f）", thinkingBudgetTokens, maxResponseTokens, temperature)
-                        : String(format: "OFF（高速 ・ 応答 %d トークン ・ 温度 %.2f）", maxResponseTokens, temperature)
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-                DisclosureGroup("推論・思考トークン・サンプラー設定", isExpanded: $showInferenceSettings) {
-                    LLMInferenceSettingsContent(includeThinkingToggle: false)
-                }
-                .font(.caption.weight(.medium))
-                .disabled(probe.isStandaloneBusy)
-            }
+            PipelineControlSection(probe: probe)
 
             Section("PCとのUSB会話") {
                 HStack {
@@ -920,6 +865,12 @@ private struct ModelsTab: View {
                     ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
                 }
                 .font(.subheadline.weight(.medium))
+                NavigationLink {
+                    ComponentBenchmarkView(probe: probe, speechModels: speechModels)
+                } label: {
+                    Label("ASR / LLM / TTS 単体テスト", systemImage: "gauge.with.dots.needle.67percent")
+                        .font(.subheadline.weight(.medium))
+                }
                 LabeledContent("端末の空きストレージ", value: probe.freeStorage.map(modelBytes) ?? "取得できません")
                     .font(.footnote)
             } header: {
@@ -1377,6 +1328,7 @@ private struct ModelsTab: View {
 private struct ConnectionTab: View {
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
+    @AppStorage("conversation.language") private var language = "ja"
 
     var body: some View {
         Form {
@@ -1396,7 +1348,42 @@ private struct ConnectionTab: View {
             }
 
             Section("現在のモデル構成") {
-                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels)
+                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
+            }
+
+            PipelineControlSection(probe: probe)
+
+            Section("会話設定・単体テスト") {
+                Picker("会話言語", selection: $language) {
+                    Text("日本語").tag("ja")
+                    Text("英語").tag("en")
+                }
+                NavigationLink {
+                    CharacterSettingsView()
+                } label: {
+                    Label("キャラクター設定", systemImage: "person.text.rectangle")
+                }
+                NavigationLink {
+                    ComponentBenchmarkView(probe: probe, speechModels: speechModels)
+                } label: {
+                    Label("ASR / LLM / TTS 単体テスト", systemImage: "gauge.with.dots.needle.67percent")
+                }
+            }
+
+            if !probe.history.isEmpty || !probe.transcript.isEmpty || !probe.reply.isEmpty {
+                Section("直近のUSB会話ログ") {
+                    if !probe.transcript.isEmpty {
+                        LabeledContent("認識", value: probe.transcript)
+                    }
+                    if !probe.reply.isEmpty {
+                        LabeledContent("応答", value: probe.reply)
+                    }
+                    Button(role: .destructive) {
+                        probe.resetConversation()
+                    } label: {
+                        Label("会話履歴をリセット（\(probe.history.count)ターン）", systemImage: "trash")
+                    }
+                }
             }
 
             Section("音声の疎通確認") {
@@ -1406,6 +1393,80 @@ private struct ConnectionTab: View {
             }
         }
         .navigationTitle("接続")
+    }
+}
+
+private struct PipelineControlSection: View {
+    @ObservedObject var probe: AudioProbe
+    @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
+    @AppStorage("conversation.directAudioInput") private var directAudioInput = false
+    @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
+    @AppStorage(LLMGenerationSettings.thinkingBudgetTokensKey) private var thinkingBudgetTokens = LLMGenerationSettings.defaultThinkingBudgetTokens
+    @AppStorage(LLMGenerationSettings.maxResponseTokensKey) private var maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
+    @AppStorage(LLMGenerationSettings.temperatureKey) private var temperature = LLMSamplingPreset.natural.values.temperature
+    @State private var showModeGuide = false
+    @State private var showInferenceSettings = false
+
+    private var memoryMode: MemoryManagementMode {
+        MemoryManagementMode.resolve(memoryModeRaw)
+    }
+
+    var body: some View {
+        Section("メモリ・実行モード") {
+            CombinedMemoryBarView(
+                asrBytes: probe.estimatedASRBytes,
+                llmBytes: probe.estimatedLLMBytes,
+                ttsBytes: probe.estimatedTTSBytes,
+                snapshot: DeviceMemorySnapshot.capture(),
+                isSequentialOffload: probe.shouldOffloadBetweenStages
+            )
+            ConversationBudgetView(budget: probe.conversationBudget)
+
+            Picker("実行モード", selection: $memoryModeRaw) {
+                ForEach(MemoryManagementMode.allCases) { mode in
+                    Text(mode.label).tag(mode.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(probe.isStandaloneBusy)
+
+            DisclosureGroup("モードの解説", isExpanded: $showModeGuide) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: memoryMode == .fastResponse ? "bolt.fill" : "brain.head.profile")
+                        .foregroundStyle(memoryMode == .fastResponse ? .green : .purple)
+                        .padding(.top, 2)
+                    Text(memoryMode.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+            .font(.caption.weight(.medium))
+
+            if probe.loadedLLMSupportsAudio || probe.activeProjectorID != nil {
+                Toggle("LLMへ直接音声入力（ASRをスキップ）", isOn: $directAudioInput)
+                    .disabled(probe.isStandaloneBusy)
+                Text("音声対応 mmproj を使って ASR なしで直接応答します（最大30秒）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Toggle("思考モード（Thinking）", isOn: $thinkingEnabled)
+                .disabled(probe.isStandaloneBusy)
+            Text(
+                thinkingEnabled
+                    ? String(format: "ON（思考 +%d / 応答 %d トークン ・ 温度 %.2f）", thinkingBudgetTokens, maxResponseTokens, temperature)
+                    : String(format: "OFF（高速 ・ 応答 %d トークン ・ 温度 %.2f）", maxResponseTokens, temperature)
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            DisclosureGroup("推論・思考トークン・サンプラー設定", isExpanded: $showInferenceSettings) {
+                LLMInferenceSettingsContent(includeThinkingToggle: false)
+            }
+            .font(.caption.weight(.medium))
+            .disabled(probe.isStandaloneBusy)
+        }
     }
 }
 

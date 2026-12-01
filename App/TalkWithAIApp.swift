@@ -746,6 +746,70 @@ final class AudioProbe: ObservableObject {
         }
     }
 
+    // MARK: - Component Standalone Benchmarks (ASR / LLM / TTS)
+
+    func startBenchmarkRecording() async throws {
+        guard !isRunning, !isStandaloneBusy else {
+            throw ConversationError.message("他の音声処理が実行中です")
+        }
+        try await standaloneAudio.record()
+    }
+
+    func stopBenchmarkRecording() throws -> Data {
+        try standaloneAudio.endRecording()
+    }
+
+    func runASRBenchmark(pcm: Data) async throws -> (text: String, elapsedMs: Double) {
+        let started = ProcessInfo.processInfo.systemUptime
+        let recognized = try await recognizeTurn(pcm)
+        let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+        return (recognized, elapsedMs)
+    }
+
+    func runLLMBenchmark(prompt: String, includeSystemPrompt: Bool) async throws -> (reply: String, elapsedMs: Double) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ConversationError.message("入力テキストを入力してください")
+        }
+        let system = includeSystemPrompt ? systemPrompt() : "日本語で短く自然に答えてください。"
+        let started = ProcessInfo.processInfo.systemUptime
+        let generated = try await languageModel.reply(to: trimmed, system: system, history: [])
+        let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+        await syncLoadedLLMState()
+        return (generated, elapsedMs)
+    }
+
+    func runLLMDirectAudioBenchmark(pcm: Data) async throws -> (reply: String, elapsedMs: Double) {
+        let system = systemPrompt()
+        let started = ProcessInfo.processInfo.systemUptime
+        let generated = try await languageModel.replyToAudio(pcm, system: system, history: [])
+        let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+        await syncLoadedLLMState()
+        return (generated, elapsedMs)
+    }
+
+    func runTTSBenchmark(text: String, playAudio: Bool = true) async throws -> (spokenText: String, wavBytes: Int, elapsedMs: Double) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ConversationError.message("読み上げるテキストを入力してください")
+        }
+        let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+        let spoken = SpeechTextPreprocessor.prepare(trimmed, language: language)
+        let target = spoken.isEmpty ? trimmed : spoken
+        let started = ProcessInfo.processInfo.systemUptime
+        let wave: Data
+        if let generated = try await speechModels.synthesize(target) {
+            wave = generated
+        } else {
+            wave = try await speech.synthesize(target)
+        }
+        let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+        if playAudio {
+            try await standaloneAudio.play(wave)
+        }
+        return (target, wave.count, elapsedMs)
+    }
+
     private func startStreaming(_ connection: NWConnection) {
         conversation = Task {
             do {

@@ -1,4 +1,5 @@
 import SwiftUI
+import Translation
 
 struct HubBrowser: View {
     @ObservedObject var probe: AudioProbe
@@ -253,6 +254,11 @@ private struct HubRepositoryDetailView: View {
     @State private var filesLoading = false
     @State private var filesMessage: String?
     @State private var readmeText: String?
+    @State private var translatedReadmeText: String?
+    @State private var showTranslatedReadme = false
+    @State private var isTranslatingReadme = false
+    @State private var translationError: String?
+    @State private var translationConfig: TranslationSession.Configuration?
     @State private var readmeLoading = false
     @State private var readmeError: String?
 
@@ -479,12 +485,160 @@ private struct HubRepositoryDetailView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else if let readmeText {
-                    MarkdownDocumentView(markdown: readmeText)
+                    HStack(spacing: 10) {
+                        if isTranslatingReadme {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("日本語に翻訳中...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if showTranslatedReadme, translatedReadmeText != nil {
+                            Button {
+                                showTranslatedReadme = false
+                            } label: {
+                                Label("原文を表示", systemImage: "doc.plaintext")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            StatusBadge(text: "日本語翻訳", color: .green)
+                        } else {
+                            Button {
+                                triggerReadmeTranslation()
+                            } label: {
+                                Label("日本語に翻訳（端末内）", systemImage: "translate")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+
+                    if let translationError {
+                        Label(translationError, systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    MarkdownDocumentView(
+                        markdown: (showTranslatedReadme ? translatedReadmeText : nil) ?? readmeText
+                    )
                 }
             }
             .padding()
         }
         .background(Color(.systemBackground))
+        .translationTask(translationConfig) { session in
+            await performReadmeTranslation(using: session)
+        }
+    }
+
+    private func triggerReadmeTranslation() {
+        if translatedReadmeText != nil {
+            showTranslatedReadme = true
+            return
+        }
+        translationError = nil
+        if translationConfig == nil {
+            translationConfig = TranslationSession.Configuration(
+                source: Locale.Language(identifier: "en"),
+                target: Locale.Language(identifier: "ja")
+            )
+        } else {
+            translationConfig?.invalidate()
+        }
+    }
+
+    private func performReadmeTranslation(using session: TranslationSession) async {
+        guard let source = readmeText, !source.isEmpty else { return }
+        await MainActor.run {
+            isTranslatingReadme = true
+            translationError = nil
+        }
+        defer {
+            Task { @MainActor in
+                isTranslatingReadme = false
+            }
+        }
+
+        // Split by blank lines while keeping fenced code blocks intact so markdown formatting survives.
+        let blocks = Self.splitMarkdownForTranslation(source)
+        var requests: [TranslationSession.Request] = []
+        for (index, block) in blocks.enumerated() where block.translatable {
+            requests.append(
+                TranslationSession.Request(
+                    sourceText: block.text,
+                    clientIdentifier: String(index)
+                )
+            )
+        }
+
+        var translated = blocks.map(\.text)
+        do {
+            let responses = session.translate(batch: requests)
+            for try await response in responses {
+                if let id = response.clientIdentifier, let idx = Int(id), idx < translated.count {
+                    translated[idx] = response.targetText
+                }
+            }
+            let joined = translated.joined(separator: "\n")
+            await MainActor.run {
+                translatedReadmeText = joined
+                showTranslatedReadme = true
+            }
+        } catch {
+            await MainActor.run {
+                translationError = "翻訳できませんでした: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func splitMarkdownForTranslation(_ markdown: String) -> [(text: String, translatable: Bool)] {
+        let lines = markdown.components(separatedBy: .newlines)
+        var result: [(String, Bool)] = []
+        var inCodeBlock = false
+        var paragraphBuffer: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphBuffer.isEmpty else { return }
+            let joined = paragraphBuffer.joined(separator: "\n")
+            let trimmed = joined.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isNonTranslatable = trimmed.isEmpty
+                || trimmed.hasPrefix("http://")
+                || trimmed.hasPrefix("https://")
+                || trimmed.hasPrefix("![")
+                || trimmed.hasPrefix("<img")
+                || trimmed.hasPrefix("---")
+            result.append((joined, !isNonTranslatable))
+            paragraphBuffer.removeAll()
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                flushParagraph()
+                inCodeBlock.toggle()
+                result.append((line, false))
+                continue
+            }
+            if inCodeBlock {
+                result.append((line, false))
+                continue
+            }
+            if trimmed.isEmpty || trimmed.hasPrefix("|") || trimmed.hasPrefix("---") {
+                flushParagraph()
+                result.append((line, false))
+            } else if trimmed.hasPrefix("#") || trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                flushParagraph()
+                result.append((line, true))
+            } else {
+                paragraphBuffer.append(line)
+            }
+        }
+        flushParagraph()
+        return result
     }
 
     private func loadFiles() async {
