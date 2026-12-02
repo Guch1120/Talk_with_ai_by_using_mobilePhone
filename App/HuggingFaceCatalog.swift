@@ -133,11 +133,11 @@ enum GGUFQuantFilter: String, CaseIterable, Identifiable, Sendable {
     var label: String {
         switch self {
         case .all: return "すべて"
-        case .q4: return "Q4"
-        case .q5q6: return "Q5/Q6"
-        case .q8: return "Q8"
-        case .iq: return "IQ (超軽量)"
-        case .qat: return "QAT"
+        case .q4: return "Q4（おすすめ）"
+        case .q5q6: return "Q5/Q6（高品質）"
+        case .q8: return "Q8（高精細）"
+        case .iq: return "IQ（4GB端末向け）"
+        case .qat: return "QAT（劣化抑制）"
         }
     }
 
@@ -324,18 +324,24 @@ struct HubModelFile: Identifiable, Sendable, Equatable {
             if upper.contains("BF16") || upper.contains("F16") {
                 return ("★ プロジェクタ標準（おすすめ）", "音声・画像入力用の標準精度です。迷ったらこれを選んでください。", true)
             }
+            if upper.contains("Q8") {
+                return ("★ 省メモリ・おすすめ", "プロジェクタを8bit圧縮した版。精度をほぼ保ちつつメモリを節約できます。", true)
+            }
             return ("軽量プロジェクタ", "プロジェクタ自体を圧縮した軽量版です。空きメモリが少ない端末向けです。", false)
         }
 
         let qatNote = isQAT ? "（QAT: 圧縮劣化を抑えた学習済み版）" : ""
         if upper.contains("Q4_K_M") {
-            return ("★ 一番おすすめ・バランス型", "軽さと賢さのバランスが最も良い定番の4bit版です。迷ったらこれを選んでください。\(qatNote)", true)
+            return ("★ 一番おすすめ（8GB端末標準）", "軽さと賢さのバランスが最も良い定番の4bit版。迷ったらこれを選んでください。\(qatNote)", true)
         }
         if upper.contains("Q4_K_S") || upper.contains("Q4_0") || upper.contains("Q4_1") {
-            return ("おすすめ・軽め4bit", "定番の4bit軽量版です。メモリを抑えつつ実用的な日本語品質を保ちます。\(qatNote)", true)
+            return ("★ おすすめ・軽め4bit", "定番の4bit軽量版。メモリを抑えつつ実用的な日本語品質を保ちます。\(qatNote)", true)
         }
         if upper.contains("IQ4") {
-            return ("省メモリ・高効率4bit", "特殊な4bit圧縮で容量をさらに抑えた版です。メモリに余裕が少ないiPhone向けです。\(qatNote)", true)
+            return ("★ おすすめ（省メモリ4bit）", "特殊な4bit圧縮で容量をさらに抑えた高効率版。4GB/8GB端末どちらにも優秀です。\(qatNote)", true)
+        }
+        if upper.contains("IQ3_M") || upper.contains("IQ3_S") || upper.contains("IQ3_XS") {
+            return ("★ 4GB端末おすすめ（高効率3bit）", "3B〜4Bクラスを4GB端末（iPhone 11等）へ載せたいときの有力候補です。\(qatNote)", true)
         }
         if upper.contains("Q5_") || upper.contains("Q6_") {
             return ("高品質・やや重め（5〜6bit）", "4bitより自然で正確な応答になりやすいですが、メモリと容量を少し多く使います。\(qatNote)", false)
@@ -343,7 +349,7 @@ struct HubModelFile: Identifiable, Sendable, Equatable {
         if upper.contains("Q8_0") {
             return ("ほぼ無劣化・大容量（8bit）", "元のモデルに近い最高品質ですが、メモリ消費が大きいため高性能端末向けです。\(qatNote)", false)
         }
-        if upper.contains("IQ3") || upper.contains("Q3_") {
+        if upper.contains("Q3_") || upper.contains("IQ3") {
             return ("超軽量・精度やや低下（3bit）", "かなり軽くなりますが、複雑な質問や日本語の自然さが少し落ちる場合があります。\(qatNote)", false)
         }
         if upper.contains("IQ1") || upper.contains("IQ2") || upper.contains("Q2_") {
@@ -385,7 +391,7 @@ enum HuggingFaceCatalog {
             URLQueryItem(name: "filter", value: "gguf"),
             URLQueryItem(name: "sort", value: sort.apiValue),
             URLQueryItem(name: "direction", value: "-1"),
-            URLQueryItem(name: "limit", value: "60")
+            URLQueryItem(name: "limit", value: "150")
         ]
         if let tag = styleFilter.filterTag {
             items.append(URLQueryItem(name: "filter", value: tag))
@@ -441,7 +447,7 @@ enum HuggingFaceCatalog {
             .init(name: "pipeline_tag", value: "automatic-speech-recognition"),
             .init(name: "sort", value: sort.apiValue),
             .init(name: "direction", value: "-1"),
-            .init(name: "limit", value: "30")
+            .init(name: "limit", value: "80")
         ]
         if let tag = languageFilter.filterTag {
             items.append(.init(name: "filter", value: tag))

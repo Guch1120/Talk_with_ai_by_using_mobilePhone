@@ -18,6 +18,7 @@ struct ComponentBenchmarkView: View {
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
     @State private var selectedTarget: Target = .llm
+    @FocusState private var isInputFocused: Bool
 
     // ASR test state
     @State private var isRecordingASR = false
@@ -75,6 +76,15 @@ struct ComponentBenchmarkView: View {
         }
         .navigationTitle("単体性能テスト")
         .navigationBarTitleDisplayMode(.inline)
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("閉じる") {
+                    isInputFocused = false
+                }
+            }
+        }
         .onAppear { probe.refreshStorage() }
     }
 
@@ -327,6 +337,7 @@ struct ComponentBenchmarkView: View {
                 text: $llmPrompt,
                 axis: .vertical
             )
+            .focused($isInputFocused)
             .lineLimit(2...6)
 
             Toggle("直前の応答に続けて返信する（会話継続）", isOn: $llmContinueConversation)
@@ -412,6 +423,7 @@ struct ComponentBenchmarkView: View {
 
         Section("TTS単体テスト（ASR・LLMは動かさない）") {
             TextField("読み上げるテキスト", text: $ttsInput, axis: .vertical)
+                .focused($isInputFocused)
                 .lineLimit(2...6)
 
             Button {
@@ -495,6 +507,8 @@ struct ComponentBenchmarkView: View {
     private func runLLMTextTest() async {
         let sentText = llmPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sentText.isEmpty else { return }
+        isInputFocused = false
+        llmPrompt = ""
         llmError = nil
         isRunningLLM = true
         defer { isRunningLLM = false }
@@ -511,10 +525,8 @@ struct ComponentBenchmarkView: View {
                 llmTurns.removeAll()
             }
             llmTurns.append(LLMBenchmarkTurn(user: sentText, assistant: result.reply, elapsedMs: result.elapsedMs))
-            if llmContinueConversation {
-                llmPrompt = ""
-            }
         } catch {
+            llmPrompt = sentText
             llmError = error.localizedDescription
         }
     }
