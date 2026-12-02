@@ -3,7 +3,7 @@
 2026-12-01時点。主端末はiPhone 11、開発と先行検証はiPhone 16（8GB RAM）。通常運用ではUbuntu 22.04のPCにマイク・スピーカー・iPhoneをUSB接続し、DockerコンテナがPC側の音声を扱う。
 
 - [引き継ぎドキュメント（最新まとめ）](Handover.md) · [実機チェック表](DeviceTest-6.1.md)
-- [初期設計](Architecture.md) · [TestFlight設定](TestFlight.md) · [ボイスクローニング](VoiceCloning.md)
+- [初期設計](Architecture.md) · [TestFlight設定](TestFlight.md) · [VOICEVOX連携](VoicevoxIntegration.md) · [ボイスクローニング](VoiceCloning.md)
 - 開発セッション履歴: [Codexセッション (〜2026-11-30)](codex-session-01a22b99-3792-74c2-bbb4-c17effde1661.md) · [Antigravityセッション (2026-11-30〜12-01)](antigravity-session-ad66932e-d97e-45f6-a1d1-3461b4608f46.md)
 
 ## ビルドと検証

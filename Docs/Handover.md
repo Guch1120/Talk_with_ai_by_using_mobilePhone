@@ -67,5 +67,5 @@
    - README 日本語翻訳、ASR/LLM/TTS 単体テスト、接続タブの新 UI、PC 側 TTS モード（`--events` / `--stream`）の動作確認。
 2. **iPhone 11（4 GB RAM）での実機ベンチマークと最適モデル選定**:
    - 「PC 側 TTS モード ON ＋ iPhone 標準 ASR」構成で、4 GB RAM に収まる最も賢い日本語 LLM（例: `Qwen3-1.7B` / `Gemma 3 1B` / `Qwen2.5-1.5B` / 高知能モードで `Qwen3-4B IQ3〜Q4` が載るか等）を単体テスト画面で比較計測。
-3. **PC 側 VOICEVOX 連携スクリプト（必要時）**:
-   - `pc/continuous_conversation.py --events` または `--stream --events` の標準出力 JSON（`{"transcript": ..., "reply": ...}`）を VOICEVOX Engine HTTP API へ流して PC スピーカー再生する Docker コンテナ／アダプターの追加。
+3. **PC 側 VOICEVOX 連携（[VoicevoxIntegration.md](VoicevoxIntegration.md) 参照）**:
+   - `pc/continuous_conversation.py --events` の標準出力 JSON（`{"transcript": ..., "reply": ...}`）を直接 VOICEVOX Engine HTTP API へ渡すか、同梱の `pc/ros/publish.py` 経由で ROS 2 トピック（`talk_with_ai/reply`）として既存 VOICEVOX 環境へ連携する。
