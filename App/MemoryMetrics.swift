@@ -41,10 +41,22 @@ struct DeviceMemorySnapshot: Sendable, Equatable {
 }
 
 enum ModelMemoryEstimator {
-    static func llmMemoryBytes(fileSize: Int64, kvQuantized: Bool) -> Int64 {
+    static func kvCacheBytes(
+        contextSize: Int = LLMGenerationSettings.load().contextSizeTokens,
+        kvQuantized: Bool = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
+    ) -> Int64 {
+        let baseAt2048: Double = kvQuantized ? 140.0 * 1_048_576.0 : 280.0 * 1_048_576.0
+        let scale = max(0.5, Double(contextSize) / 2048.0)
+        return Int64(baseAt2048 * scale)
+    }
+
+    static func llmMemoryBytes(
+        fileSize: Int64,
+        kvQuantized: Bool,
+        contextSize: Int = LLMGenerationSettings.load().contextSizeTokens
+    ) -> Int64 {
         guard fileSize > 0 else { return 0 }
-        let kvOverhead: Int64 = kvQuantized ? 140 * 1_048_576 : 280 * 1_048_576
-        return Int64(Double(fileSize) * 1.15) + kvOverhead
+        return Int64(Double(fileSize) * 1.15) + kvCacheBytes(contextSize: contextSize, kvQuantized: kvQuantized)
     }
 
     static func asrMemoryBytes(modelLabel: String?, installedSize: Int64?) -> Int64 {
@@ -91,20 +103,43 @@ enum ModelMemoryEstimator {
 }
 
 struct ConversationBudgetEstimate: Sendable, Equatable {
+    let contextTotalTokens: Int
     let usedTokens: Int
+    let thinkingTokens: Int
+    let responseTokens: Int
     let inputLimitTokens: Int
     let estimatedRemainingTurns: Int
     let currentHistoryTurns: Int
     let maxHistoryTurns: Int
 
-    var usageFraction: Double {
-        guard inputLimitTokens > 0 else { return 0 }
-        return min(1, max(0, Double(usedTokens) / Double(inputLimitTokens)))
+    var allocatedTotalTokens: Int {
+        usedTokens + thinkingTokens + responseTokens
     }
 
-    static func estimate(systemPrompt: String, history: [ConversationTurn], maxHistoryTurns: Int = 8) -> ConversationBudgetEstimate {
-        let generationLimit = min(2048 - 256, LLMGenerationSettings.load().effectiveGenerationLimit)
-        let inputLimit = 2048 - generationLimit
+    var freeTokens: Int {
+        max(0, contextTotalTokens - allocatedTotalTokens)
+    }
+
+    var isOverBudget: Bool {
+        allocatedTotalTokens > contextTotalTokens
+    }
+
+    var usageFraction: Double {
+        guard contextTotalTokens > 0 else { return 0 }
+        return min(1, max(0, Double(allocatedTotalTokens) / Double(contextTotalTokens)))
+    }
+
+    static func estimate(
+        systemPrompt: String,
+        history: [ConversationTurn],
+        settings: LLMGenerationSettings = LLMGenerationSettings.load(),
+        maxHistoryTurns: Int = 8
+    ) -> ConversationBudgetEstimate {
+        let total = max(1024, settings.contextSizeTokens)
+        let think = settings.thinkingEnabled ? settings.thinkingBudgetTokens : 0
+        let reply = settings.maxResponseTokens
+        let generationLimit = min(total - 256, think + reply)
+        let inputLimit = max(256, total - generationLimit)
         let baseOverhead = 48
         let systemTokens = ModelMemoryEstimator.estimateTokens(for: systemPrompt)
         let historyTokens = history.reduce(0) { sum, turn in
@@ -113,16 +148,139 @@ struct ConversationBudgetEstimate: Sendable, Equatable {
                 + 16
         }
         let used = baseOverhead + systemTokens + historyTokens
-        let remainingTokens = max(0, inputLimit - used)
+        let remainingTokens = max(0, total - used - think - reply)
         let averageTurnTokens = 140
         let remainingTurns = remainingTokens / averageTurnTokens
         return ConversationBudgetEstimate(
+            contextTotalTokens: total,
             usedTokens: used,
+            thinkingTokens: think,
+            responseTokens: reply,
             inputLimitTokens: inputLimit,
             estimatedRemainingTurns: remainingTurns,
             currentHistoryTurns: history.count,
             maxHistoryTurns: maxHistoryTurns
         )
+    }
+}
+
+/// Stacked bar showing how the LLM context window is partitioned across input (system+history),
+/// thinking budget, response budget, and remaining headroom.
+struct ContextAllocationBarView: View {
+    let budget: ConversationBudgetEstimate
+    var kvQuantized: Bool = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
+    var compact: Bool = false
+
+    private var total: Double {
+        Double(max(1, budget.contextTotalTokens))
+    }
+
+    private func percent(_ value: Int) -> Int {
+        Int(round(Double(value) / total * 100.0))
+    }
+
+    private var statusColor: Color {
+        if budget.isOverBudget { return .red }
+        if budget.usageFraction >= 0.85 { return .orange }
+        return .accentColor
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("コンテキスト内訳（総量 \(budget.contextTotalTokens)）", systemImage: "chart.bar.xaxis")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(budget.isOverBudget ? "枠超過！" : "あと約 \(budget.estimatedRemainingTurns) ターン")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(statusColor)
+            }
+
+            GeometryReader { geo in
+                let width = geo.size.width
+                let inputW = width * min(1, Double(budget.usedTokens) / total)
+                let thinkW = width * min(1, Double(budget.thinkingTokens) / total)
+                let replyW = width * min(1, Double(budget.responseTokens) / total)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color(.tertiarySystemFill))
+                    HStack(spacing: 1) {
+                        if budget.usedTokens > 0 {
+                            Rectangle()
+                                .fill(Color.cyan)
+                                .frame(width: max(2, inputW))
+                        }
+                        if budget.thinkingTokens > 0 {
+                            Rectangle()
+                                .fill(Color.purple)
+                                .frame(width: max(2, thinkW))
+                        }
+                        if budget.responseTokens > 0 {
+                            Rectangle()
+                                .fill(Color.orange)
+                                .frame(width: max(2, replyW))
+                        }
+                    }
+                    .frame(maxWidth: width, alignment: .leading)
+                    .clipShape(Capsule())
+                }
+            }
+            .frame(height: 9)
+
+            // Breakdown legend with token count and percentage
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 10) {
+                    dot(.cyan, "入力 \(budget.usedTokens) (\(percent(budget.usedTokens))%)")
+                    if budget.thinkingTokens > 0 {
+                        dot(.purple, "思考 \(budget.thinkingTokens) (\(percent(budget.thinkingTokens))%)")
+                    }
+                    dot(.orange, "応答 \(budget.responseTokens) (\(percent(budget.responseTokens))%)")
+                }
+                HStack(spacing: 10) {
+                    dot(Color(.tertiaryLabel), "空き \(budget.freeTokens) (\(percent(budget.freeTokens))%)")
+                    Spacer()
+                    let kvBytes = ModelMemoryEstimator.kvCacheBytes(
+                        contextSize: budget.contextTotalTokens,
+                        kvQuantized: kvQuantized
+                    )
+                    Text("KV目安 \(modelBytes(kvBytes))")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+
+            if !compact {
+                HStack {
+                    Text("使用合計: \(budget.allocatedTotalTokens) / \(budget.contextTotalTokens) トークン (\(percent(budget.allocatedTotalTokens))%)")
+                    Spacer()
+                    Text("履歴 \(budget.currentHistoryTurns)/\(budget.maxHistoryTurns)")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+
+            if budget.isOverBudget {
+                Label(
+                    "入力＋思考＋応答がコンテキスト総量を超えています。コンテキストサイズを増やすか上限を下げてください。",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(.red)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func dot(_ color: Color, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .lineLimit(1)
+        }
     }
 }
 

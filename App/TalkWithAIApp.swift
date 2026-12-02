@@ -91,6 +91,7 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var loadedModelID: String?
     @Published private(set) var loadedArchitecture: String?
     @Published private(set) var loadedLLMSupportsAudio = false
+    @Published private(set) var loadedContextSize: Int?
     @Published private(set) var downloadProgress: ModelDownloadProgress?
     @Published private(set) var activeDownloadFile: HubModelFile?
     @Published private(set) var downloadQueue: [HubModelFile] = []
@@ -428,6 +429,7 @@ final class AudioProbe: ObservableObject {
         loadedModelID = state.modelID
         loadedArchitecture = state.architecture
         loadedLLMSupportsAudio = state.supportsAudio
+        loadedContextSize = state.contextSize
     }
 
     func selectProjector(_ projector: InstalledLLM?) async {
@@ -483,12 +485,13 @@ final class AudioProbe: ObservableObject {
             loadedModelID = model.id
             loadedArchitecture = result.architecture
             loadedLLMSupportsAudio = result.supportsAudio
+            loadedContextSize = result.contextSize
             resetConversation()
             let audioSuffix = result.supportsAudio ? "・直接音声入力対応" : ""
             if let arch = result.architecture, !arch.isEmpty {
-                modelStatus = "\(model.name)（\(arch)\(audioSuffix)）をロードしました"
+                modelStatus = "\(model.name)（\(arch)・ctx \(result.contextSize)\(audioSuffix)）をロードしました"
             } else {
-                modelStatus = "\(model.name)\(audioSuffix) をロードしました"
+                modelStatus = "\(model.name)（ctx \(result.contextSize)\(audioSuffix)）をロードしました"
             }
         } catch {
             await syncLoadedLLMState()

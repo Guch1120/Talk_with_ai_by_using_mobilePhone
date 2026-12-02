@@ -120,6 +120,7 @@ struct MainTabs: View {
 
 struct LLMInferenceSettingsContent: View {
     var includeThinkingToggle: Bool = true
+    @AppStorage(LLMGenerationSettings.contextSizeTokensKey) private var contextSizeTokens = LLMGenerationSettings.defaultContextSizeTokens
     @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
     @AppStorage(LLMGenerationSettings.thinkingBudgetTokensKey) private var thinkingBudgetTokens = LLMGenerationSettings.defaultThinkingBudgetTokens
     @AppStorage(LLMGenerationSettings.maxResponseTokensKey) private var maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
@@ -132,6 +133,7 @@ struct LLMInferenceSettingsContent: View {
 
     private var currentSettings: LLMGenerationSettings {
         LLMGenerationSettings(
+            contextSizeTokens: contextSizeTokens,
             thinkingEnabled: thinkingEnabled,
             thinkingBudgetTokens: thinkingBudgetTokens,
             maxResponseTokens: maxResponseTokens,
@@ -154,6 +156,37 @@ struct LLMInferenceSettingsContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("コンテキストサイズ (n_ctx)")
+                        .font(.subheadline)
+                    Spacer()
+                    Text("\(contextSizeTokens) トークン")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                Picker("コンテキストサイズ", selection: $contextSizeTokens) {
+                    ForEach(LLMGenerationSettings.contextSizeOptions, id: \.self) { size in
+                        Text("\(size)").tag(size)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text("大きいほど長い会話履歴や思考枠を確保できますが、KVキャッシュのメモリ消費が増えます（次回LLMロード時に反映）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            ContextAllocationBarView(
+                budget: ConversationBudgetEstimate.estimate(
+                    systemPrompt: UserDefaults.standard.string(forKey: "character.systemPrompt") ?? "",
+                    history: [],
+                    settings: currentSettings
+                ),
+                compact: true
+            )
+
             if includeThinkingToggle {
                 Toggle("思考モード（Thinking）", isOn: $thinkingEnabled)
                 Text(
@@ -166,7 +199,7 @@ struct LLMInferenceSettingsContent: View {
             }
 
             if thinkingEnabled {
-                Stepper(value: $thinkingBudgetTokens, in: 128...1024, step: 64) {
+                Stepper(value: $thinkingBudgetTokens, in: 128...2048, step: 64) {
                     HStack {
                         Text("思考トークン上限")
                             .font(.subheadline)
@@ -181,7 +214,7 @@ struct LLMInferenceSettingsContent: View {
                     .foregroundStyle(.secondary)
             }
 
-            Stepper(value: $maxResponseTokens, in: 64...1024, step: 32) {
+            Stepper(value: $maxResponseTokens, in: 64...2048, step: 32) {
                 HStack {
                     Text("応答上限トークン")
                         .font(.subheadline)
@@ -591,35 +624,8 @@ struct StatusBadge: View {
 private struct ConversationBudgetView: View {
     let budget: ConversationBudgetEstimate
 
-    private var barColor: Color {
-        if budget.usageFraction >= 0.85 { return .red }
-        if budget.usageFraction >= 0.65 { return .orange }
-        return .accentColor
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label("会話できる目安", systemImage: "bubble.left.and.bubble.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("あと約 \(budget.estimatedRemainingTurns) ターン")
-                    .font(.caption.weight(.semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(barColor)
-            }
-            ProgressView(value: budget.usageFraction)
-                .tint(barColor)
-            HStack {
-                Text("コンテキスト: 約\(budget.usedTokens) / \(budget.inputLimitTokens) トークン")
-                Spacer()
-                Text("履歴 \(budget.currentHistoryTurns)/\(budget.maxHistoryTurns)")
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-        }
-        .padding(.vertical, 2)
+        ContextAllocationBarView(budget: budget, compact: false)
     }
 }
 
@@ -1404,6 +1410,7 @@ private struct PipelineControlSection: View {
     @ObservedObject var probe: AudioProbe
     @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
     @AppStorage("conversation.directAudioInput") private var directAudioInput = false
+    @AppStorage(LLMGenerationSettings.contextSizeTokensKey) private var contextSizeTokens = LLMGenerationSettings.defaultContextSizeTokens
     @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
     @AppStorage(LLMGenerationSettings.thinkingBudgetTokensKey) private var thinkingBudgetTokens = LLMGenerationSettings.defaultThinkingBudgetTokens
     @AppStorage(LLMGenerationSettings.maxResponseTokensKey) private var maxResponseTokens = LLMGenerationSettings.defaultMaxResponseTokens
@@ -1424,7 +1431,23 @@ private struct PipelineControlSection: View {
                 snapshot: DeviceMemorySnapshot.capture(),
                 isSequentialOffload: probe.shouldOffloadBetweenStages
             )
-            ConversationBudgetView(budget: probe.conversationBudget)
+            VStack(alignment: .leading, spacing: 6) {
+                ConversationBudgetView(budget: probe.conversationBudget)
+                if let loadedCtx = probe.loadedContextSize, loadedCtx != contextSizeTokens {
+                    HStack {
+                        Label("ロード中: ctx \(loadedCtx) → 設定: \(contextSizeTokens)", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("再ロード") {
+                            Task { await probe.loadActiveLLM() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(probe.isPreparingModel || probe.isStandaloneBusy)
+                    }
+                }
+            }
 
             Picker("実行モード", selection: $memoryModeRaw) {
                 ForEach(MemoryManagementMode.allCases) { mode in

@@ -77,6 +77,7 @@ enum LLMSamplingPreset: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct LLMGenerationSettings: Sendable, Equatable {
+    static let contextSizeTokensKey = "llm.contextSizeTokens"
     static let thinkingEnabledKey = "llm.thinkingEnabled"
     static let thinkingBudgetTokensKey = "llm.thinkingBudgetTokens"
     static let maxResponseTokensKey = "llm.maxResponseTokens"
@@ -86,9 +87,12 @@ struct LLMGenerationSettings: Sendable, Equatable {
     static let minPKey = "llm.minP"
     static let repeatPenaltyKey = "llm.repeatPenalty"
 
+    static let defaultContextSizeTokens = 2048
+    static let contextSizeOptions = [1024, 2048, 4096, 8192]
     static let defaultMaxResponseTokens = 192
     static let defaultThinkingBudgetTokens = 384
 
+    let contextSizeTokens: Int
     let thinkingEnabled: Bool
     let thinkingBudgetTokens: Int
     let maxResponseTokens: Int
@@ -100,17 +104,20 @@ struct LLMGenerationSettings: Sendable, Equatable {
 
     static func load(from defaults: UserDefaults = .standard) -> LLMGenerationSettings {
         let preset = LLMSamplingPreset.natural.values
+        let rawCtx = defaults.object(forKey: contextSizeTokensKey) as? Int ?? defaultContextSizeTokens
+        let ctxSize = contextSizeOptions.contains(rawCtx) ? rawCtx : min(8192, max(1024, rawCtx))
         let thinking = defaults.object(forKey: thinkingEnabledKey) as? Bool ?? false
         let rawThinkBudget = defaults.object(forKey: thinkingBudgetTokensKey) as? Int ?? defaultThinkingBudgetTokens
-        let thinkBudget = min(1024, max(128, rawThinkBudget))
+        let thinkBudget = min(2048, max(128, rawThinkBudget))
         let rawMax = defaults.object(forKey: maxResponseTokensKey) as? Int ?? defaultMaxResponseTokens
-        let maxTokens = min(1024, max(64, rawMax))
+        let maxTokens = min(2048, max(64, rawMax))
         let temp = defaults.object(forKey: temperatureKey) as? Double ?? preset.temperature
         let topP = defaults.object(forKey: topPKey) as? Double ?? preset.topP
         let topK = defaults.object(forKey: topKKey) as? Int ?? preset.topK
         let minP = defaults.object(forKey: minPKey) as? Double ?? preset.minP
         let repeatPenalty = defaults.object(forKey: repeatPenaltyKey) as? Double ?? preset.repeatPenalty
         return LLMGenerationSettings(
+            contextSizeTokens: ctxSize,
             thinkingEnabled: thinking,
             thinkingBudgetTokens: thinkBudget,
             maxResponseTokens: maxTokens,
@@ -231,8 +238,8 @@ actor LocalLanguageModel {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    func loadedState() -> (modelID: String?, architecture: String?, supportsAudio: Bool) {
-        (loadedID, session?.architecture, session?.supportsAudio ?? false)
+    func loadedState() -> (modelID: String?, architecture: String?, supportsAudio: Bool, contextSize: Int?) {
+        (loadedID, session?.architecture, session?.supportsAudio ?? false, session?.contextSize)
     }
 
     func install(_ source: URL, name: String? = nil, move: Bool = false) throws -> InstalledLLM {
@@ -278,22 +285,23 @@ actor LocalLanguageModel {
         loadedID = nil
     }
 
-    func select(_ model: InstalledLLM) async throws -> (architecture: String?, supportsAudio: Bool) {
+    func select(_ model: InstalledLLM) async throws -> (architecture: String?, supportsAudio: Bool, contextSize: Int) {
         let targetURL = model.url
         let projURL = Self.projectorURL
-        if loadedID == model.id, let session, session.projectorPath == projURL?.path {
+        let desiredContextSize = LLMGenerationSettings.load().contextSizeTokens
+        if loadedID == model.id, let session, session.projectorPath == projURL?.path, session.contextSize == desiredContextSize {
             UserDefaults.standard.set(model.id, forKey: Self.selectionKey)
-            return (session.architecture, session.supportsAudio)
+            return (session.architecture, session.supportsAudio, session.contextSize)
         }
         session = nil
         loadedID = nil
         let loaded = try await Task.detached(priority: .userInitiated) {
-            try GGUFSession(url: targetURL, projectorURL: projURL)
+            try GGUFSession(url: targetURL, projectorURL: projURL, contextSize: desiredContextSize)
         }.value
         UserDefaults.standard.set(model.id, forKey: Self.selectionKey)
         session = loaded
         loadedID = model.id
-        return (loaded.architecture, loaded.supportsAudio)
+        return (loaded.architecture, loaded.supportsAudio, loaded.contextSize)
     }
 
     func unload() {
@@ -330,14 +338,17 @@ actor LocalLanguageModel {
     }
 
     private func ensureSession() async throws -> GGUFSession {
-        if let session { return session }
+        let desiredContextSize = LLMGenerationSettings.load().contextSizeTokens
+        if let session, session.contextSize == desiredContextSize { return session }
+        session = nil
+        loadedID = nil
         let targetURL = Self.modelURL
         guard FileManager.default.fileExists(atPath: targetURL.path) else {
             throw ConversationError.message("「モデル」タブからGGUFモデルをロードしてください")
         }
         let projURL = Self.projectorURL
         let loaded = try await Task.detached(priority: .userInitiated) {
-            try GGUFSession(url: targetURL, projectorURL: projURL)
+            try GGUFSession(url: targetURL, projectorURL: projURL, contextSize: desiredContextSize)
         }.value
         session = loaded
         loadedID = targetURL.lastPathComponent
@@ -360,12 +371,12 @@ private final class GGUFSession: @unchecked Sendable {
     private var cachedTokens: [llama_token] = []
     let architecture: String?
     let projectorPath: String?
+    let contextSize: Int
     var supportsAudio: Bool { multimodal.map { mtmd_support_audio($0) } ?? false }
 
-    private let contextSize = 2048
     private let batchSize: Int32 = 512
 
-    init(url: URL, projectorURL: URL? = nil) throws {
+    init(url: URL, projectorURL: URL? = nil, contextSize: Int = LLMGenerationSettings.defaultContextSizeTokens) throws {
         _ = Self.backend
         LlamaLogCapture.reset()
         var parameters = llama_model_default_params()
@@ -382,7 +393,8 @@ private final class GGUFSession: @unchecked Sendable {
         }
         let threads = Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)))
         let preferQ8KV = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
-        let ctxSize = UInt32(2048)
+        let clampedContext = min(8192, max(1024, contextSize))
+        let ctxSize = UInt32(clampedContext)
         let bSize = UInt32(512)
 
         func makeContext(quantizedKV: Bool) -> OpaquePointer? {
@@ -447,6 +459,7 @@ private final class GGUFSession: @unchecked Sendable {
         self.vocabulary = llama_model_get_vocab(model)
         self.multimodal = createdMultimodal
         self.projectorPath = projectorURL?.path
+        self.contextSize = clampedContext
         self.chatTemplate = llama_model_chat_template(model, nil).map { String(cString: $0) }
         self.architecture = Self.metadata(model, "general.architecture")
         self.usesGemma4Template = self.architecture == "gemma4"
