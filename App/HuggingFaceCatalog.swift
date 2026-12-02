@@ -314,6 +314,47 @@ struct HubModelFile: Identifiable, Sendable, Equatable {
         return nil
     }
 
+    /// Plain-Japanese guidance for users unfamiliar with quantization jargon (IQ2, Q4_K_M, F16, BF16, etc.).
+    var friendlyQuantSummary: (badge: String, description: String, isRecommended: Bool) {
+        let upper = name.uppercased()
+        if isProjector {
+            if upper.contains("F32") {
+                return ("高精度・大容量（非推奨）", "32bit版。容量が2倍になる割に音質差は少ないため、通常は F16 か BF16 を選んでください。", false)
+            }
+            if upper.contains("BF16") || upper.contains("F16") {
+                return ("★ プロジェクタ標準（おすすめ）", "音声・画像入力用の標準精度です。迷ったらこれを選んでください。", true)
+            }
+            return ("軽量プロジェクタ", "プロジェクタ自体を圧縮した軽量版です。空きメモリが少ない端末向けです。", false)
+        }
+
+        let qatNote = isQAT ? "（QAT: 圧縮劣化を抑えた学習済み版）" : ""
+        if upper.contains("Q4_K_M") {
+            return ("★ 一番おすすめ・バランス型", "軽さと賢さのバランスが最も良い定番の4bit版です。迷ったらこれを選んでください。\(qatNote)", true)
+        }
+        if upper.contains("Q4_K_S") || upper.contains("Q4_0") || upper.contains("Q4_1") {
+            return ("おすすめ・軽め4bit", "定番の4bit軽量版です。メモリを抑えつつ実用的な日本語品質を保ちます。\(qatNote)", true)
+        }
+        if upper.contains("IQ4") {
+            return ("省メモリ・高効率4bit", "特殊な4bit圧縮で容量をさらに抑えた版です。メモリに余裕が少ないiPhone向けです。\(qatNote)", true)
+        }
+        if upper.contains("Q5_") || upper.contains("Q6_") {
+            return ("高品質・やや重め（5〜6bit）", "4bitより自然で正確な応答になりやすいですが、メモリと容量を少し多く使います。\(qatNote)", false)
+        }
+        if upper.contains("Q8_0") {
+            return ("ほぼ無劣化・大容量（8bit）", "元のモデルに近い最高品質ですが、メモリ消費が大きいため高性能端末向けです。\(qatNote)", false)
+        }
+        if upper.contains("IQ3") || upper.contains("Q3_") {
+            return ("超軽量・精度やや低下（3bit）", "かなり軽くなりますが、複雑な質問や日本語の自然さが少し落ちる場合があります。\(qatNote)", false)
+        }
+        if upper.contains("IQ1") || upper.contains("IQ2") || upper.contains("Q2_") {
+            return ("極小・精度低下注意（1〜2bit）", "最小容量ですが、日本語が崩れたり同じ言葉を繰り返しやすくなります。\(qatNote)", false)
+        }
+        if upper.contains("BF16") || upper.contains("F16") || upper.contains("F32") {
+            return ("未圧縮・iPhone非推奨", "PCや研究向けの巨大な未圧縮版です。iPhoneではメモリ不足になりやすいため Q4 版をおすすめします。", false)
+        }
+        return ("GGUFモデル", "標準のGGUFファイルです。\(qatNote)", false)
+    }
+
     var url: URL? {
         var components = URLComponents(string: "https://huggingface.co")
         components?.path = "/\(repository)/resolve/\(revision)/\(path)"

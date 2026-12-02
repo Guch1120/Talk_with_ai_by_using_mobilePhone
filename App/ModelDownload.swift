@@ -7,6 +7,7 @@ struct ModelDownloadProgress: Sendable, Equatable {
     let total: Int64?
     let fractionOverride: Double?
     let bytesPerSecond: Double?
+    let isPaused: Bool
 
     init(
         title: String = "",
@@ -14,7 +15,8 @@ struct ModelDownloadProgress: Sendable, Equatable {
         received: Int64,
         total: Int64?,
         fractionOverride: Double? = nil,
-        bytesPerSecond: Double?
+        bytesPerSecond: Double?,
+        isPaused: Bool = false
     ) {
         self.title = title
         self.phase = phase
@@ -22,6 +24,7 @@ struct ModelDownloadProgress: Sendable, Equatable {
         self.total = total.flatMap { $0 > 0 ? $0 : nil }
         self.fractionOverride = fractionOverride
         self.bytesPerSecond = bytesPerSecond
+        self.isPaused = isPaused
     }
 
     var fraction: Double? {
@@ -33,7 +36,7 @@ struct ModelDownloadProgress: Sendable, Equatable {
     }
 
     var secondsRemaining: TimeInterval? {
-        guard let bytesPerSecond, bytesPerSecond > 0 else { return nil }
+        guard !isPaused, let bytesPerSecond, bytesPerSecond > 0 else { return nil }
         if let total, total > 0, received < total {
             return Double(total - received) / bytesPerSecond
         }
@@ -41,42 +44,164 @@ struct ModelDownloadProgress: Sendable, Equatable {
     }
 }
 
-private final class ModelDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    private let title: String
-    private let expected: Int64
-    private let report: @Sendable (ModelDownloadProgress) -> Void
-    private let continuation: CheckedContinuation<URL, Error>
+/// Resumable downloader for Hugging Face GGUF / mmproj files supporting pause, resume, and cancel+cleanup.
+final class ResumableFileDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let file: HubModelFile
+    private let onProgress: @Sendable (ModelDownloadProgress) -> Void
+    private let onComplete: @Sendable (Result<URL, Error>) -> Void
 
-    // URLSession serializes delegate callbacks for this session.
+    private let lock = NSLock()
+    private var session: URLSession?
+    private var task: URLSessionDownloadTask?
+    private var resumeData: Data?
+    private var isPaused = false
+    private var isCancelled = false
     private var lastSample = ProcessInfo.processInfo.systemUptime
     private var lastBytes: Int64 = 0
+    private var lastReportedReceived: Int64 = 0
     private var rate: Double?
-    private var download: Result<URL, Error>?
+    private var finishedFile: Result<URL, Error>?
 
-    init(title: String, expected: Int64, report: @escaping @Sendable (ModelDownloadProgress) -> Void,
-         continuation: CheckedContinuation<URL, Error>) {
-        self.title = title
-        self.expected = expected
-        self.report = report
-        self.continuation = continuation
+    init(
+        file: HubModelFile,
+        onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void,
+        onComplete: @escaping @Sendable (Result<URL, Error>) -> Void
+    ) {
+        self.file = file
+        self.onProgress = onProgress
+        self.onComplete = onComplete
+        super.init()
+    }
+
+    func start() {
+        guard let url = file.url else {
+            onComplete(.failure(URLError(.badURL)))
+            return
+        }
+        lock.lock()
+        isPaused = false
+        isCancelled = false
+        lastSample = ProcessInfo.processInfo.systemUptime
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        let task = session.downloadTask(with: url)
+        self.session = session
+        self.task = task
+        lock.unlock()
+        task.resume()
+    }
+
+    func pause() {
+        lock.lock()
+        guard !isPaused, !isCancelled, let currentTask = task else {
+            lock.unlock()
+            return
+        }
+        isPaused = true
+        let received = lastReportedReceived
+        lock.unlock()
+
+        onProgress(ModelDownloadProgress(
+            title: file.name,
+            phase: "一時停止中（再開できます）",
+            received: received,
+            total: file.size,
+            bytesPerSecond: nil,
+            isPaused: true
+        ))
+
+        currentTask.cancel { [weak self] data in
+            guard let self else { return }
+            self.lock.lock()
+            self.resumeData = data
+            self.task = nil
+            self.lock.unlock()
+        }
+    }
+
+    func resume() {
+        lock.lock()
+        guard isPaused, !isCancelled else {
+            lock.unlock()
+            return
+        }
+        isPaused = false
+        lastSample = ProcessInfo.processInfo.systemUptime
+        rate = nil
+        let savedResumeData = resumeData
+        resumeData = nil
+        let activeSession = session ?? URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        session = activeSession
+        let newTask: URLSessionDownloadTask
+        if let savedResumeData {
+            newTask = activeSession.downloadTask(withResumeData: savedResumeData)
+        } else if let url = file.url {
+            newTask = activeSession.downloadTask(with: url)
+        } else {
+            lock.unlock()
+            onComplete(.failure(URLError(.badURL)))
+            return
+        }
+        task = newTask
+        let received = lastReportedReceived
+        lock.unlock()
+
+        onProgress(ModelDownloadProgress(
+            title: file.name,
+            phase: "ダウンロードを再開中",
+            received: received,
+            total: file.size,
+            bytesPerSecond: nil,
+            isPaused: false
+        ))
+        newTask.resume()
+    }
+
+    func cancelAndDelete() {
+        lock.lock()
+        isCancelled = true
+        isPaused = false
+        resumeData = nil
+        let currentTask = task
+        let currentSession = session
+        task = nil
+        session = nil
+        lock.unlock()
+
+        currentTask?.cancel()
+        currentSession?.invalidateAndCancel()
+        onComplete(.failure(CancellationError()))
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
+        lock.lock()
+        guard !isPaused, !isCancelled else {
+            lock.unlock()
+            return
+        }
+        lastReportedReceived = totalBytesWritten
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = now - lastSample
-        guard elapsed >= 0.5 else { return }
-        let currentRate = Double(totalBytesWritten - lastBytes) / elapsed
+        guard elapsed >= 0.5 else {
+            lock.unlock()
+            return
+        }
+        let delta = max(0, totalBytesWritten - lastBytes)
+        let currentRate = Double(delta) / elapsed
         rate = rate.map { $0 * 0.7 + currentRate * 0.3 } ?? currentRate
         lastSample = now
         lastBytes = totalBytesWritten
-        report(ModelDownloadProgress(
-            title: title,
+        let currentRateCopy = rate
+        lock.unlock()
+
+        onProgress(ModelDownloadProgress(
+            title: file.name,
             phase: "Hugging Faceからダウンロード中",
             received: totalBytesWritten,
-            total: totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expected,
-            bytesPerSecond: rate
+            total: totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : file.size,
+            bytesPerSecond: currentRateCopy,
+            isPaused: false
         ))
     }
 
@@ -87,34 +212,56 @@ private final class ModelDownloadDelegate: NSObject, URLSessionDownloadDelegate,
                 throw ConversationError.message("Hugging Faceからモデルを取得できません")
             }
             let count = try location.resourceValues(forKeys: [.fileSizeKey]).fileSize
-            guard count.map(Int64.init) == expected else {
+            guard count.map(Int64.init) == file.size else {
                 throw ConversationError.message("ダウンロードしたモデルの容量が一致しません")
             }
             let saved = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
             try FileManager.default.moveItem(at: location, to: saved)
-            download = .success(saved)
+            lock.lock()
+            finishedFile = .success(saved)
+            lock.unlock()
         } catch {
-            download = .failure(error)
+            lock.lock()
+            finishedFile = .failure(error)
+            lock.unlock()
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        defer { session.finishTasksAndInvalidate() }
-        if let download {
-            continuation.resume(with: download)
+        lock.lock()
+        let paused = isPaused
+        let cancelled = isCancelled
+        let result = finishedFile
+        if !paused {
+            self.task = nil
+            self.session = nil
+        }
+        lock.unlock()
+
+        if paused || cancelled {
+            // Pause cancels the current URLSessionTask intentionally; wait for resume() or cancelAndDelete().
+            return
+        }
+        session.finishTasksAndInvalidate()
+        if let result {
+            onComplete(result)
         } else {
-            continuation.resume(throwing: error ?? URLError(.unknown))
+            onComplete(.failure(error ?? URLError(.unknown)))
         }
     }
 }
 
 extension HubModelFile {
     func download(progress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws -> URL {
-        guard let url else { throw URLError(.badURL) }
-        return try await withCheckedThrowingContinuation { continuation in
-            let delegate = ModelDownloadDelegate(title: name, expected: size, report: progress, continuation: continuation)
-            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-            session.downloadTask(with: url).resume()
+        try await withCheckedThrowingContinuation { continuation in
+            let downloader = ResumableFileDownloader(
+                file: self,
+                onProgress: progress,
+                onComplete: { result in
+                    continuation.resume(with: result)
+                }
+            )
+            downloader.start()
         }
     }
 }

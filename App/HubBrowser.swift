@@ -116,9 +116,9 @@ struct HubBrowser: View {
                 }
             }
 
-            if let progress = probe.downloadProgress {
-                Section("ダウンロード中") {
-                    DownloadStatusView(progress: progress)
+            if probe.downloadProgress != nil || !probe.downloadQueue.isEmpty {
+                Section("ダウンロード・キュー") {
+                    LLMDownloadQueueCard(probe: probe)
                 }
             }
 
@@ -257,10 +257,12 @@ private struct HubRepositoryDetailView: View {
     @State private var translatedReadmeText: String?
     @State private var showTranslatedReadme = false
     @State private var isTranslatingReadme = false
+    @State private var translationProgressText = ""
     @State private var translationError: String?
     @State private var translationConfig: TranslationSession.Configuration?
     @State private var readmeLoading = false
     @State private var readmeError: String?
+    @State private var showQuantGuide = false
 
     private var projectorFiles: [HubModelFile] {
         files.filter(\.isProjector).sorted { $0.size < $1.size }
@@ -348,9 +350,9 @@ private struct HubRepositoryDetailView: View {
                 .font(.caption)
             }
 
-            if let progress = probe.downloadProgress {
-                Section("ダウンロード中") {
-                    DownloadStatusView(progress: progress)
+            if probe.downloadProgress != nil || !probe.downloadQueue.isEmpty {
+                Section("ダウンロード・キュー") {
+                    LLMDownloadQueueCard(probe: probe)
                 }
             }
 
@@ -362,10 +364,29 @@ private struct HubRepositoryDetailView: View {
                 }
             }
 
+            Section {
+                DisclosureGroup("どれを選べばいい？（量子化・mmprojガイド）", isExpanded: $showQuantGuide) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("• Q4_K_M / Q4（4bit）: 迷ったらこれ。軽さと賢さのバランスが最も良く、iPhoneで実用的です。")
+                        Text("• IQ4（特殊4bit）: 通常4bitよりさらに省メモリ。空きメモリが厳しい端末向け。")
+                        Text("• Q5 / Q6 / Q8: より高品質ですがメモリ消費が増えます。余裕がある端末向け。")
+                        Text("• Q2 / Q3 / IQ2: 極小ですが日本語が不自然になりやすいです。")
+                        Text("• F16 / BF16 / F32: 未圧縮の巨大版。メインLLMではiPhone非推奨ですが、mmproj（音声・画像プロジェクタ）では F16 / BF16 が標準のおすすめです。")
+                        Text("• QAT: 圧縮による劣化を抑える学習を行った高品質版です。")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+                }
+                .font(.subheadline.weight(.medium))
+            }
+
             if !projectorFiles.isEmpty {
                 Section {
                     ForEach(projectorFiles) { file in
                         let isInstalled = probe.installedProjectors.contains { $0.id == file.name }
+                        let isQueued = probe.isQueuedOrDownloading(file)
+                        let guide = file.friendlyQuantSummary
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text(file.name)
@@ -374,20 +395,35 @@ private struct HubRepositoryDetailView: View {
                                 Spacer()
                                 if isInstalled {
                                     StatusBadge(text: "保存済", color: .green)
+                                } else if isQueued {
+                                    StatusBadge(text: probe.activeDownloadFile?.id == file.id ? "DL中" : "待機中", color: .blue)
                                 }
                             }
-                            Text(modelBytes(file.size))
-                                .font(.caption)
+                            HStack(spacing: 6) {
+                                Text(modelBytes(file.size))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                StatusBadge(text: guide.badge, color: guide.isRecommended ? .teal : .secondary)
+                            }
+                            Text(guide.description)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                             Button {
-                                Task { await probe.downloadModel(file) }
+                                probe.enqueueDownload(file)
                             } label: {
-                                Label(isInstalled ? "再ダウンロード" : "プロジェクタをダウンロード", systemImage: "waveform.badge.plus")
-                                    .font(.caption.weight(.semibold))
+                                Label(
+                                    isQueued
+                                        ? "キューに追加済み"
+                                        : (probe.activeDownloadFile != nil
+                                            ? "キューに追加"
+                                            : (isInstalled ? "再ダウンロード" : "プロジェクタをダウンロード")),
+                                    systemImage: probe.activeDownloadFile != nil ? "text.badge.plus" : "waveform.badge.plus"
+                                )
+                                .font(.caption.weight(.semibold))
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(probe.isPreparingModel)
+                            .disabled(isQueued)
                         }
                         .padding(.vertical, 2)
                     }
@@ -425,7 +461,9 @@ private struct HubRepositoryDetailView: View {
 
                 ForEach(displayedFiles) { file in
                     let isInstalled = probe.installedModels.contains { $0.id == file.name }
+                    let isQueued = probe.isQueuedOrDownloading(file)
                     let estMem = ModelMemoryEstimator.llmMemoryBytes(fileSize: file.size, kvQuantized: kvQuantized)
+                    let guide = file.friendlyQuantSummary
                     VStack(alignment: .leading, spacing: 8) {
                         Text(file.name)
                             .font(.subheadline.weight(.medium))
@@ -436,6 +474,8 @@ private struct HubRepositoryDetailView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
 
+                            StatusBadge(text: guide.badge, color: guide.isRecommended ? .green : .secondary)
+
                             if let quant = file.quantTag {
                                 StatusBadge(text: quant, color: .indigo)
                             }
@@ -444,8 +484,14 @@ private struct HubRepositoryDetailView: View {
                             }
                             if isInstalled {
                                 StatusBadge(text: "保存済", color: .green)
+                            } else if isQueued {
+                                StatusBadge(text: probe.activeDownloadFile?.id == file.id ? "DL中" : "待機中", color: .blue)
                             }
                         }
+
+                        Text(guide.description)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
 
                         FastResponseFitView(
                             candidateBytes: estMem,
@@ -454,14 +500,21 @@ private struct HubRepositoryDetailView: View {
                         )
 
                         Button {
-                            Task { await probe.downloadModel(file) }
+                            probe.enqueueDownload(file)
                         } label: {
-                            Label(isInstalled ? "再ダウンロード" : "ダウンロード", systemImage: "arrow.down.circle.fill")
-                                .font(.subheadline.weight(.medium))
+                            Label(
+                                isQueued
+                                    ? "キューに追加済み"
+                                    : (probe.activeDownloadFile != nil
+                                        ? "次にダウンロード（キューに追加）"
+                                        : (isInstalled ? "再ダウンロード" : "ダウンロード")),
+                                systemImage: probe.activeDownloadFile != nil ? "text.badge.plus" : "arrow.down.circle.fill"
+                            )
+                            .font(.subheadline.weight(.medium))
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(probe.isPreparingModel)
+                        .disabled(isQueued)
                     }
                     .padding(.vertical, 4)
                 }
@@ -489,7 +542,7 @@ private struct HubRepositoryDetailView: View {
                         if isTranslatingReadme {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("日本語に翻訳中...")
+                            Text(translationProgressText.isEmpty ? "日本語に翻訳中..." : translationProgressText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else if showTranslatedReadme, translatedReadmeText != nil {
@@ -555,42 +608,81 @@ private struct HubRepositoryDetailView: View {
         guard let source = readmeText, !source.isEmpty else { return }
         await MainActor.run {
             isTranslatingReadme = true
+            translationProgressText = "翻訳パックを確認中..."
             translationError = nil
         }
         defer {
             Task { @MainActor in
                 isTranslatingReadme = false
+                translationProgressText = ""
             }
         }
 
-        // Split by blank lines while keeping fenced code blocks intact so markdown formatting survives.
-        let blocks = Self.splitMarkdownForTranslation(source)
-        var requests: [TranslationSession.Request] = []
-        for (index, block) in blocks.enumerated() where block.translatable {
-            requests.append(
-                TranslationSession.Request(
-                    sourceText: block.text,
-                    clientIdentifier: String(index)
-                )
-            )
-        }
-
-        var translated = blocks.map(\.text)
         do {
-            let responses = session.translate(batch: requests)
-            for try await response in responses {
-                if let id = response.clientIdentifier, let idx = Int(id), idx < translated.count {
-                    translated[idx] = response.targetText
-                }
-            }
-            let joined = translated.joined(separator: "\n")
-            await MainActor.run {
-                translatedReadmeText = joined
-                showTranslatedReadme = true
-            }
+            try await session.prepareTranslation()
         } catch {
             await MainActor.run {
-                translationError = "翻訳できませんでした: \(error.localizedDescription)"
+                translationError = "翻訳パックを準備できませんでした。iPhoneの「設定 → 一般 → 言語と地域 → 翻訳言語」で英語・日本語をダウンロードしてください。（\(error.localizedDescription)）"
+            }
+            return
+        }
+
+        let blocks = Self.splitMarkdownForTranslation(source)
+        let translatableIndices = blocks.indices.filter { blocks[$0].translatable }.prefix(50)
+        var translated = blocks.map(\.text)
+        let total = translatableIndices.count
+        guard total > 0 else {
+            await MainActor.run {
+                translatedReadmeText = source
+                showTranslatedReadme = true
+            }
+            return
+        }
+
+        let chunkSize = 10
+        var completed = 0
+        var succeededAny = false
+        var lastError: Error?
+
+        let indexArray = Array(translatableIndices)
+        var start = 0
+        while start < indexArray.count {
+            let end = min(start + chunkSize, indexArray.count)
+            let slice = indexArray[start..<end]
+            let requests = slice.map { idx in
+                TranslationSession.Request(
+                    sourceText: String(blocks[idx].text.prefix(800)),
+                    clientIdentifier: String(idx)
+                )
+            }
+            await MainActor.run {
+                translationProgressText = "日本語に翻訳中... (\(completed)/\(total))"
+            }
+            do {
+                let responses = try await session.translations(from: requests)
+                for response in responses {
+                    if let id = response.clientIdentifier, let idx = Int(id), idx < translated.count {
+                        translated[idx] = response.targetText
+                        succeededAny = true
+                    }
+                }
+            } catch {
+                lastError = error
+            }
+            completed += slice.count
+            let partial = translated.joined(separator: "\n")
+            await MainActor.run {
+                if succeededAny {
+                    translatedReadmeText = partial
+                    showTranslatedReadme = true
+                }
+            }
+            start = end
+        }
+
+        if !succeededAny, let lastError {
+            await MainActor.run {
+                translationError = "翻訳に失敗しました。iPhoneの「設定 → 一般 → 言語と地域 → 翻訳言語」で英語・日本語をダウンロードしてください。（\(lastError.localizedDescription)）"
             }
         }
     }
@@ -601,17 +693,22 @@ private struct HubRepositoryDetailView: View {
         var inCodeBlock = false
         var paragraphBuffer: [String] = []
 
+        func isTranslatableText(_ text: String) -> Bool {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 4 else { return false }
+            if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+                || trimmed.hasPrefix("![") || trimmed.hasPrefix("[![")
+                || trimmed.hasPrefix("<") || trimmed.hasPrefix("---") {
+                return false
+            }
+            // Only translate lines that actually contain ASCII letters (skip pure numbers/symbols/Japanese).
+            return trimmed.unicodeScalars.contains { ($0.value >= 65 && $0.value <= 90) || ($0.value >= 97 && $0.value <= 122) }
+        }
+
         func flushParagraph() {
             guard !paragraphBuffer.isEmpty else { return }
             let joined = paragraphBuffer.joined(separator: "\n")
-            let trimmed = joined.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isNonTranslatable = trimmed.isEmpty
-                || trimmed.hasPrefix("http://")
-                || trimmed.hasPrefix("https://")
-                || trimmed.hasPrefix("![")
-                || trimmed.hasPrefix("<img")
-                || trimmed.hasPrefix("---")
-            result.append((joined, !isNonTranslatable))
+            result.append((joined, isTranslatableText(joined)))
             paragraphBuffer.removeAll()
         }
 
@@ -627,12 +724,12 @@ private struct HubRepositoryDetailView: View {
                 result.append((line, false))
                 continue
             }
-            if trimmed.isEmpty || trimmed.hasPrefix("|") || trimmed.hasPrefix("---") {
+            if trimmed.isEmpty || trimmed.hasPrefix("|") || trimmed.hasPrefix("---") || trimmed.hasPrefix("<") || trimmed.hasPrefix("![") || trimmed.hasPrefix("[![") {
                 flushParagraph()
                 result.append((line, false))
             } else if trimmed.hasPrefix("#") || trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
                 flushParagraph()
-                result.append((line, true))
+                result.append((line, isTranslatableText(trimmed)))
             } else {
                 paragraphBuffer.append(line)
             }

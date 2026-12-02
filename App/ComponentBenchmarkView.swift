@@ -8,6 +8,13 @@ struct ComponentBenchmarkView: View {
         var id: String { rawValue }
     }
 
+    struct LLMBenchmarkTurn: Identifiable {
+        let id = UUID()
+        let user: String
+        let assistant: String
+        let elapsedMs: Double
+    }
+
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
     @State private var selectedTarget: Target = .llm
@@ -23,10 +30,11 @@ struct ComponentBenchmarkView: View {
     // LLM test state
     @State private var llmPrompt = "しりとりをしよう！私から言うね。「りんご」"
     @State private var llmIncludeSystemPrompt = true
+    @State private var llmContinueConversation = true
+    @State private var showLLMSettings = false
     @State private var isRunningLLM = false
     @State private var isRecordingDirectAudio = false
-    @State private var llmResultText = ""
-    @State private var llmElapsedMs: Double?
+    @State private var llmTurns: [LLMBenchmarkTurn] = []
     @State private var llmError: String?
 
     // TTS test state
@@ -67,19 +75,47 @@ struct ComponentBenchmarkView: View {
         }
         .navigationTitle("単体性能テスト")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { probe.refreshStorage() }
     }
 
     private var isAnyBusy: Bool {
         isRecordingASR || isRunningASR || isRunningLLM || isRecordingDirectAudio || isRunningTTS
+            || probe.isPreparingModel || speechModels.isPreparing
     }
 
     // MARK: - ASR Section
 
     @ViewBuilder
     private var asrSection: some View {
-        Section("使用中のASRモデル") {
-            LabeledContent("ASR", value: speechModels.activeASRDisplayName)
-            LabeledContent("状態", value: speechModels.transcriptionModel == nil ? "標準" : (speechModels.isASRLoaded ? "ロード済" : "未ロード（実行時ロード）"))
+        Section("ASRモデルの選択・状態") {
+            LabeledContent("現在", value: speechModels.activeASRDisplayName)
+            LabeledContent("状態", value: speechModels.transcriptionModel == nil ? "標準" : (speechModels.isASRLoaded ? "ロード済" : "未ロード"))
+
+            Menu {
+                Button("iPhone標準（オンデバイス）") {
+                    speechModels.useAppleRecognition()
+                }
+                if !speechModels.installedWhisperModels.isEmpty {
+                    Divider()
+                    ForEach(speechModels.installedWhisperModels) { model in
+                        Button(model.displayName) {
+                            Task { await speechModels.selectInstalledWhisper(model) }
+                        }
+                    }
+                }
+            } label: {
+                Label("ASRモデルを切り替え", systemImage: "waveform")
+            }
+            .disabled(isAnyBusy)
+
+            if speechModels.isASRLoaded {
+                Button(role: .destructive) {
+                    speechModels.unloadASR()
+                } label: {
+                    Label("ASRをメモリから解放", systemImage: "eject")
+                }
+                .disabled(isAnyBusy)
+            }
         }
 
         Section("ASR単体テスト（LLM・TTSは動かさない）") {
@@ -137,22 +173,137 @@ struct ComponentBenchmarkView: View {
 
     @ViewBuilder
     private var llmSection: some View {
-        Section("使用中のLLM・推論設定") {
-            LabeledContent("LLM", value: probe.activeLLMDisplayName)
-            let settings = LLMGenerationSettings.load()
-            LabeledContent(
-                "思考 / 上限",
-                value: settings.thinkingEnabled
-                    ? "ON (+\(settings.thinkingBudgetTokens)) / 応答 \(settings.maxResponseTokens)"
-                    : "OFF / 応答 \(settings.maxResponseTokens)"
-            )
-            LabeledContent(
-                "サンプラー",
-                value: String(format: "%@ (T=%.2f)", settings.matchedPreset?.label ?? "カスタム", settings.temperature)
-            )
+        Section("LLMモデル選択・推論設定") {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(probe.activeLLMDisplayName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2)
+                    if let arch = probe.loadedArchitecture {
+                        Text(probe.loadedLLMSupportsAudio ? "\(arch) ・ 直接音声入力対応" : arch)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                StatusBadge(
+                    text: probe.isLLMLoaded ? "ロード済" : (probe.hasSelectedLLMFile ? "未ロード" : "未設定"),
+                    color: probe.isLLMLoaded ? .green : (probe.hasSelectedLLMFile ? .blue : .orange)
+                )
+            }
+
+            if !probe.installedModels.isEmpty {
+                Menu {
+                    ForEach(probe.installedModels) { model in
+                        Button {
+                            Task {
+                                await probe.selectModel(model)
+                                llmTurns.removeAll()
+                            }
+                        } label: {
+                            HStack {
+                                Text("\(model.name) (\(modelBytes(model.size)))")
+                                if probe.loadedModelID == model.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("保存済みLLMを選んでロード", systemImage: "cpu")
+                }
+                .disabled(isAnyBusy)
+            } else {
+                Text("保存済みGGUFがありません。「モデル」タブからダウンロードしてください。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !probe.installedProjectors.isEmpty {
+                Menu {
+                    Button("mmproj なし（テキストのみ）") {
+                        Task { await probe.selectProjector(nil) }
+                    }
+                    Divider()
+                    ForEach(probe.installedProjectors) { proj in
+                        Button(proj.name) {
+                            Task { await probe.selectProjector(proj) }
+                        }
+                    }
+                } label: {
+                    Label(
+                        probe.activeProjectorID.map { "mmproj: \($0)" } ?? "音声プロジェクタ (mmproj) を選択",
+                        systemImage: "waveform.badge.plus"
+                    )
+                }
+                .disabled(isAnyBusy)
+            }
+
+            if probe.isLLMLoaded {
+                Button(role: .destructive) {
+                    Task { await probe.unloadModel() }
+                } label: {
+                    Label("LLMをメモリから解放", systemImage: "eject")
+                }
+                .disabled(isAnyBusy)
+            }
+
+            DisclosureGroup("思考・上限・サンプラー設定", isExpanded: $showLLMSettings) {
+                LLMInferenceSettingsContent()
+            }
+            .font(.subheadline.weight(.medium))
         }
 
-        Section("LLM単体テスト（ASR・TTSは動かさない）") {
+        if !llmTurns.isEmpty {
+            Section {
+                ForEach(llmTurns) { turn in
+                    VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("あなた")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text(turn.user)
+                                .font(.subheadline)
+                                .textSelection(.enabled)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text("LLM")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                StatusBadge(text: String(format: "%.0f ms", turn.elapsedMs), color: .purple)
+                                if turn.elapsedMs > 0 {
+                                    let cps = Double(turn.assistant.count) / (turn.elapsedMs / 1000.0)
+                                    StatusBadge(text: String(format: "%.1f 文字/秒", cps), color: .blue)
+                                }
+                            }
+                            Text(turn.assistant)
+                                .font(.body)
+                                .textSelection(.enabled)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Button(role: .destructive) {
+                    llmTurns.removeAll()
+                } label: {
+                    Label("テスト会話履歴をクリア", systemImage: "trash")
+                }
+            } header: {
+                Text("出力・会話ログ（このまま続けて返信できます）")
+            }
+        }
+
+        Section("入力・送信（ASR・TTSは動かさない）") {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(quickLLMPrompts, id: \.label) { item in
@@ -171,9 +322,14 @@ struct ComponentBenchmarkView: View {
                 .padding(.vertical, 2)
             }
 
-            TextField("LLMへの入力テキスト", text: $llmPrompt, axis: .vertical)
-                .lineLimit(2...6)
+            TextField(
+                llmTurns.isEmpty ? "LLMへの入力テキスト" : "直前の応答に続けて返信を入力...",
+                text: $llmPrompt,
+                axis: .vertical
+            )
+            .lineLimit(2...6)
 
+            Toggle("直前の応答に続けて返信する（会話継続）", isOn: $llmContinueConversation)
             Toggle("キャラクター設定・システムプロンプトを含める", isOn: $llmIncludeSystemPrompt)
 
             Button {
@@ -181,14 +337,14 @@ struct ComponentBenchmarkView: View {
             } label: {
                 HStack {
                     Image(systemName: "paperplane.fill")
-                    Text("テキストでLLM生成テスト")
+                    Text(llmTurns.isEmpty || !llmContinueConversation ? "テキストでLLM生成テスト" : "続けて返信する")
                         .font(.headline)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(isAnyBusy || probe.isRunning || probe.isStandaloneBusy)
+            .disabled(isAnyBusy || probe.isRunning || probe.isStandaloneBusy || llmPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
             if probe.loadedLLMSupportsAudio || probe.activeProjectorID != nil {
                 Button {
@@ -221,25 +377,6 @@ struct ComponentBenchmarkView: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
             }
-
-            if !llmResultText.isEmpty || llmElapsedMs != nil {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let ms = llmElapsedMs {
-                        HStack {
-                            StatusBadge(text: String(format: "%.0f ms", ms), color: .purple)
-                            StatusBadge(text: "\(llmResultText.count) 文字", color: .teal)
-                            if ms > 0 {
-                                let cps = Double(llmResultText.count) / (ms / 1000.0)
-                                StatusBadge(text: String(format: "%.1f 文字/秒", cps), color: .blue)
-                            }
-                        }
-                    }
-                    Text(llmResultText)
-                        .font(.body)
-                        .textSelection(.enabled)
-                }
-                .padding(.vertical, 4)
-            }
         }
     }
 
@@ -247,9 +384,30 @@ struct ComponentBenchmarkView: View {
 
     @ViewBuilder
     private var ttsSection: some View {
-        Section("使用中のTTSモデル") {
-            LabeledContent("TTS", value: speechModels.activeTTSDisplayName)
-            LabeledContent("状態", value: speechModels.synthesisEngine.isBuiltIn ? "標準" : (speechModels.isTTSLoaded ? "ロード済" : "未ロード（実行時ロード）"))
+        Section("TTSモデルの選択・状態") {
+            LabeledContent("現在", value: speechModels.activeTTSDisplayName)
+            LabeledContent("状態", value: speechModels.synthesisEngine.isBuiltIn ? "標準" : (speechModels.isTTSLoaded ? "ロード済" : "未ロード"))
+
+            Menu {
+                ForEach(SynthesisEngine.allCases) { engine in
+                    Button(engine.rawValue) {
+                        Task { await speechModels.prepareSynthesis(engine) }
+                    }
+                    .disabled(engine == .pocketClone && !speechModels.hasClonedVoice)
+                }
+            } label: {
+                Label("TTSモデルを切り替え", systemImage: "speaker.wave.2")
+            }
+            .disabled(isAnyBusy)
+
+            if speechModels.isTTSLoaded {
+                Button(role: .destructive) {
+                    speechModels.unloadTTS()
+                } label: {
+                    Label("TTSをメモリから解放", systemImage: "eject")
+                }
+                .disabled(isAnyBusy)
+            }
         }
 
         Section("TTS単体テスト（ASR・LLMは動かさない）") {
@@ -335,16 +493,27 @@ struct ComponentBenchmarkView: View {
     }
 
     private func runLLMTextTest() async {
+        let sentText = llmPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sentText.isEmpty else { return }
         llmError = nil
         isRunningLLM = true
         defer { isRunningLLM = false }
+        let contextHistory: [ConversationTurn] = llmContinueConversation
+            ? llmTurns.suffix(6).map { ConversationTurn(user: $0.user, assistant: $0.assistant) }
+            : []
         do {
             let result = try await probe.runLLMBenchmark(
-                prompt: llmPrompt,
-                includeSystemPrompt: llmIncludeSystemPrompt
+                prompt: sentText,
+                includeSystemPrompt: llmIncludeSystemPrompt,
+                history: contextHistory
             )
-            llmResultText = result.reply
-            llmElapsedMs = result.elapsedMs
+            if !llmContinueConversation {
+                llmTurns.removeAll()
+            }
+            llmTurns.append(LLMBenchmarkTurn(user: sentText, assistant: result.reply, elapsedMs: result.elapsedMs))
+            if llmContinueConversation {
+                llmPrompt = ""
+            }
         } catch {
             llmError = error.localizedDescription
         }
@@ -356,11 +525,18 @@ struct ComponentBenchmarkView: View {
             isRecordingDirectAudio = false
             isRunningLLM = true
             defer { isRunningLLM = false }
+            let contextHistory: [ConversationTurn] = llmContinueConversation
+                ? llmTurns.suffix(6).map { ConversationTurn(user: $0.user, assistant: $0.assistant) }
+                : []
             do {
                 let pcm = try probe.stopBenchmarkRecording()
-                let result = try await probe.runLLMDirectAudioBenchmark(pcm: pcm)
-                llmResultText = result.reply
-                llmElapsedMs = result.elapsedMs
+                let seconds = Double(pcm.count) / 32_000.0
+                let result = try await probe.runLLMDirectAudioBenchmark(pcm: pcm, history: contextHistory)
+                if !llmContinueConversation {
+                    llmTurns.removeAll()
+                }
+                let userLabel = String(format: "（直接音声入力・%.1f秒）", seconds)
+                llmTurns.append(LLMBenchmarkTurn(user: userLabel, assistant: result.reply, elapsedMs: result.elapsedMs))
             } catch {
                 llmError = error.localizedDescription
             }

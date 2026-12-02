@@ -92,6 +92,9 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var loadedArchitecture: String?
     @Published private(set) var loadedLLMSupportsAudio = false
     @Published private(set) var downloadProgress: ModelDownloadProgress?
+    @Published private(set) var activeDownloadFile: HubModelFile?
+    @Published private(set) var downloadQueue: [HubModelFile] = []
+    @Published private(set) var isDownloadPaused = false
     @Published private(set) var freeStorage: Int64?
     @Published private(set) var installedModelSize: Int64?
     @Published private(set) var speechAuthorization = SFSpeechRecognizer.authorizationStatus()
@@ -104,6 +107,8 @@ final class AudioProbe: ObservableObject {
     let speechModels = SpeechModelStore()
     let fullDuplex = FullDuplexStore()
     private var conversation: Task<Void, Never>?
+    private var activeDownloader: ResumableFileDownloader?
+    private var downloadQueueTask: Task<Void, Never>?
     private var listener: NWListener?
     private var activeConnection: NWConnection?
     private let maximumBytes = 1_920_000
@@ -276,17 +281,86 @@ final class AudioProbe: ObservableObject {
         ConversationBudgetEstimate.estimate(systemPrompt: systemPrompt(), history: history)
     }
 
+    func isQueuedOrDownloading(_ file: HubModelFile) -> Bool {
+        if activeDownloadFile?.id == file.id { return true }
+        return downloadQueue.contains(where: { $0.id == file.id })
+    }
+
+    func enqueueDownload(_ model: HubModelFile) {
+        if activeDownloadFile?.id == model.id {
+            modelStatus = "\(model.name) は現在ダウンロード中です"
+            return
+        }
+        if downloadQueue.contains(where: { $0.id == model.id }) {
+            modelStatus = "\(model.name) はすでにダウンロード待機中です"
+            return
+        }
+        downloadQueue.append(model)
+        if activeDownloadFile != nil {
+            modelStatus = "\(model.name) をダウンロードキューに追加しました（待機 \(downloadQueue.count) 件）"
+        }
+        startQueueProcessorIfNeeded()
+    }
+
+    func removeFromDownloadQueue(_ model: HubModelFile) {
+        downloadQueue.removeAll { $0.id == model.id }
+    }
+
+    func pauseDownload() {
+        guard activeDownloader != nil, !isDownloadPaused else { return }
+        isDownloadPaused = true
+        activeDownloader?.pause()
+        if let name = activeDownloadFile?.name {
+            modelStatus = "\(name) のダウンロードを一時停止しました"
+        }
+    }
+
+    func resumeDownload() {
+        guard activeDownloader != nil, isDownloadPaused else { return }
+        isDownloadPaused = false
+        activeDownloader?.resume()
+        if let name = activeDownloadFile?.name {
+            modelStatus = "\(name) のダウンロードを再開しました"
+        }
+    }
+
+    func cancelAndDeleteDownload() {
+        let name = activeDownloadFile?.name ?? "モデル"
+        isDownloadPaused = false
+        activeDownloader?.cancelAndDelete()
+        modelStatus = "\(name) のダウンロードを中止して一時データを削除しました"
+    }
+
+    private func startQueueProcessorIfNeeded() {
+        guard downloadQueueTask == nil else { return }
+        downloadQueueTask = Task { [weak self] in
+            defer { self?.downloadQueueTask = nil }
+            while let self, !self.downloadQueue.isEmpty {
+                let next = self.downloadQueue.removeFirst()
+                await self.downloadModel(next)
+            }
+        }
+    }
+
     func downloadModel(_ model: HubModelFile) async {
-        guard !isPreparingModel else { return }
+        guard activeDownloader == nil else {
+            enqueueDownload(model)
+            return
+        }
         isPreparingModel = true
-        defer { isPreparingModel = false }
+        activeDownloadFile = model
+        isDownloadPaused = false
         defer {
+            activeDownloader = nil
+            activeDownloadFile = nil
+            isDownloadPaused = false
+            isPreparingModel = false
             downloadProgress = nil
             refreshStorage()
         }
         refreshStorage()
         if let freeStorage, freeStorage < model.size {
-            modelStatus = "モデルの保存に必要な空き容量が不足しています"
+            modelStatus = "\(model.name) の保存に必要な空き容量が不足しています"
             return
         }
         modelStatus = "\(model.name) をダウンロード中"
@@ -298,12 +372,23 @@ final class AudioProbe: ObservableObject {
             bytesPerSecond: nil
         )
         do {
-            let file = try await model.download { [weak self] progress in
-                Task { @MainActor in
-                    guard let self, self.downloadProgress != nil else { return }
-                    self.downloadProgress = progress
-                    self.refreshStorage()
-                }
+            let file: URL = try await withCheckedThrowingContinuation { continuation in
+                let downloader = ResumableFileDownloader(
+                    file: model,
+                    onProgress: { [weak self] progress in
+                        Task { @MainActor in
+                            guard let self, self.activeDownloadFile?.id == model.id else { return }
+                            self.downloadProgress = progress
+                            self.isDownloadPaused = progress.isPaused
+                            self.refreshStorage()
+                        }
+                    },
+                    onComplete: { result in
+                        continuation.resume(with: result)
+                    }
+                )
+                self.activeDownloader = downloader
+                downloader.start()
             }
             defer { try? FileManager.default.removeItem(at: file) }
             downloadProgress = ModelDownloadProgress(
@@ -317,6 +402,8 @@ final class AudioProbe: ObservableObject {
             modelStatus = "モデルを登録中"
             let installed = try await languageModel.install(file, name: model.name, move: true)
             modelStatus = "\(installed.name) を保存しました。ロードして使用できます。"
+        } catch is CancellationError {
+            modelStatus = "\(model.name) のダウンロードを中止しました"
         } catch {
             modelStatus = error.localizedDescription
         }
@@ -766,23 +853,30 @@ final class AudioProbe: ObservableObject {
         return (recognized, elapsedMs)
     }
 
-    func runLLMBenchmark(prompt: String, includeSystemPrompt: Bool) async throws -> (reply: String, elapsedMs: Double) {
+    func runLLMBenchmark(
+        prompt: String,
+        includeSystemPrompt: Bool,
+        history: [ConversationTurn] = []
+    ) async throws -> (reply: String, elapsedMs: Double) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ConversationError.message("入力テキストを入力してください")
         }
         let system = includeSystemPrompt ? systemPrompt() : "日本語で短く自然に答えてください。"
         let started = ProcessInfo.processInfo.systemUptime
-        let generated = try await languageModel.reply(to: trimmed, system: system, history: [])
+        let generated = try await languageModel.reply(to: trimmed, system: system, history: history)
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
         await syncLoadedLLMState()
         return (generated, elapsedMs)
     }
 
-    func runLLMDirectAudioBenchmark(pcm: Data) async throws -> (reply: String, elapsedMs: Double) {
+    func runLLMDirectAudioBenchmark(
+        pcm: Data,
+        history: [ConversationTurn] = []
+    ) async throws -> (reply: String, elapsedMs: Double) {
         let system = systemPrompt()
         let started = ProcessInfo.processInfo.systemUptime
-        let generated = try await languageModel.replyToAudio(pcm, system: system, history: [])
+        let generated = try await languageModel.replyToAudio(pcm, system: system, history: history)
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
         await syncLoadedLLMState()
         return (generated, elapsedMs)

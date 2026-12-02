@@ -118,7 +118,7 @@ struct MainTabs: View {
     }
 }
 
-private struct LLMInferenceSettingsContent: View {
+struct LLMInferenceSettingsContent: View {
     var includeThinkingToggle: Bool = true
     @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
     @AppStorage(LLMGenerationSettings.thinkingBudgetTokensKey) private var thinkingBudgetTokens = LLMGenerationSettings.defaultThinkingBudgetTokens
@@ -847,7 +847,11 @@ private struct ModelsTab: View {
 
     var body: some View {
         List {
-            if let progress = probe.downloadProgress ?? speechModels.downloadProgress ?? fullDuplex.downloadProgress {
+            if probe.downloadProgress != nil || !probe.downloadQueue.isEmpty {
+                Section("LLMダウンロード・キュー") {
+                    LLMDownloadQueueCard(probe: probe)
+                }
+            } else if let progress = speechModels.downloadProgress ?? fullDuplex.downloadProgress {
                 Section("進行中のダウンロード・準備") {
                     DownloadStatusView(progress: progress)
                 }
@@ -1518,6 +1522,81 @@ private struct SpeechPermissionSection: View {
                 Text("許可状態を確認できません")
             }
         }
+    }
+}
+
+struct LLMDownloadQueueCard: View {
+    @ObservedObject var probe: AudioProbe
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let progress = probe.downloadProgress {
+                DownloadStatusView(progress: progress)
+
+                HStack(spacing: 8) {
+                    if probe.isDownloadPaused {
+                        Button {
+                            probe.resumeDownload()
+                        } label: {
+                            Label("再開", systemImage: "play.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else {
+                        Button {
+                            probe.pauseDownload()
+                        } label: {
+                            Label("一時停止", systemImage: "pause.fill")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Button(role: .destructive) {
+                        probe.cancelAndDeleteDownload()
+                    } label: {
+                        Label("中止して削除", systemImage: "trash.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            if !probe.downloadQueue.isEmpty {
+                Divider()
+                Text("次にダウンロード待機中（\(probe.downloadQueue.count)件）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(probe.downloadQueue) { queued in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(queued.name)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Text(modelBytes(queued.size))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            probe.removeFromDownloadQueue(queued)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(queued.name) をキューから削除")
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 

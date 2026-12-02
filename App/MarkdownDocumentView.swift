@@ -1,6 +1,7 @@
 import SwiftUI
 
 /// Lightweight native Markdown renderer for Hugging Face model cards (README.md).
+/// Cleans up HTML badge blocks, multi-line tags, and image-only noise common in HF repos.
 struct MarkdownDocumentView: View {
     let markdown: String
 
@@ -93,6 +94,31 @@ struct MarkdownDocumentView: View {
                             .stroke(Color(.separator), lineWidth: 0.5)
                     )
 
+                case let .image(url, alt):
+                    VStack(alignment: .leading, spacing: 4) {
+                        AsyncImage(url: url) { phase in
+                            switch phase {
+                            case let .success(image):
+                                image
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxHeight: 220)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            case .failure:
+                                EmptyView()
+                            case .empty:
+                                EmptyView()
+                            @unknown default:
+                                EmptyView()
+                            }
+                        }
+                        if !alt.isEmpty {
+                            Text(alt)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                 case .divider:
                     Divider()
                         .padding(.vertical, 2)
@@ -131,6 +157,7 @@ private struct MarkdownBlock: Identifiable {
         case quote(String)
         case code(String, String)
         case table([[String]])
+        case image(URL, String)
         case divider
     }
 
@@ -138,7 +165,9 @@ private struct MarkdownBlock: Identifiable {
     let kind: Kind
 
     static func parse(_ source: String) -> [MarkdownBlock] {
-        let lines = source
+        // Pre-clean HTML comments, style/script tags, and common HF badge wrappers.
+        let cleanedSource = precleanHTML(source)
+        let lines = cleanedSource
             .replacingOccurrences(of: "\r\n", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map(String.init)
@@ -161,8 +190,16 @@ private struct MarkdownBlock: Identifiable {
                 continue
             }
 
-            // Skip raw HTML comment or image-only tags common in HF model cards.
-            if trimmed.hasPrefix("<!--") || (trimmed.hasPrefix("<img ") && trimmed.hasSuffix(">")) {
+            // Skip raw HTML block lines (e.g. <div>, <p>, <a href=...><img ...>, <table>)
+            if trimmed.hasPrefix("<"), !trimmed.hasPrefix("<http") {
+                if let extracted = extractImageFromHTML(trimmed) {
+                    append(.image(extracted.url, extracted.alt))
+                } else {
+                    let textOnly = cleanInlineMarkdown(trimmed)
+                    if !textOnly.isEmpty, !isMostlyNumericNoise(textOnly) {
+                        append(.paragraph(textOnly))
+                    }
+                }
                 index += 1
                 continue
             }
@@ -188,13 +225,22 @@ private struct MarkdownBlock: Identifiable {
                 continue
             }
 
+            // Standalone Markdown image or badge: ![alt](url) or [![alt](img)](link)
+            if trimmed.hasPrefix("![") || trimmed.hasPrefix("[![") {
+                if let img = extractMarkdownImage(trimmed), !isBadgeURL(img.url) {
+                    append(.image(img.url, img.alt))
+                }
+                index += 1
+                continue
+            }
+
             // Heading
             if trimmed.hasPrefix("#") {
                 let hashes = trimmed.prefix { $0 == "#" }
                 if hashes.count <= 6 {
-                    let rest = trimmed.dropFirst(hashes.count).trimmingCharacters(in: .whitespaces)
+                    let rest = cleanInlineMarkdown(String(trimmed.dropFirst(hashes.count)))
                     if !rest.isEmpty {
-                        append(.heading(hashes.count, stripSimpleHTML(rest)))
+                        append(.heading(hashes.count, rest))
                         index += 1
                         continue
                     }
@@ -211,7 +257,7 @@ private struct MarkdownBlock: Identifiable {
                         .dropFirst()
                         .dropLast()
                         .split(separator: "|", omittingEmptySubsequences: false)
-                        .map { stripSimpleHTML($0.trimmingCharacters(in: .whitespaces)) }
+                        .map { cleanInlineMarkdown(String($0)) }
                     let isSeparator = cells.allSatisfy { cell in
                         !cell.isEmpty && cell.allSatisfy { $0 == "-" || $0 == ":" || $0 == " " }
                     }
@@ -235,13 +281,19 @@ private struct MarkdownBlock: Identifiable {
                     quoteLines.append(String(candidate.dropFirst()).trimmingCharacters(in: .whitespaces))
                     index += 1
                 }
-                append(.quote(stripSimpleHTML(quoteLines.joined(separator: " "))))
+                let cleaned = cleanInlineMarkdown(quoteLines.joined(separator: " "))
+                if !cleaned.isEmpty {
+                    append(.quote(cleaned))
+                }
                 continue
             }
 
             // Bullet list item
             if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-                append(.bullet(stripSimpleHTML(String(trimmed.dropFirst(2)))))
+                let content = cleanInlineMarkdown(String(trimmed.dropFirst(2)))
+                if !content.isEmpty {
+                    append(.bullet(content))
+                }
                 index += 1
                 continue
             }
@@ -249,8 +301,10 @@ private struct MarkdownBlock: Identifiable {
             // Numbered list item
             if let dotRange = trimmed.range(of: "^[0-9]+\\.\\s+", options: .regularExpression) {
                 let prefix = String(trimmed[dotRange]).trimmingCharacters(in: .whitespaces)
-                let content = String(trimmed[dotRange.upperBound...])
-                append(.numbered(prefix, stripSimpleHTML(content)))
+                let content = cleanInlineMarkdown(String(trimmed[dotRange.upperBound...]))
+                if !content.isEmpty {
+                    append(.numbered(prefix, content))
+                }
                 index += 1
                 continue
             }
@@ -266,6 +320,9 @@ private struct MarkdownBlock: Identifiable {
                     || candidate.hasPrefix("- ")
                     || candidate.hasPrefix("* ")
                     || candidate.hasPrefix("+ ")
+                    || candidate.hasPrefix("![")
+                    || candidate.hasPrefix("[![")
+                    || (candidate.hasPrefix("<") && !candidate.hasPrefix("<http"))
                     || (candidate.hasPrefix("|") && candidate.hasSuffix("|"))
                     || candidate == "---" || candidate == "***" {
                     break
@@ -273,8 +330,8 @@ private struct MarkdownBlock: Identifiable {
                 paragraphLines.append(candidate)
                 index += 1
             }
-            let text = stripSimpleHTML(paragraphLines.joined(separator: "\n"))
-            if !text.isEmpty {
+            let text = cleanInlineMarkdown(paragraphLines.joined(separator: "\n"))
+            if !text.isEmpty, !isMostlyNumericNoise(text) {
                 append(.paragraph(text))
             }
         }
@@ -282,8 +339,70 @@ private struct MarkdownBlock: Identifiable {
         return blocks
     }
 
-    private static func stripSimpleHTML(_ text: String) -> String {
-        text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func precleanHTML(_ source: String) -> String {
+        var s = source
+        // Remove HTML comments, <style>, <script>, <svg> blocks
+        s = s.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "<style[\\s\\S]*?</style>", with: "", options: [.regularExpression, .caseInsensitive])
+        s = s.replacingOccurrences(of: "<script[\\s\\S]*?</script>", with: "", options: [.regularExpression, .caseInsensitive])
+        s = s.replacingOccurrences(of: "<svg[\\s\\S]*?</svg>", with: "", options: [.regularExpression, .caseInsensitive])
+        return s
+    }
+
+    private static func cleanInlineMarkdown(_ text: String) -> String {
+        var s = text
+        // Remove inline badge markdown [![alt](img)](link) and ![alt](url)
+        s = s.replacingOccurrences(of: "\\[!\\[[^\\]]*\\]\\([^\\)]*\\)\\]\\([^\\)]*\\)", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "!\\[[^\\]]*\\]\\([^\\)]*\\)", with: "", options: .regularExpression)
+        // Strip remaining HTML tags
+        s = s.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        // Decode common HTML entities
+        s = s.replacingOccurrences(of: "&nbsp;", with: " ")
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+        s = s.replacingOccurrences(of: "&lt;", with: "<")
+        s = s.replacingOccurrences(of: "&gt;", with: ">")
+        s = s.replacingOccurrences(of: "&quot;", with: "\"")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isMostlyNumericNoise(_ text: String) -> Bool {
+        // Filter out stray SVG viewBox numbers or broken HTML attribute fragments like "0 0 120 40"
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let hasLetters = trimmed.unicodeScalars.contains { CharacterSet.letters.contains($0) }
+        return !hasLetters && trimmed.count > 6
+    }
+
+    private static func isBadgeURL(_ url: URL) -> Bool {
+        let str = url.absoluteString.lowercased()
+        return str.contains("shields.io")
+            || str.contains("badge")
+            || str.hasSuffix(".svg")
+            || str.contains("colab.research.google.com/assets")
+    }
+
+    private static func extractMarkdownImage(_ line: String) -> (url: URL, alt: String)? {
+        let pattern = "!\\[([^\\]]*)\\]\\((https?://[^\\s\\)]+)\\)"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) else {
+            return nil
+        }
+        let ns = line as NSString
+        let alt = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+        let urlStr = ns.substring(with: match.range(at: 2))
+        guard let url = URL(string: urlStr) else { return nil }
+        return (url, alt)
+    }
+
+    private static func extractImageFromHTML(_ line: String) -> (url: URL, alt: String)? {
+        let pattern = "src=[\"'](https?://[^\"']+)[\"']"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+              let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) else {
+            return nil
+        }
+        let ns = line as NSString
+        let urlStr = ns.substring(with: match.range(at: 1))
+        guard let url = URL(string: urlStr), !isBadgeURL(url) else { return nil }
+        return (url, "")
     }
 }
