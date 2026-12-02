@@ -173,9 +173,23 @@ struct LLMInferenceSettingsContent: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text("大きいほど長い会話履歴や思考枠を確保できますが、KVキャッシュのメモリ消費が増えます（次回LLMロード時に反映）。")
+                Text("大きいほど長い会話履歴や思考枠を確保できますが、KVキャッシュのメモリ消費が増えます（次回LLMロード時に反映）。空きメモリ不足時はロード時に自動で安全なサイズへ調整されます。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                let snapshot = DeviceMemorySnapshot.capture()
+                let kvQuantized = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
+                let estimatedKV = ModelMemoryEstimator.kvCacheBytes(contextSize: contextSizeTokens, kvQuantized: kvQuantized)
+                let isLowRAMDevice = snapshot.physicalMemory <= 4_600_000_000
+                if (isLowRAMDevice && contextSizeTokens >= 4096)
+                    || (snapshot.availableBudget > 0 && estimatedKV + 320 * 1_048_576 > snapshot.availableBudget) {
+                    Label(
+                        "現在の端末メモリに対して \(contextSizeTokens) は大きめです（KV目安 \(modelBytes(estimatedKV))）。ロード時に空きが足りない場合は 2048/1024 へ自動で安全調整されます。",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                }
             }
 
             ContextAllocationBarView(
@@ -839,13 +853,53 @@ private struct ModelsTab: View {
         var id: String { rawValue }
     }
 
+    enum SavedLLMSort: String, CaseIterable, Identifiable {
+        case downloadedNewest = "ダウンロード順"
+        case nameAsc = "名前順"
+        case paramsAsc = "パラメータ順"
+        case sizeAsc = "容量が小さい順"
+        var id: String { rawValue }
+    }
+
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
     @ObservedObject var fullDuplex: FullDuplexStore
     @State private var selectedCategory: Category = .presets
+    @State private var showModelSummary = true
+    @State private var savedLLMSort: SavedLLMSort = .downloadedNewest
+    @State private var savedLLMQuantFilter: GGUFQuantFilter = .all
     @State private var importingLLM = false
     @State private var importingVoice = false
     @AppStorage("llm.kvCacheQuantized") private var kvCacheQuantized = true
+
+    private var displayedInstalledModels: [InstalledLLM] {
+        let filtered = probe.installedModels.filter { $0.matchesQuantFilter(savedLLMQuantFilter) }
+        switch savedLLMSort {
+        case .downloadedNewest:
+            return filtered.sorted { lhs, rhs in
+                if lhs.addedAt != rhs.addedAt { return lhs.addedAt > rhs.addedAt }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        case .nameAsc:
+            return filtered.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .paramsAsc:
+            return filtered.sorted { lhs, rhs in
+                switch (lhs.estimatedParameterBillions, rhs.estimatedParameterBillions) {
+                case let (a?, b?):
+                    if abs(a - b) > 0.01 { return a < b }
+                    return lhs.size < rhs.size
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                case (nil, nil):
+                    return lhs.size < rhs.size
+                }
+            }
+        case .sizeAsc:
+            return filtered.sorted { $0.size < $1.size }
+        }
+    }
 
     private var memorySnapshot: DeviceMemorySnapshot {
         DeviceMemorySnapshot.capture()
@@ -871,7 +925,7 @@ private struct ModelsTab: View {
                     snapshot: memorySnapshot,
                     isSequentialOffload: probe.shouldOffloadBetweenStages
                 )
-                DisclosureGroup("現在のモデル構成を確認・操作") {
+                DisclosureGroup("現在のモデル構成を確認・操作", isExpanded: $showModelSummary) {
                     ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
                 }
                 .font(.subheadline.weight(.medium))
@@ -983,9 +1037,49 @@ private struct ModelsTab: View {
                 Text("GGUFモデルがまだ保存されていません。下のHugging Face検索またはスターターモデルから取得できます。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+            } else {
+                Picker("並び替え", selection: $savedLLMSort) {
+                    ForEach(SavedLLMSort.allCases) { sort in
+                        Text(sort.rawValue).tag(sort)
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(GGUFQuantFilter.allCases) { filter in
+                            Button {
+                                savedLLMQuantFilter = filter
+                            } label: {
+                                Text(filter.shortLabel)
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        savedLLMQuantFilter == filter
+                                            ? Color.teal
+                                            : Color(.secondarySystemFill),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(
+                                        savedLLMQuantFilter == filter
+                                            ? Color.white
+                                            : Color.primary
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+
+                if displayedInstalledModels.isEmpty {
+                    Label("「\(savedLLMQuantFilter.shortLabel)」に一致する保存済みLLMがありません。", systemImage: "line.3.horizontal.decrease.circle")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
 
-            ForEach(probe.installedModels) { model in
+            ForEach(displayedInstalledModels) { model in
                 let isLoaded = probe.loadedModelID == model.id
                 let isSelected = probe.activeModelID == model.id
                 VStack(alignment: .leading, spacing: 8) {
@@ -1001,16 +1095,22 @@ private struct ModelsTab: View {
                         }
                     }
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Text(modelBytes(model.size))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if let params = model.parameterBadge {
+                            StatusBadge(text: params, color: .purple)
+                        }
+                        if let quant = model.quantTag {
+                            StatusBadge(text: quant, color: .teal)
+                        }
                         StatusBadge(
                             text: model.fit.label,
                             color: model.fit == .comfortable ? .green : (model.fit == .tight ? .orange : .red)
                         )
                         if isLoaded, let arch = probe.loadedArchitecture {
-                            StatusBadge(text: arch, color: .purple)
+                            StatusBadge(text: arch, color: .indigo)
                         }
                     }
 

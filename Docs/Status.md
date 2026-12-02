@@ -43,7 +43,7 @@
   - ASR / LLM / TTS 単体性能テスト画面での各モデル速度・精度比較（および Gemma 4 `libmtmd` + `mmproj` 直接音声入力の ASR あり vs なし比較）。
   - 接続タブの新 UI と **PC 側 TTS モード（`--events` / `--stream`）＋ VOICEVOX 連携** の実機受け入れ確認。
 - **iPhone 11（4GB RAM・本番デプロイ対象）での性能と安定性**:
-  - 4GB 制限下での最適構成（PC 側 TTS スキップ＋iPhone 標準 ASR＋高知能モード／軽量 LLM 1.5B〜2B クラス＋サンプラー・思考設定）のピークメモリ、応答時間、連続会話時の発熱計測。
+  - 4GB 制限下での最適構成（PC 側 TTS スキップ＋iPhone 標準 ASR＋KV `Q8_0`＋`n_ctx` 自動安全調整）で、`Qwen3-1.7B (Q4_K_M / Q6_K + Thinking)`、`Qwen3-4B (IQ3_XS/M)`、`Gemma 3 4B QAT (IQ3_XS)`、`Phi-4-mini (IQ3_XS)` のピークメモリ、応答時間、日本語品質を比較計測（詳細は [Handover.md](Handover.md) 参照）。
 - **PC 側 VOICEVOX 連携ブリッジの整備**: 現状 `pc/continuous_conversation.py --events` / `--stream` が応答 JSON を標準出力へ出すところまで対応済み。VOICEVOX Engine への接続・発話アダプターは必要に応じて追加。
 - **USB 全二重会話・AEC**: PC 側の発話中逐次認識およびスピーカー運用向けの内蔵エコーキャンセルは未実装。
 - **日本語ボイスクローニング**: 現状 PocketTTS 複製音声は英語用。日本語の端末内クローンや GPU PC 追加学習パイプラインは未実装（[VoiceCloning.md](VoiceCloning.md)）。

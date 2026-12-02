@@ -79,9 +79,24 @@ struct ComponentBenchmarkView: View {
         .scrollDismissesKeyboard(.interactively)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
                 Button("閉じる") {
                     isInputFocused = false
+                }
+                Spacer()
+                if selectedTarget == .llm {
+                    Button {
+                        isInputFocused = false
+                        Task { await runLLMTextTest() }
+                    } label: {
+                        Label("送信", systemImage: "paperplane.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(
+                        isAnyBusy
+                            || probe.isRunning
+                            || probe.isStandaloneBusy
+                            || llmPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
                 }
             }
         }
@@ -344,6 +359,7 @@ struct ComponentBenchmarkView: View {
             Toggle("キャラクター設定・システムプロンプトを含める", isOn: $llmIncludeSystemPrompt)
 
             Button {
+                isInputFocused = false
                 Task { await runLLMTextTest() }
             } label: {
                 HStack {

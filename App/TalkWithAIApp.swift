@@ -486,13 +486,27 @@ final class AudioProbe: ObservableObject {
             loadedArchitecture = result.architecture
             loadedLLMSupportsAudio = result.supportsAudio
             loadedContextSize = result.contextSize
-            resetConversation()
-            let audioSuffix = result.supportsAudio ? "・直接音声入力対応" : ""
-            if let arch = result.architecture, !arch.isEmpty {
-                modelStatus = "\(model.name)（\(arch)・ctx \(result.contextSize)\(audioSuffix)）をロードしました"
-            } else {
-                modelStatus = "\(model.name)（ctx \(result.contextSize)\(audioSuffix)）をロードしました"
+            if !result.supportsAudio && UserDefaults.standard.bool(forKey: "conversation.directAudioInput") {
+                UserDefaults.standard.set(false, forKey: "conversation.directAudioInput")
             }
+            resetConversation()
+            var notes: [String] = []
+            if let arch = result.architecture, !arch.isEmpty {
+                notes.append(arch)
+            }
+            notes.append("ctx \(result.contextSize)")
+            if result.supportsAudio {
+                notes.append("直接音声入力対応")
+            }
+            var extraNotices: [String] = []
+            if result.projectorSkipped {
+                extraNotices.append("設定中のmmprojは非対応のため自動スキップしました")
+            }
+            if result.contextDowngraded {
+                extraNotices.append("空きメモリ保護のためコンテキストを \(result.requestedContextSize)→\(result.contextSize) に自動調整しました")
+            }
+            let baseMessage = "\(model.name)（\(notes.joined(separator: "・"))）をロードしました"
+            modelStatus = extraNotices.isEmpty ? baseMessage : "\(baseMessage)。\(extraNotices.joined(separator: "。"))"
         } catch {
             await syncLoadedLLMState()
             modelStatus = error.localizedDescription

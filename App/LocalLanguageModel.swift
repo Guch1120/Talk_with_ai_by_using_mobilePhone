@@ -1,5 +1,6 @@
 import Foundation
 import llama
+import os
 
 enum ModelMemoryFit: Sendable, Equatable {
     case comfortable
@@ -28,10 +29,35 @@ enum ModelMemoryFit: Sendable, Equatable {
 struct InstalledLLM: Identifiable, Sendable, Equatable {
     let url: URL
     let size: Int64
+    let addedAt: Date
+
+    init(url: URL, size: Int64, addedAt: Date = .distantPast) {
+        self.url = url
+        self.size = size
+        self.addedAt = addedAt
+    }
+
     var id: String { url.lastPathComponent }
     var name: String { url.deletingPathExtension().lastPathComponent }
     var isProjector: Bool { id.lowercased().contains("mmproj") }
+    var isQAT: Bool { name.lowercased().contains("qat") }
     var fit: ModelMemoryFit { ModelMemoryFit.estimate(sizeBytes: size) }
+    var estimatedParameterBillions: Double? { HubRepository.extractParameterBillions(from: name) }
+    var parameterBadge: String? { estimatedParameterBillions.map(HubRepository.formatParameterBadge) }
+    var quantTag: String? { HubModelFile.extractQuantTag(from: name) }
+
+    func matchesQuantFilter(_ filter: GGUFQuantFilter) -> Bool {
+        filter.matches(filename: name, isQAT: isQAT)
+    }
+}
+
+struct LLMLoadResult: Sendable {
+    let architecture: String?
+    let supportsAudio: Bool
+    let contextSize: Int
+    let requestedContextSize: Int
+    let contextDowngraded: Bool
+    let projectorSkipped: Bool
 }
 
 struct ConversationTurn: Identifiable, Sendable, Equatable {
@@ -226,15 +252,17 @@ actor LocalLanguageModel {
     }
 
     private static func allGGUFFiles() -> [InstalledLLM] {
+        let keys: [URLResourceKey] = [.fileSizeKey, .isRegularFileKey, .creationDateKey, .contentModificationDateKey]
         let files = (try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            at: directory, includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles]
         )) ?? []
         return files.compactMap { url -> InstalledLLM? in
             guard url.pathExtension.lowercased() == "gguf",
-                  let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  let values = try? url.resourceValues(forKeys: Set(keys)),
                   values.isRegularFile == true, let size = values.fileSize else { return nil }
-            return InstalledLLM(url: url, size: Int64(size))
+            let addedAt = values.creationDate ?? values.contentModificationDate ?? .distantPast
+            return InstalledLLM(url: url, size: Int64(size), addedAt: addedAt)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -271,7 +299,7 @@ actor LocalLanguageModel {
         }
         try FileManager.default.moveItem(at: staging, to: destination)
         let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-        return InstalledLLM(url: destination, size: size)
+        return InstalledLLM(url: destination, size: size, addedAt: Date())
     }
 
     func setProjector(_ projector: InstalledLLM?) {
@@ -285,13 +313,23 @@ actor LocalLanguageModel {
         loadedID = nil
     }
 
-    func select(_ model: InstalledLLM) async throws -> (architecture: String?, supportsAudio: Bool, contextSize: Int) {
+    func select(_ model: InstalledLLM) async throws -> LLMLoadResult {
         let targetURL = model.url
         let projURL = Self.projectorURL
         let desiredContextSize = LLMGenerationSettings.load().contextSizeTokens
-        if loadedID == model.id, let session, session.projectorPath == projURL?.path, session.contextSize == desiredContextSize {
+        if loadedID == model.id,
+           let session,
+           session.requestedProjectorPath == projURL?.path,
+           session.requestedContextSize == desiredContextSize {
             UserDefaults.standard.set(model.id, forKey: Self.selectionKey)
-            return (session.architecture, session.supportsAudio, session.contextSize)
+            return LLMLoadResult(
+                architecture: session.architecture,
+                supportsAudio: session.supportsAudio,
+                contextSize: session.contextSize,
+                requestedContextSize: session.requestedContextSize,
+                contextDowngraded: session.contextDowngraded,
+                projectorSkipped: session.projectorSkipped
+            )
         }
         session = nil
         loadedID = nil
@@ -301,7 +339,14 @@ actor LocalLanguageModel {
         UserDefaults.standard.set(model.id, forKey: Self.selectionKey)
         session = loaded
         loadedID = model.id
-        return (loaded.architecture, loaded.supportsAudio, loaded.contextSize)
+        return LLMLoadResult(
+            architecture: loaded.architecture,
+            supportsAudio: loaded.supportsAudio,
+            contextSize: loaded.contextSize,
+            requestedContextSize: loaded.requestedContextSize,
+            contextDowngraded: loaded.contextDowngraded,
+            projectorSkipped: loaded.projectorSkipped
+        )
     }
 
     func unload() {
@@ -339,7 +384,7 @@ actor LocalLanguageModel {
 
     private func ensureSession() async throws -> GGUFSession {
         let desiredContextSize = LLMGenerationSettings.load().contextSizeTokens
-        if let session, session.contextSize == desiredContextSize { return session }
+        if let session, session.requestedContextSize == desiredContextSize { return session }
         session = nil
         loadedID = nil
         let targetURL = Self.modelURL
@@ -371,7 +416,11 @@ private final class GGUFSession: @unchecked Sendable {
     private var cachedTokens: [llama_token] = []
     let architecture: String?
     let projectorPath: String?
+    let requestedProjectorPath: String?
+    let projectorSkipped: Bool
+    let requestedContextSize: Int
     let contextSize: Int
+    var contextDowngraded: Bool { contextSize < requestedContextSize }
     var supportsAudio: Bool { multimodal.map { mtmd_support_audio($0) } ?? false }
 
     private let batchSize: Int32 = 512
@@ -393,13 +442,32 @@ private final class GGUFSession: @unchecked Sendable {
         }
         let threads = Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)))
         let preferQ8KV = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
-        let clampedContext = min(8192, max(1024, contextSize))
-        let ctxSize = UInt32(clampedContext)
+        let clampedRequested = min(8192, max(1024, contextSize))
         let bSize = UInt32(512)
 
-        func makeContext(quantizedKV: Bool) -> OpaquePointer? {
+        // Memory safety guard: verify remaining Jetsam headroom before allocating a large KV cache.
+        let availableBytes = Int64(os_proc_available_memory())
+        let safetyMarginBytes: Int64 = 320 * 1_048_576
+        var candidateSizes = [8192, 4096, 2048, 1024].filter { $0 <= clampedRequested }
+        if !candidateSizes.contains(clampedRequested) {
+            candidateSizes.insert(clampedRequested, at: 0)
+        }
+        if availableBytes > 0 {
+            let safeCandidates = candidateSizes.filter { size in
+                let kvBytes = ModelMemoryEstimator.kvCacheBytes(contextSize: size, kvQuantized: preferQ8KV)
+                return kvBytes + safetyMarginBytes <= availableBytes
+            }
+            if !safeCandidates.isEmpty {
+                candidateSizes = safeCandidates
+            } else {
+                // Even if headroom is tight, always try the minimum 1024 context before giving up.
+                candidateSizes = [1024]
+            }
+        }
+
+        func makeContext(ctx: Int, quantizedKV: Bool) -> OpaquePointer? {
             var options = llama_context_default_params()
-            options.n_ctx = ctxSize
+            options.n_ctx = UInt32(ctx)
             options.n_batch = bSize
             options.n_ubatch = bSize
             options.n_threads = threads
@@ -412,17 +480,27 @@ private final class GGUFSession: @unchecked Sendable {
             return llama_init_from_model(model, options)
         }
 
-        let createdContext: OpaquePointer?
-        if preferQ8KV {
-            if let quantized = makeContext(quantizedKV: true) {
-                createdContext = quantized
-            } else {
-                // Fall back to default F16 KV cache if a model architecture rejects Q8_0 KV.
+        var createdContext: OpaquePointer?
+        var resolvedContextSize = candidateSizes.last ?? 1024
+        for size in candidateSizes {
+            if preferQ8KV {
+                if let quantized = makeContext(ctx: size, quantizedKV: true) {
+                    createdContext = quantized
+                    resolvedContextSize = size
+                    break
+                }
                 LlamaLogCapture.reset()
-                createdContext = makeContext(quantizedKV: false)
+                if let fallback = makeContext(ctx: size, quantizedKV: false) {
+                    createdContext = fallback
+                    resolvedContextSize = size
+                    break
+                }
+            } else if let ctx = makeContext(ctx: size, quantizedKV: false) {
+                createdContext = ctx
+                resolvedContextSize = size
+                break
             }
-        } else {
-            createdContext = makeContext(quantizedKV: false)
+            LlamaLogCapture.reset()
         }
 
         guard let context = createdContext else {
@@ -432,7 +510,10 @@ private final class GGUFSession: @unchecked Sendable {
                 detail.map { "LLMのコンテキストを初期化できません: \($0)" } ?? "LLMのコンテキストを初期化できません"
             )
         }
+
+        // Auto-skip incompatible mmproj instead of aborting the LLM load (e.g. Gemma 4 mmproj + LFM/Qwen).
         var createdMultimodal: OpaquePointer?
+        var skippedProjector = false
         if let projectorURL {
             var mtmdParams = mtmd_context_params_default()
             #if targetEnvironment(simulator)
@@ -442,24 +523,23 @@ private final class GGUFSession: @unchecked Sendable {
             #endif
             mtmdParams.n_threads = threads
             mtmdParams.print_timings = false
-            guard let mtmd = mtmd_init_from_file(projectorURL.path, model, mtmdParams) else {
-                let detail = LlamaLogCapture.summary()
-                llama_free(context)
-                llama_model_free(model)
-                throw ConversationError.message(
-                    detail.map { "音声プロジェクタ(mmproj)をロードできません: \($0)" }
-                        ?? "音声プロジェクタ(mmproj)をロードできません"
-                )
+            LlamaLogCapture.reset()
+            if let mtmd = mtmd_init_from_file(projectorURL.path, model, mtmdParams) {
+                createdMultimodal = mtmd
+            } else {
+                skippedProjector = true
             }
-            createdMultimodal = mtmd
         }
 
         self.model = model
         self.context = context
         self.vocabulary = llama_model_get_vocab(model)
         self.multimodal = createdMultimodal
-        self.projectorPath = projectorURL?.path
-        self.contextSize = clampedContext
+        self.projectorPath = createdMultimodal != nil ? projectorURL?.path : nil
+        self.requestedProjectorPath = projectorURL?.path
+        self.projectorSkipped = skippedProjector
+        self.requestedContextSize = clampedRequested
+        self.contextSize = resolvedContextSize
         self.chatTemplate = llama_model_chat_template(model, nil).map { String(cString: $0) }
         self.architecture = Self.metadata(model, "general.architecture")
         self.usesGemma4Template = self.architecture == "gemma4"

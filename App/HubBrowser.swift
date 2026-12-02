@@ -8,12 +8,13 @@ struct HubBrowser: View {
     @State private var taskFilter: LLMTaskFilter = .all
     @State private var styleFilter: LLMStyleFilter = .all
     @State private var parameterFilter: LLMParameterFilter = .all
+    @State private var quantFilter: GGUFQuantFilter = .all
     @State private var repositories: [HubRepository] = []
     @State private var message: String?
     @State private var loading = false
 
     private var displayedRepositories: [HubRepository] {
-        repositories.filter { parameterFilter.matches($0) }
+        repositories.filter { parameterFilter.matches($0) && quantFilter.matchesRepository($0) }
     }
 
     private let quickTags: [(label: String, query: String)] = [
@@ -109,6 +110,39 @@ struct HubBrowser: View {
                 }
                 .padding(.vertical, 2)
 
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("量子化（圧縮方式・詳細画面にも自動適用）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(GGUFQuantFilter.allCases) { filter in
+                                Button {
+                                    quantFilter = filter
+                                } label: {
+                                    Text(filter.shortLabel)
+                                        .font(.caption.weight(.medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            quantFilter == filter
+                                                ? Color.teal
+                                                : Color(.secondarySystemFill),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(
+                                            quantFilter == filter
+                                                ? Color.white
+                                                : Color.primary
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+
                 Picker("並び替え", selection: $sortOrder) {
                     ForEach(HubSortOrder.allCases) { order in
                         Text(order.label).tag(order)
@@ -142,14 +176,22 @@ struct HubBrowser: View {
                 }
                 ForEach(displayedRepositories) { repository in
                     NavigationLink {
-                        HubRepositoryDetailView(repository: repository, probe: probe)
+                        HubRepositoryDetailView(
+                            repository: repository,
+                            probe: probe,
+                            initialQuantFilter: quantFilter
+                        )
                     } label: {
                         HubRepositoryRow(repository: repository)
                     }
                 }
             } header: {
                 let baseTitle = query.trimmingCharacters(in: .whitespaces).isEmpty ? sortOrder.label : "検索結果（\(sortOrder.label)）"
-                Text(parameterFilter == .all ? baseTitle : "\(baseTitle) ・ \(parameterFilter.label) (\(displayedRepositories.count)件)")
+                let filters = [
+                    parameterFilter == .all ? nil : parameterFilter.label,
+                    quantFilter == .all ? nil : quantFilter.shortLabel
+                ].compactMap { $0 }.joined(separator: "・")
+                Text(filters.isEmpty ? "\(baseTitle) (\(displayedRepositories.count)件)" : "\(baseTitle) ・ \(filters) (\(displayedRepositories.count)件)")
             }
         }
         .navigationTitle("Hugging Face LLM")
@@ -161,6 +203,8 @@ struct HubBrowser: View {
         .onChange(of: sortOrder) { _, _ in Task { await search() } }
         .onChange(of: taskFilter) { _, _ in Task { await search() } }
         .onChange(of: styleFilter) { _, _ in Task { await search() } }
+        .onChange(of: parameterFilter) { _, _ in Task { await search() } }
+        .onChange(of: quantFilter) { _, _ in Task { await search() } }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("検索") { Task { await search() } }
@@ -183,7 +227,9 @@ struct HubBrowser: View {
                 query,
                 sort: sortOrder,
                 taskFilter: taskFilter,
-                styleFilter: styleFilter
+                styleFilter: styleFilter,
+                parameterFilter: parameterFilter,
+                quantFilter: quantFilter
             )
             if repositories.isEmpty {
                 message = "公開GGUFの検索結果がありません"
@@ -248,8 +294,14 @@ private struct HubRepositoryDetailView: View {
     let repository: HubRepository
     @ObservedObject var probe: AudioProbe
     @State private var selectedTab: Tab = .files
-    @State private var quantFilter: GGUFQuantFilter = .all
+    @State private var quantFilter: GGUFQuantFilter
     @State private var fileSort: GGUFFileSort = .sizeAsc
+
+    init(repository: HubRepository, probe: AudioProbe, initialQuantFilter: GGUFQuantFilter = .all) {
+        self.repository = repository
+        self.probe = probe
+        self._quantFilter = State(initialValue: initialQuantFilter)
+    }
     @State private var files: [HubModelFile] = []
     @State private var filesLoading = false
     @State private var filesMessage: String?

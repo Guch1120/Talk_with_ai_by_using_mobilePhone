@@ -106,9 +106,24 @@ enum LLMParameterFilter: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var searchKeywords: [String] {
+        switch self {
+        case .all: return []
+        case .upTo1B: return ["0.5B", "0.6B", "1B", "500M"]
+        case .from1To2B: return ["1.5B", "1.7B", "2B", "1.2B"]
+        case .from2To4B: return ["3B", "4B", "E2B", "3.8B"]
+        case .from4To8B: return ["7B", "8B", "E4B", "6B"]
+        case .over8B: return ["12B", "14B", "24B", "32B"]
+        }
+    }
+
     func matches(_ repository: HubRepository) -> Bool {
         guard self != .all else { return true }
         guard let params = repository.estimatedParameterBillions else { return false }
+        return matches(billions: params)
+    }
+
+    func matches(billions params: Double) -> Bool {
         switch self {
         case .all: return true
         case .upTo1B: return params <= 1.05
@@ -141,16 +156,54 @@ enum GGUFQuantFilter: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    func matches(_ file: HubModelFile) -> Bool {
-        let lower = file.name.lowercased()
+    var shortLabel: String {
+        switch self {
+        case .all: return "すべて"
+        case .q4: return "Q4"
+        case .q5q6: return "Q5/Q6"
+        case .q8: return "Q8"
+        case .iq: return "IQ"
+        case .qat: return "QAT"
+        }
+    }
+
+    var repositorySearchKeyword: String? {
+        switch self {
+        case .qat: return "qat"
+        case .iq: return "imatrix"
+        default: return nil
+        }
+    }
+
+    func matches(filename: String, isQAT: Bool = false) -> Bool {
+        let lower = filename.lowercased()
         switch self {
         case .all: return true
         case .q4: return lower.contains("q4_") || lower.contains("q4-") || lower.contains("q4.")
         case .q5q6: return lower.contains("q5_") || lower.contains("q6_") || lower.contains("q5-") || lower.contains("q6-")
         case .q8: return lower.contains("q8_") || lower.contains("q8-")
         case .iq: return lower.contains("iq")
-        case .qat: return file.isQAT
+        case .qat: return isQAT || lower.contains("qat")
         }
+    }
+
+    func matches(_ file: HubModelFile) -> Bool {
+        matches(filename: file.name, isQAT: file.isQAT)
+    }
+
+    /// Repository-level filter used on the search list.
+    /// Multi-quant GGUF repositories (without a specific quant tag in the repo name) are kept
+    /// except for QAT, while single-quant repos that explicitly contradict the selected filter are excluded.
+    func matchesRepository(_ repository: HubRepository) -> Bool {
+        guard self != .all else { return true }
+        let lower = repository.id.lowercased()
+        if self == .qat {
+            return lower.contains("qat")
+        }
+        if let repoQuant = HubModelFile.extractQuantTag(from: repository.id) {
+            return matches(filename: repoQuant, isQAT: lower.contains("qat"))
+        }
+        return true
     }
 }
 
@@ -247,9 +300,9 @@ struct HubRepository: Decodable, Identifiable, Sendable, Equatable {
         return String(lastModified.prefix(10))
     }
 
-    /// Extracts an approximate parameter count in billions from the repository name (e.g. `1.7B`, `E2B`, `500M`).
-    var estimatedParameterBillions: Double? {
-        let modelName = id.split(separator: "/").last.map(String.init) ?? id
+    /// Extracts an approximate parameter count in billions from a repository or filename (e.g. `1.7B`, `E2B`, `500M`).
+    static func extractParameterBillions(from text: String) -> Double? {
+        let modelName = text.split(separator: "/").last.map(String.init) ?? text
         let upper = modelName.uppercased()
 
         // Match patterns like "1.7B", "4B", "E2B", "E4B", "0.6B" delimited by non-alphanumeric boundaries.
@@ -275,8 +328,7 @@ struct HubRepository: Decodable, Identifiable, Sendable, Equatable {
         return nil
     }
 
-    var parameterBadge: String? {
-        guard let value = estimatedParameterBillions else { return nil }
+    static func formatParameterBadge(_ value: Double) -> String {
         if value < 1.0 {
             return String(format: "%.1fB", value)
         }
@@ -284,6 +336,14 @@ struct HubRepository: Decodable, Identifiable, Sendable, Equatable {
             return "\(Int(value.rounded()))B"
         }
         return String(format: "%.1fB", value)
+    }
+
+    var estimatedParameterBillions: Double? {
+        Self.extractParameterBillions(from: id)
+    }
+
+    var parameterBadge: String? {
+        estimatedParameterBillions.map(Self.formatParameterBadge)
     }
 }
 
@@ -305,13 +365,17 @@ struct HubModelFile: Identifiable, Sendable, Equatable {
         name.lowercased().contains("mmproj")
     }
 
-    var quantTag: String? {
-        let upper = name.uppercased()
+    static func extractQuantTag(from text: String) -> String? {
+        let upper = text.uppercased()
         let pattern = "(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|BF16|F16|F32)"
         if let range = upper.range(of: pattern, options: .regularExpression) {
             return String(upper[range])
         }
         return nil
+    }
+
+    var quantTag: String? {
+        Self.extractQuantTag(from: name)
     }
 
     /// Plain-Japanese guidance for users unfamiliar with quantization jargon (IQ2, Q4_K_M, F16, BF16, etc.).
@@ -380,18 +444,86 @@ enum HuggingFaceCatalog {
         _ query: String,
         sort: HubSortOrder = .downloads,
         taskFilter: LLMTaskFilter = .all,
-        styleFilter: LLMStyleFilter = .all
+        styleFilter: LLMStyleFilter = .all,
+        parameterFilter: LLMParameterFilter = .all,
+        quantFilter: GGUFQuantFilter = .all
     ) async throws -> [HubRepository] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        var effectiveQuery = trimmed
-        if let keyword = styleFilter.searchKeyword, !effectiveQuery.localizedCaseInsensitiveContains(keyword) {
-            effectiveQuery = effectiveQuery.isEmpty ? keyword : "\(effectiveQuery) \(keyword)"
+        var baseQuery = trimmed
+        if let keyword = styleFilter.searchKeyword, !baseQuery.localizedCaseInsensitiveContains(keyword) {
+            baseQuery = baseQuery.isEmpty ? keyword : "\(baseQuery) \(keyword)"
         }
+        if let quantKeyword = quantFilter.repositorySearchKeyword, !baseQuery.localizedCaseInsensitiveContains(quantKeyword) {
+            baseQuery = baseQuery.isEmpty ? quantKeyword : "\(baseQuery) \(quantKeyword)"
+        }
+
+        // When filtering by a parameter size band, a single top-N download query is dominated by 7B/8B/70B repos.
+        // Run parallel targeted queries with representative size tokens (e.g. 1.5B, 1.7B, 2B) and merge/deduplicate.
+        if parameterFilter != .all {
+            let keywords = parameterFilter.searchKeywords
+            let subQueries = [baseQuery] + keywords.map { kw in
+                baseQuery.isEmpty ? kw : "\(baseQuery) \(kw)"
+            }
+            var seen: [String: HubRepository] = [:]
+            var firstError: Error?
+            await withTaskGroup(of: Result<[HubRepository], Error>.self) { group in
+                for q in subQueries {
+                    group.addTask {
+                        do {
+                            let batch = try await fetchGGUFPage(
+                                query: q,
+                                sort: sort,
+                                taskFilter: taskFilter,
+                                styleFilter: styleFilter,
+                                limit: 100
+                            )
+                            return .success(batch)
+                        } catch {
+                            return .failure(error)
+                        }
+                    }
+                }
+                for await result in group {
+                    switch result {
+                    case .success(let batch):
+                        for repo in batch where seen[repo.id] == nil {
+                            seen[repo.id] = repo
+                        }
+                    case .failure(let error):
+                        if firstError == nil { firstError = error }
+                    }
+                }
+            }
+            if seen.isEmpty, let firstError {
+                throw firstError
+            }
+            let merged = Array(seen.values)
+                .filter { parameterFilter.matches($0) && quantFilter.matchesRepository($0) }
+            return sortRepositories(merged, by: sort)
+        }
+
+        let results = try await fetchGGUFPage(
+            query: baseQuery,
+            sort: sort,
+            taskFilter: taskFilter,
+            styleFilter: styleFilter,
+            limit: 250
+        )
+        return results.filter { quantFilter.matchesRepository($0) }
+    }
+
+    private static func fetchGGUFPage(
+        query: String,
+        sort: HubSortOrder,
+        taskFilter: LLMTaskFilter,
+        styleFilter: LLMStyleFilter,
+        limit: Int
+    ) async throws -> [HubRepository] {
         var items = [
             URLQueryItem(name: "filter", value: "gguf"),
             URLQueryItem(name: "sort", value: sort.apiValue),
             URLQueryItem(name: "direction", value: "-1"),
-            URLQueryItem(name: "limit", value: "150")
+            URLQueryItem(name: "limit", value: String(limit))
         ]
         if let tag = styleFilter.filterTag {
             items.append(URLQueryItem(name: "filter", value: tag))
@@ -399,11 +531,24 @@ enum HuggingFaceCatalog {
         if let pipelineTag = taskFilter.pipelineTag {
             items.append(URLQueryItem(name: "pipeline_tag", value: pipelineTag))
         }
-        if !effectiveQuery.isEmpty {
-            items.append(URLQueryItem(name: "search", value: effectiveQuery))
+        if !query.isEmpty {
+            items.append(URLQueryItem(name: "search", value: query))
         }
         let models: [HubRepository] = try await read("/api/models", items: items)
         return models.filter { $0.gated != .restricted && validRepository($0.id) }
+    }
+
+    private static func sortRepositories(_ repos: [HubRepository], by sort: HubSortOrder) -> [HubRepository] {
+        switch sort {
+        case .downloads:
+            return repos.sorted { $0.downloads > $1.downloads }
+        case .likes:
+            return repos.sorted { $0.likes > $1.likes }
+        case .trending:
+            return repos.sorted { ($0.likes, $0.downloads) > ($1.likes, $1.downloads) }
+        case .lastModified:
+            return repos.sorted { ($0.lastModified ?? "") > ($1.lastModified ?? "") }
+        }
     }
 
     static func files(in repository: String) async throws -> [HubModelFile] {

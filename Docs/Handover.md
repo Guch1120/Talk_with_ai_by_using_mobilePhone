@@ -61,11 +61,28 @@
   - `llama_sampler_init_penalties` は 5 引数 `(n_vocab, penalty_last_n, penalty_repeat, penalty_freq, penalty_present)`。第1引数に `llama_vocab_n_tokens(vocabulary)` を渡すこと。
 - **SwiftUI `SWIFT_VERSION: "5.0"`**: `Section` や `VStack` 直下の子要素数が 10 個を超えないようグループ化を意識すること。
 
-## 5. 次に進めるべき優先タスク
+## 5. iPhone 11（4 GB RAM）向け：賢さを保ちやすい推奨 LLM と運用構成
 
-1. **最新ビルド（`dd7fef7`）の iPhone 16 実機確認**:
-   - README 日本語翻訳、ASR/LLM/TTS 単体テスト、接続タブの新 UI、PC 側 TTS モード（`--events` / `--stream`）の動作確認。
-2. **iPhone 11（4 GB RAM）での実機ベンチマークと最適モデル選定**:
-   - 「PC 側 TTS モード ON ＋ iPhone 標準 ASR」構成で、4 GB RAM に収まる最も賢い日本語 LLM（例: `Qwen3-1.7B` / `Gemma 3 1B` / `Qwen2.5-1.5B` / 高知能モードで `Qwen3-4B IQ3〜Q4` が載るか等）を単体テスト画面で比較計測。
-3. **PC 側 VOICEVOX 連携（[VoicevoxIntegration.md](VoicevoxIntegration.md) 参照）**:
+iPhone 11（物理 4 GB RAM）では `increased-memory-limit` を付与してもアプリ実利用上限は **約 2.2〜2.6 GB** が目安となる。普通に ASR・LLM・TTS を全部載せると 0.5B〜1B クラスしか入らず応答品質が落ちやすいが、以下の構成にすることで **LLM 単体に約 1.8〜2.2 GB** を確保できる。
+
+### 推奨の省メモリ構成（本番ロボット運用）
+- **TTS**: 「PC側でTTSを行う」を **ON**（PC 側 VOICEVOX へテキスト送信 → iPhone 側 TTS メモリ **0 MB**）
+- **ASR**: **iPhone 標準（オンデバイス）** を使用（約 80 MB・追加ロード不要）
+- **LLM メモリ設定**: KV キャッシュ `Q8_0` ON、`n_ctx = 2048`（4096 以上を選んでもロード時に空きメモリ不足なら自動ダウングレードする安全ガード実装済み）
+
+### 4 GB RAM に収まり「アホの子」になりにくい有力モデル候補
+
+| 優先度 | モデル | 推奨量子化（ファイル目安） | 特徴・向いている用途 |
+| --- | --- | --- | --- |
+| ◎ 本命 | **Qwen3-1.7B** | `Q4_K_M`（約 1.1 GB） / `Q6_K`（約 1.45 GB） | 4 GB 端末でも余裕があり、日本語会話と指示追従のバランスが最良。**思考モード ON** にするとしりとり・計算・ルール遵守が大きく改善する。 |
+| ○ 賢さ優先 | **Qwen3-4B** | `IQ3_XS`（約 1.85 GB） / `IQ3_M`（約 2.05 GB） | 小型モデルの Q8 より「4B の高効率 3bit（IQ3）」のほうが知識量・文脈理解で上回りやすい。PC 側 TTS スキップ前提で実機検証の第一候補。 |
+| ○ 日本語自然 | **Gemma 3 4B QAT** | `IQ3_XS` / `Q3_K_S`（約 1.8〜2.1 GB） | QAT（量子化認識学習）ベースのため、低ビット圧縮しても日本語の崩れ・劣化が少ない。 |
+| ○ 論理寄り | **Phi-4-mini-instruct (3.8B)** | `IQ3_XS` / `Q3_K_S`（約 1.7〜2.0 GB） | 論理・手順整理・指示追従に強い。 |
+| △ 比較候補 | **Sarashina2.2-1B / 3B**・**RakutenAI-2.0-mini-1.5B** | `Q4_K_M`（約 0.9〜2.0 GB） | 日本語特化モデル。雑談の自然な言い回しを比較検証したい場合に有用。 |
+
+## 6. 次に進めるべき優先タスク
+
+1. **iPhone 16 / iPhone 11 での実機ベンチマークと最適モデル選定**:
+   - 上記「PC 側 TTS モード ON ＋ iPhone 標準 ASR」構成で、`Qwen3-1.7B (Q4_K_M / Q6_K + Thinking)` と `Qwen3-4B (IQ3_XS)` / `Gemma 3 4B QAT (IQ3_XS)` を単体性能テスト画面で比較計測。
+2. **PC 側 VOICEVOX 連携（[VoicevoxIntegration.md](VoicevoxIntegration.md) 参照）**:
    - `pc/continuous_conversation.py --events` の標準出力 JSON（`{"transcript": ..., "reply": ...}`）を直接 VOICEVOX Engine HTTP API へ渡すか、同梱の `pc/ros/publish.py` 経由で ROS 2 トピック（`talk_with_ai/reply`）として既存 VOICEVOX 環境へ連携する。
