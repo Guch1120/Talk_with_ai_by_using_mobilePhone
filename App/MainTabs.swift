@@ -1854,6 +1854,7 @@ private struct PipelineControlSection: View {
 private struct USBConnectionGuideCard: View {
     @ObservedObject var probe: AudioProbe
     @State private var copiedCommand: String?
+    @State private var showBridgeUsage = false
 
     private var primaryBaseURL: String {
         if probe.allowWiFiAccess, let ip = probe.wifiIPAddress, !ip.isEmpty {
@@ -1891,7 +1892,7 @@ private struct USBConnectionGuideCard: View {
 
             stepRow(
                 number: "JSON",
-                title: "リアルタイムJSON受信（SSE・VOICEVOXやROS 2連携向け）",
+                title: "リアルタイムJSON受信（SSE・既存プログラムから直接読む場合）",
                 command: "curl -N \(primaryBaseURL)/events"
             )
 
@@ -1901,18 +1902,32 @@ private struct USBConnectionGuideCard: View {
                 command: "curl \(primaryBaseURL)/latest.json"
             )
 
-            stepRow(
-                number: "PC用",
-                title: "内蔵PythonブリッジをiPhoneから直接取得（ファイル保存・VOICEVOX対応）",
-                command: "curl -O \(primaryBaseURL)/bridge.py && python3 bridge.py --url \(primaryBaseURL) --json-file latest_reply.json"
-            )
-
             Divider()
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("AirDrop / ファイル共有で直接渡す")
-                    .font(.caption2.weight(.semibold))
+            VStack(alignment: .leading, spacing: 8) {
+                Label("PC用受信スクリプト（bridge.py）の取り出し・使い方", systemImage: "doc.badge.gearshape")
+                    .font(.caption.weight(.bold))
+
+                Text("PC側に受信プログラムがまだ無い場合に、iPhoneアプリから直接取り出してPC上で実行できるPython 3スクリプトです（標準ライブラリのみで動作・任意利用）。")
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("取り出し方（どれでもOK）:")
+                        .font(.caption2.weight(.semibold))
+                    Text("・下の「bridge.py を共有」で AirDrop / ファイル保存してPCへ渡す")
+                    Text("・PCのブラウザで \(primaryBaseURL) を開き「bridge.py 取得」を押す")
+                    Text("・PCのターミナルで下の curl コマンドを実行して取得する")
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+                stepRow(
+                    number: "取得",
+                    title: "PCのターミナルから直接ダウンロードする場合",
+                    command: "curl -O \(primaryBaseURL)/bridge.py"
+                )
+
                 HStack(spacing: 8) {
                     if let bridgeURL = LocalHTTPBridge.writeShareFile(
                         named: "bridge.py",
@@ -1923,7 +1938,7 @@ private struct USBConnectionGuideCard: View {
                                 .font(.caption2.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
 
@@ -1940,6 +1955,28 @@ private struct USBConnectionGuideCard: View {
                         .controlSize(.small)
                     }
                 }
+
+                DisclosureGroup("取り出した bridge.py の使い方（PC側コマンド例）", isExpanded: $showBridgeUsage) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        stepRow(
+                            number: "保存",
+                            title: "標準出力＋最新応答をJSONファイルへ毎回上書き保存",
+                            command: "python3 bridge.py --url \(primaryBaseURL) --json-file latest_reply.json"
+                        )
+                        stepRow(
+                            number: "VOICEVOX",
+                            title: "PCのVOICEVOX Engineでそのまま読み上げる（speaker番号は変更可）",
+                            command: "python3 bridge.py --url \(primaryBaseURL) --voicevox http://127.0.0.1:50021 --speaker 1"
+                        )
+                        stepRow(
+                            number: "ROS 2",
+                            title: "PCのROS 2環境（rclpy）で /talk_with_ai/reply へ配信する",
+                            command: "python3 bridge.py --url \(primaryBaseURL) --ros2"
+                        )
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption2.weight(.semibold))
             }
 
             Text(
