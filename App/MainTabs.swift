@@ -1012,9 +1012,13 @@ private struct ConversationTab: View {
 
                 Toggle("PC側でTTSを行う（iPhoneのTTSをロードしない）", isOn: $probe.skipDeviceTTSForUSB)
                     .disabled(probe.isStandaloneBusy)
-                Text("PC側の VOICEVOX 等で発話する場合に ON にすると、iPhone 側の TTS を解放・スキップして LLM 用のメモリを確保できます（PC側は --events または --stream で接続）。")
+                Text("PC側の VOICEVOX 等で発話する場合に ON にすると、iPhone 側の TTS を解放・スキップして LLM 用のメモリを確保できます。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                if probe.isRunning {
+                    USBConnectionGuideCard(skipDeviceTTS: probe.skipDeviceTTSForUSB)
+                }
             }
     }
 
@@ -1634,6 +1638,7 @@ private struct ConnectionTab: View {
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
     @AppStorage("conversation.language") private var language = "ja"
+    @State private var showPCGuide = false
 
     var body: some View {
         Form {
@@ -1647,9 +1652,18 @@ private struct ConnectionTab: View {
                 ConnectionButton(probe: probe)
                 Toggle("PC側でTTSを行う（iPhoneのTTSをロードしない）", isOn: $probe.skipDeviceTTSForUSB)
                     .disabled(probe.isStandaloneBusy)
-                Text("VOICEVOX 等を PC 側で使う構成向けです。ON にすると iPhone の TTS メモリを節約し、応答テキスト（JSON）のみ PC へ返します（--events / --stream 対応）。")
+                Text("VOICEVOX 等を PC 側で使う構成向けです。ON にすると iPhone の TTS メモリを節約し、応答テキスト（JSON）のみ PC へ返します。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                if probe.isRunning {
+                    USBConnectionGuideCard(skipDeviceTTS: probe.skipDeviceTTSForUSB)
+                } else {
+                    DisclosureGroup("PC側で行う手順を確認", isExpanded: $showPCGuide) {
+                        USBConnectionGuideCard(skipDeviceTTS: probe.skipDeviceTTSForUSB)
+                    }
+                    .font(.caption.weight(.medium))
+                }
             }
 
             Section("現在のモデル構成") {
@@ -1798,6 +1812,87 @@ private struct PipelineControlSection: View {
 }
 
 // MARK: - Shared Controls
+
+private struct USBConnectionGuideCard: View {
+    let skipDeviceTTS: Bool
+    @State private var copiedCommand: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "desktopcomputer")
+                    .foregroundStyle(Color.accentColor)
+                Text("PC側で行う手順（USB接続ガイド）")
+                    .font(.caption.weight(.bold))
+                Spacer()
+                if copiedCommand != nil {
+                    StatusBadge(text: "コピー済", color: .green)
+                }
+            }
+
+            stepRow(
+                number: "1",
+                title: "USBケーブルでPCと接続し、ポート転送を起動",
+                command: "iproxy 8765 8765"
+            )
+
+            stepRow(
+                number: "2",
+                title: "PC側（Docker）で会話スクリプトを起動（標準で毎ターンJSON出力）",
+                command: "python3 pc/continuous_conversation.py"
+            )
+
+            stepRow(
+                number: "3",
+                title: "JSONファイルへ保存したい場合（毎ターン最新を上書き）",
+                command: "python3 pc/continuous_conversation.py --json-file latest_reply.json"
+            )
+
+            stepRow(
+                number: "4",
+                title: "ROS 2 トピック（talk_with_ai/reply）へ流す場合",
+                command: "python3 pc/continuous_conversation.py | python3 pc/ros/publish.py"
+            )
+
+            Text(
+                skipDeviceTTS
+                    ? "PC側TTSモード ON：iPhoneはWAVを送らず {\"transcript\": ..., \"reply\": ...} のJSONのみPCへ返します。PC側のVOICEVOX等で読み上げてください。"
+                    : "出力形式：標準出力(stdout)へ {\"transcript\": ..., \"reply\": ...} が1ターン1行で出力されます（ログはstderr）。"
+            )
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func stepRow(number: String, title: String, command: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(number). \(title)")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.primary)
+            HStack(spacing: 6) {
+                Text(command)
+                    .font(.system(.caption2, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    UIPasteboard.general.string = command
+                    copiedCommand = command
+                } label: {
+                    Image(systemName: copiedCommand == command ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .accessibilityLabel("コマンドをコピー")
+            }
+            .padding(6)
+            .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 6))
+        }
+    }
+}
 
 private struct ConnectionButton: View {
     @ObservedObject var probe: AudioProbe

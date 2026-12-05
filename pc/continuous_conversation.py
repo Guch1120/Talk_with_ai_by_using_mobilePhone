@@ -4,9 +4,11 @@ import argparse
 import asyncio
 import audioop
 import json
+import os
 import sys
 from collections import deque
 from contextlib import suppress
+from pathlib import Path
 
 from audio_probe import FRAME, MAX_BYTES, PORT, SAMPLE_RATE
 
@@ -99,12 +101,31 @@ async def play_reply(output_device, wav):
             await process.wait()
 
 
+def emit_event(args, event):
+    if event is None:
+        return
+    serialized = json.dumps(event, ensure_ascii=False)
+    if args.events:
+        print(serialized, flush=True)
+    if args.json_file:
+        target = Path(args.json_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(serialized + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+    if args.jsonl_file:
+        target = Path(args.jsonl_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fp:
+            fp.write(serialized + "\n")
+
+
 async def turn(args, pcm):
     try:
         print("iPhoneで応答を生成中", file=sys.stderr, flush=True)
-        wav, event = await request_reply(args.port, pcm, args.events)
-        if event is not None:
-            print(json.dumps(event, ensure_ascii=False), flush=True)
+        include_text = bool(args.events or args.json_file or args.jsonl_file)
+        wav, event = await request_reply(args.port, pcm, include_text)
+        emit_event(args, event)
         if wav:
             print("応答を再生中", file=sys.stderr, flush=True)
             await play_reply(args.output_device, wav)
@@ -135,8 +156,7 @@ async def stream_turn(args, frames):
             if kind == 0 and payload[:4] == b"RIFF" and payload[8:12] == b"WAVE":
                 await play_reply(args.output_device, payload)
             elif kind == 1:
-                if args.events:
-                    print(json.dumps(json.loads(payload), ensure_ascii=False), flush=True)
+                emit_event(args, json.loads(payload))
                 return
             elif kind == 2:
                 raise ValueError(payload.decode("utf-8", errors="replace"))
@@ -211,12 +231,25 @@ def main():
                         help="Keep detecting speech during generation and playback")
     parser.add_argument("--stream", action="store_true",
                         help="Send microphone frames during capture and play reply phrases as they arrive")
-    parser.add_argument("--events", action="store_true",
-                        help="Send completed transcript and reply as JSON lines to stdout")
+    parser.add_argument("--events", action="store_true", default=True,
+                        help="Send completed transcript and reply as JSON lines to stdout (enabled by default)")
+    parser.add_argument("--no-events", action="store_false", dest="events",
+                        help="Disable JSON lines output to stdout")
+    parser.add_argument("--json-file", default=None,
+                        help="Overwrite this path with the latest turn JSON on every reply (e.g. latest_reply.json)")
+    parser.add_argument("--jsonl-file", default=None,
+                        help="Append every turn JSON line to this file (e.g. dialogue.jsonl)")
     args = parser.parse_args()
     args.interrupt = args.interrupt or args.stream
     if not 1 <= args.threshold <= 32767:
         parser.error("--threshold must be between 1 and 32767")
+    print(f"USB接続先: 127.0.0.1:{args.port}（iproxy {args.port} {args.port} 経由）", file=sys.stderr, flush=True)
+    if args.events:
+        print("JSON出力: 標準出力(stdout)へ毎ターン自動出力（--no-events で無効化）", file=sys.stderr, flush=True)
+    if args.json_file:
+        print(f"最新JSONファイル出力先: {args.json_file}", file=sys.stderr, flush=True)
+    if args.jsonl_file:
+        print(f"JSONL履歴追記先: {args.jsonl_file}", file=sys.stderr, flush=True)
     try:
         asyncio.run(listen(args))
     except KeyboardInterrupt:

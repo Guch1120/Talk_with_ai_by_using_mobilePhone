@@ -23,7 +23,7 @@ PCスピーカー ◄─ 既存 VOICEVOX 環境 ◄─(JSON stdout または ROS
 
 ## 3. 出力データ形式（PC 側 `pc/continuous_conversation.py`）
 
-PC 側で `--events` オプションを付けて実行すると、1 ターン完了ごとに **標準出力（stdout）へ 1 行 1 JSON** が出力されます（進捗ログやエラーは `stderr` へ出力されるため、パイプでそのまま機械処理できます）。
+PC 側で `pc/continuous_conversation.py` を起動すると、**デフォルトで** 1 ターン完了ごとに **標準出力（stdout）へ 1 行 1 JSON** が出力されます（進捗ログやエラーは `stderr` へ出力されるため、パイプでそのまま機械処理できます。不要な場合のみ `--no-events` を指定）。
 
 ```json
 {"transcript": "ユーザーの発話テキスト", "reply": "AIの応答テキスト"}
@@ -32,11 +32,17 @@ PC 側で `--events` オプションを付けて実行すると、1 ターン完
 ### 実行コマンド例（USB 経由・`iproxy 8765 8765` 起動済み前提）
 
 ```bash
-# 通常ハンズフリー（発話終了後に一括送信）
-python3 pc/continuous_conversation.py --hands-free --events
+# 標準起動（毎ターン stdout へ JSON を自動出力）
+python3 pc/continuous_conversation.py
 
 # ストリーミング＋割り込み対応
-python3 pc/continuous_conversation.py --hands-free --stream --interrupt --events
+python3 pc/continuous_conversation.py --stream --interrupt
+
+# 毎ターンの最新応答を JSON ファイルへ上書き保存（既存スクリプトから読み込みたい場合）
+python3 pc/continuous_conversation.py --json-file latest_reply.json
+
+# 全ターンの履歴を JSON Lines ファイルへ追記保存
+python3 pc/continuous_conversation.py --jsonl-file dialogue.jsonl
 ```
 
 ※ `--stream` モードでも、iPhone 側で「PC側でTTSを行う」が ON の場合は音声チャンク（`kind=0`）を送らず、応答確定時に JSON イベント（`kind=1`）のみを返送します。
