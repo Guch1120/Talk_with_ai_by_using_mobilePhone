@@ -49,7 +49,8 @@ struct MainTabs: View {
             NavigationStack {
                 Form {
                     SpeechPermissionSection(probe: probe)
-                    Section("会話設定") {
+
+                    Section("会話・キャラクター") {
                         Picker("会話言語", selection: $language) {
                             Text("日本語").tag("ja")
                             Text("英語").tag("en")
@@ -60,12 +61,53 @@ struct MainTabs: View {
                             Label("キャラクター設定", systemImage: "person.text.rectangle")
                         }
                     }
-                    LLMInferenceSettingsSection()
-                    Section("パフォーマンス・メモリ最適化") {
-                        Toggle("KVキャッシュ Q8_0 量子化", isOn: $kvCacheQuantized)
-                        Text("Metal Flash Attention と組み合わせて KV キャッシュのメモリ消費を約半分に抑えます（次回のLLMロードから反映）。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+
+                    Section("AI・推論・Web検索") {
+                        NavigationLink {
+                            Form {
+                                Section("LLM 推論・コンテキスト・サンプラー設定") {
+                                    LLMInferenceSettingsContent(includeThinkingToggle: true)
+                                }
+                            }
+                            .navigationTitle("LLM 推論設定")
+                            .navigationBarTitleDisplayMode(.inline)
+                        } label: {
+                            HStack {
+                                Label("LLM 推論・コンテキスト・サンプラー", systemImage: "slider.horizontal.3")
+                                Spacer()
+                                Text("ctx \(LLMGenerationSettings.load().contextSizeTokens)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        NavigationLink {
+                            Form {
+                                Section("Web検索ツール（DuckDuckGo・APIキー不要）") {
+                                    WebSearchSettingsContent(detectedDialect: probe.loadedToolDialect)
+                                }
+                            }
+                            .navigationTitle("Web検索ツール")
+                            .navigationBarTitleDisplayMode(.inline)
+                        } label: {
+                            HStack {
+                                Label("Web検索ツール（DuckDuckGo）", systemImage: "globe")
+                                Spacer()
+                                Text(WebSearchSettings.load().mode.shortLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    Section("メモリ・パフォーマンス") {
+                        CombinedMemoryBarView(
+                            asrBytes: probe.estimatedASRBytes,
+                            llmBytes: probe.estimatedLLMBytes,
+                            ttsBytes: probe.estimatedTTSBytes,
+                            snapshot: DeviceMemorySnapshot.capture(),
+                            isSequentialOffload: probe.shouldOffloadBetweenStages
+                        )
 
                         Picker("実行モード", selection: $memoryModeRaw) {
                             ForEach(MemoryManagementMode.allCases) { mode in
@@ -76,27 +118,27 @@ struct MainTabs: View {
                         Text(memoryMode.description)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+
+                        Toggle("KVキャッシュ Q8_0 量子化", isOn: $kvCacheQuantized)
+                        Text("Metal Flash Attention と組み合わせて KV キャッシュのメモリ消費を約半分に抑えます（次回のLLMロードから反映）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Section("端末情報") {
-                        let mem = DeviceMemorySnapshot.capture()
-                        LabeledContent(
-                            "物理メモリ",
-                            value: modelBytes(mem.physicalMemory)
-                        )
-                        LabeledContent(
-                            "アプリ実使用メモリ",
-                            value: modelBytes(mem.appFootprint)
-                        )
-                        if mem.availableBudget > 0 {
-                            LabeledContent(
-                                "残り利用可能メモリ",
-                                value: modelBytes(mem.availableBudget)
-                            )
+
+                    Section("テスト・端末情報") {
+                        NavigationLink {
+                            ComponentBenchmarkView(probe: probe, speechModels: speechModels)
+                        } label: {
+                            Label("ASR / LLM / TTS 単体性能テスト", systemImage: "gauge.with.dots.needle.67percent")
                         }
-                        LabeledContent(
-                            "空きストレージ",
-                            value: probe.freeStorage.map(modelBytes) ?? "取得できません"
-                        )
+
+                        let mem = DeviceMemorySnapshot.capture()
+                        LabeledContent("物理メモリ", value: modelBytes(mem.physicalMemory))
+                        LabeledContent("アプリ実使用メモリ", value: modelBytes(mem.appFootprint))
+                        if mem.availableBudget > 0 {
+                            LabeledContent("残り利用可能メモリ", value: modelBytes(mem.availableBudget))
+                        }
+                        LabeledContent("空きストレージ", value: probe.freeStorage.map(modelBytes) ?? "取得できません")
                     }
                 }
                 .navigationTitle("設定")
@@ -841,6 +883,10 @@ private struct ConversationTab: View {
     @AppStorage("conversation.language") private var language = "ja"
     @AppStorage("conversation.mode") private var modeRaw = Mode.pipeline.rawValue
     @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
+    @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
+    @AppStorage(WebSearchSettings.modeKey) private var webSearchModeRaw = WebSearchMode.auto.rawValue
+    @AppStorage("conversation.directAudioInput") private var directAudioInput = false
+    @State private var showModelAndMemory = false
 
     private var selectedMode: Mode {
         Mode(rawValue: modeRaw) ?? .pipeline
@@ -985,44 +1031,56 @@ private struct ConversationTab: View {
                 }
             }
 
-            Section("現在のモデル構成") {
-                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
-                NavigationLink {
-                    ComponentBenchmarkView(probe: probe, speechModels: speechModels)
-                } label: {
-                    Label("ASR / LLM / TTS 単体テスト", systemImage: "gauge.with.dots.needle.67percent")
-                        .font(.subheadline.weight(.medium))
+            Section("クイック切替") {
+                Toggle("思考モード（Thinking）", isOn: $thinkingEnabled)
+                    .disabled(probe.isStandaloneBusy)
+
+                HStack {
+                    Text("Web検索")
+                        .font(.subheadline)
+                    Spacer()
+                    Picker("Web検索", selection: $webSearchModeRaw) {
+                        ForEach(WebSearchMode.allCases) { item in
+                            Text(item.shortLabel).tag(item.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 210)
+                }
+                .disabled(probe.isStandaloneBusy)
+
+                if probe.loadedLLMSupportsAudio || probe.activeProjectorID != nil {
+                    Toggle("LLMへ直接音声入力（mmproj）", isOn: $directAudioInput)
+                        .disabled(probe.isStandaloneBusy)
                 }
             }
 
-            PipelineControlSection(probe: probe)
-
-            Section("PC連携（USB / Wi-Fi ・ JSON API）") {
-                HStack {
-                    Circle()
-                        .fill(probe.isRunning ? Color.green : Color.secondary.opacity(0.4))
-                        .frame(width: 10, height: 10)
-                    Text(probe.status)
-                        .font(.subheadline)
-                    Spacer()
-                    if probe.sseClientCount > 0 {
-                        StatusBadge(text: "受信中 \(probe.sseClientCount)", color: .teal)
+            Section {
+                DisclosureGroup("現在のモデル構成・メモリ状況", isExpanded: $showModelAndMemory) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
+                        Divider()
+                        CombinedMemoryBarView(
+                            asrBytes: probe.estimatedASRBytes,
+                            llmBytes: probe.estimatedLLMBytes,
+                            ttsBytes: probe.estimatedTTSBytes,
+                            snapshot: DeviceMemorySnapshot.capture(),
+                            isSequentialOffload: probe.shouldOffloadBetweenStages
+                        )
+                        ConversationBudgetView(budget: probe.conversationBudget)
                     }
-                    ConnectionButton(probe: probe)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    .padding(.vertical, 4)
                 }
+                .font(.subheadline.weight(.medium))
 
-                Toggle("同一Wi-Fiからの接続も許可する", isOn: $probe.allowWiFiAccess)
-                Toggle("PC側でTTSを行う（iPhoneのTTSをロードしない）", isOn: $probe.skipDeviceTTSForUSB)
-                    .disabled(probe.isStandaloneBusy)
-                Text("PC側の VOICEVOX 等で発話する場合に ON にすると、iPhone 側の TTS を解放・スキップして LLM 用のメモリを確保できます。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if probe.isRunning {
-                    USBConnectionGuideCard(probe: probe)
+                NavigationLink {
+                    ComponentBenchmarkView(probe: probe, speechModels: speechModels)
+                } label: {
+                    Label("ASR / LLM / TTS 単体性能テスト", systemImage: "gauge.with.dots.needle.67percent")
+                        .font(.subheadline.weight(.medium))
                 }
+            } footer: {
+                Text("詳細なサンプラー・コンテキスト設定は「設定」タブ、PC / ROS 2 連携は「接続」タブにまとめています。")
             }
     }
 
@@ -1641,11 +1699,12 @@ private struct ModelsTab: View {
 private struct ConnectionTab: View {
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
-    @AppStorage("conversation.language") private var language = "ja"
     @State private var showPCGuide = false
 
     var body: some View {
         Form {
+            ROSConnectionSection(rosBridge: probe.rosBridge)
+
             Section("PC連携サーバー（USB / Wi-Fi :8765）") {
                 HStack {
                     Circle()
@@ -1660,7 +1719,7 @@ private struct ConnectionTab: View {
                 Toggle("同一Wi-Fiからの接続も許可する", isOn: $probe.allowWiFiAccess)
                 Toggle("PC側でTTSを行う（iPhoneのTTSをロードしない）", isOn: $probe.skipDeviceTTSForUSB)
                     .disabled(probe.isStandaloneBusy)
-                Text("ON にすると iPhone の TTS を解放して LLM メモリを節約し、会話結果の JSON を HTTP / SSE で PC へ配信します。")
+                Text("ON にすると iPhone の TTS を解放して LLM メモリを節約し、会話結果の JSON を HTTP / SSE および ROS 2 へ配信します。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -1674,31 +1733,8 @@ private struct ConnectionTab: View {
                 }
             }
 
-            Section("現在のモデル構成") {
-                ActiveModelsSummaryCard(probe: probe, speechModels: speechModels, allowQuickLoad: true)
-            }
-
-            PipelineControlSection(probe: probe)
-
-            Section("会話設定・単体テスト") {
-                Picker("会話言語", selection: $language) {
-                    Text("日本語").tag("ja")
-                    Text("英語").tag("en")
-                }
-                NavigationLink {
-                    CharacterSettingsView()
-                } label: {
-                    Label("キャラクター設定", systemImage: "person.text.rectangle")
-                }
-                NavigationLink {
-                    ComponentBenchmarkView(probe: probe, speechModels: speechModels)
-                } label: {
-                    Label("ASR / LLM / TTS 単体テスト", systemImage: "gauge.with.dots.needle.67percent")
-                }
-            }
-
             if !probe.history.isEmpty || !probe.transcript.isEmpty || !probe.reply.isEmpty {
-                Section("直近のUSB会話ログ") {
+                Section("直近の連携会話ログ") {
                     if !probe.transcript.isEmpty {
                         LabeledContent("認識", value: probe.transcript)
                     }
@@ -1711,12 +1747,6 @@ private struct ConnectionTab: View {
                         Label("会話履歴をリセット（\(probe.history.count)ターン）", systemImage: "trash")
                     }
                 }
-            }
-
-            Section("音声の疎通確認") {
-                Text("PC側のテストを通常モードで実行すると、受け取ったPCMをPCへ返します。USB接続を開始した状態でPCから `iproxy 8765 8765` 経由で接続してください。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
         }
         .navigationTitle("接続")

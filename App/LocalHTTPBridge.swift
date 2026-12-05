@@ -232,7 +232,7 @@ def speak_voicevox(engine_url: str, speaker: int, text: str) -> None:
             continue
 
 
-def handle_event(args, payload: dict) -> None:
+def handle_event(args, payload: dict, ros_publishers=None) -> None:
     line = json.dumps(payload, ensure_ascii=False)
     print(line, flush=True)
     if args.json_file:
@@ -246,6 +246,14 @@ def handle_event(args, payload: dict) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("a", encoding="utf-8") as fp:
             fp.write(line + "\n")
+    if ros_publishers is not None:
+        msg_cls, pub_transcript, pub_reply = ros_publishers
+        t_text = (payload.get("transcript") or "").strip()
+        r_text = (payload.get("reply") or "").strip()
+        if t_text:
+            pub_transcript.publish(msg_cls(data=t_text))
+        if r_text:
+            pub_reply.publish(msg_cls(data=r_text))
     if args.voicevox:
         reply = (payload.get("reply") or "").strip()
         if reply:
@@ -262,31 +270,52 @@ def main() -> None:
     parser.add_argument("--jsonl-file", default=None, help="Append every turn JSON line to this path")
     parser.add_argument("--voicevox", default=None, help="Optional VOICEVOX Engine URL (e.g. http://127.0.0.1:50021)")
     parser.add_argument("--speaker", type=int, default=1, help="VOICEVOX speaker ID (default: 1)")
+    parser.add_argument("--ros2", action="store_true", help="Publish transcript/reply to ROS 2 topics via rclpy")
+    parser.add_argument("--reply-topic", default="/talk_with_ai/reply", help="ROS 2 reply topic")
+    parser.add_argument("--transcript-topic", default="/talk_with_ai/transcript", help="ROS 2 transcript topic")
     args = parser.parse_args()
+
+    ros_publishers = None
+    ros_node = None
+    if args.ros2:
+        import rclpy
+        from std_msgs.msg import String as RosString
+        rclpy.init()
+        ros_node = rclpy.create_node("talk_with_ai_bridge")
+        pub_t = ros_node.create_publisher(RosString, args.transcript_topic, 10)
+        pub_r = ros_node.create_publisher(RosString, args.reply_topic, 10)
+        ros_publishers = (RosString, pub_t, pub_r)
+        print(f"ROS 2 publishing enabled: {args.transcript_topic}, {args.reply_topic}", file=sys.stderr, flush=True)
 
     events_url = f"{args.url.rstrip('/')}/events"
     print(f"Connecting to {events_url} ...", file=sys.stderr, flush=True)
-    while True:
-        try:
-            with urllib.request.urlopen(events_url, timeout=None) as resp:
-                print("Connected. Waiting for conversation events...", file=sys.stderr, flush=True)
-                for raw in resp:
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    body = line[5:].strip()
-                    if not body:
-                        continue
-                    try:
-                        payload = json.loads(body)
-                    except json.JSONDecodeError:
-                        continue
-                    handle_event(args, payload)
-        except KeyboardInterrupt:
-            return
-        except Exception as exc:
-            print(f"Disconnected ({exc}). Reconnecting in 2s...", file=sys.stderr, flush=True)
-            time.sleep(2)
+    try:
+        while True:
+            try:
+                with urllib.request.urlopen(events_url, timeout=None) as resp:
+                    print("Connected. Waiting for conversation events...", file=sys.stderr, flush=True)
+                    for raw in resp:
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        body = line[5:].strip()
+                        if not body:
+                            continue
+                        try:
+                            payload = json.loads(body)
+                        except json.JSONDecodeError:
+                            continue
+                        handle_event(args, payload, ros_publishers)
+            except KeyboardInterrupt:
+                return
+            except Exception as exc:
+                print(f"Disconnected ({exc}). Reconnecting in 2s...", file=sys.stderr, flush=True)
+                time.sleep(2)
+    finally:
+        if ros_node is not None:
+            import rclpy
+            ros_node.destroy_node()
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

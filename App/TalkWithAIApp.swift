@@ -121,6 +121,7 @@ final class AudioProbe: ObservableObject {
     private let speech = ConversationSpeech()
     let speechModels = SpeechModelStore()
     let fullDuplex = FullDuplexStore()
+    let rosBridge = ROSBridgeClient()
     private var conversation: Task<Void, Never>?
     private var activeDownloader: ResumableFileDownloader?
     private var downloadQueueTask: Task<Void, Never>?
@@ -573,6 +574,7 @@ final class AudioProbe: ObservableObject {
             outcome: outcome
         )
         latestDialogueEvent = payload
+        rosBridge.publishDialogue(transcript: transcript, reply: reply)
         let frame = Data("data: \(payload.jsonLine())\n\n".utf8)
         for (id, conn) in sseConnections {
             conn.send(content: frame, completion: .contentProcessed { [weak self] error in
