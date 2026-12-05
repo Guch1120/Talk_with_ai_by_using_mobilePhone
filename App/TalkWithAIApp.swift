@@ -593,7 +593,7 @@ final class AudioProbe: ObservableObject {
             }
             do {
                 let pcm = try standaloneAudio.endRecording()
-                let result = try await generateTurn(pcm) { standaloneStatus = $0 }
+                let result = try await generateTurn(pcm) { self.standaloneStatus = $0 }
                 standaloneStatus = "応答を再生中"
                 try await standaloneAudio.play(result.wave)
                 standaloneStatus = "待機中"
@@ -725,7 +725,7 @@ final class AudioProbe: ObservableObject {
         }
         conversation = Task {
             do {
-                let result = try await generateTurn(audio, skipTTS: skipTTS) { status = $0 }
+                let result = try await generateTurn(audio, skipTTS: skipTTS) { self.status = $0 }
                 if includeText {
                     let event = try JSONEncoder().encode(["transcript": result.text, "reply": result.response])
                     var count = UInt32(event.count).bigEndian
