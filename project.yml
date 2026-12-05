@@ -39,6 +39,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: PCから受信した音声を端末内で文字に変換します。
         INFOPLIST_KEY_NSMicrophoneUsageDescription: iPhone単体の会話テストでマイクから録音します。
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: 同一Wi-Fi上のPCやブラウザからHTTP/JSON API経由で会話ログを受信・連携するために使用します。
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

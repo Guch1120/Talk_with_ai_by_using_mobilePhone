@@ -59,6 +59,7 @@ struct TalkWithAIApp: App {
 @MainActor
 final class AudioProbe: ObservableObject {
     static let usbSkipDeviceTTSKey = "usb.skipDeviceTTS"
+    static let allowWiFiAccessKey = "network.allowWiFiAccess"
 
     @Published private(set) var status = "停止中"
     @Published private(set) var standaloneStatus = "待機中"
@@ -72,6 +73,17 @@ final class AudioProbe: ObservableObject {
             }
         }
     }
+    @Published var allowWiFiAccess: Bool = UserDefaults.standard.object(forKey: allowWiFiAccessKey) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(allowWiFiAccess, forKey: Self.allowWiFiAccessKey)
+            if isRunning {
+                stop()
+                start()
+            }
+        }
+    }
+    @Published private(set) var wifiIPAddress: String? = LocalNetworkInfo.wifiIPAddress()
+    @Published private(set) var sseClientCount: Int = 0
 
     private let standaloneAudio = StandaloneAudio()
     private var standaloneTask: Task<Void, Never>?
@@ -114,6 +126,9 @@ final class AudioProbe: ObservableObject {
     private var downloadQueueTask: Task<Void, Never>?
     private var listener: NWListener?
     private var activeConnection: NWConnection?
+    private var sseConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var latestDialogueEvent: DialogueEventPayload?
+    private var turnCounter = 0
     private let maximumBytes = 1_920_000
 
     var activeLLMDisplayName: String {
@@ -413,6 +428,7 @@ final class AudioProbe: ObservableObject {
     }
 
     func refreshStorage() {
+        wifiIPAddress = LocalNetworkInfo.wifiIPAddress()
         let root = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         freeStorage = (try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage
@@ -544,6 +560,36 @@ final class AudioProbe: ObservableObject {
         transcript = ""
         reply = ""
         lastWebSearchOutcome = nil
+        latestDialogueEvent = nil
+        turnCounter = 0
+    }
+
+    private func broadcastDialogueEvent(transcript: String, reply: String, outcome: WebSearchOutcome?) {
+        turnCounter += 1
+        let payload = DialogueEventPayload.make(
+            turn: turnCounter,
+            transcript: transcript,
+            reply: reply,
+            outcome: outcome
+        )
+        latestDialogueEvent = payload
+        let frame = Data("data: \(payload.jsonLine())\n\n".utf8)
+        for (id, conn) in sseConnections {
+            conn.send(content: frame, completion: .contentProcessed { [weak self] error in
+                if error != nil {
+                    Task { @MainActor in
+                        self?.removeSSEConnection(id)
+                    }
+                }
+            })
+        }
+    }
+
+    private func removeSSEConnection(_ id: ObjectIdentifier) {
+        if let conn = sseConnections.removeValue(forKey: id) {
+            conn.cancel()
+        }
+        sseClientCount = sseConnections.count
     }
 
     func authorizeSpeech() async {
@@ -560,7 +606,7 @@ final class AudioProbe: ObservableObject {
             finishStandaloneRecording()
             return
         }
-        guard !isRunning, !isStandaloneBusy else { return }
+        guard activeConnection == nil, !isStandaloneBusy else { return }
         isStandaloneBusy = true
         do {
             try await standaloneAudio.record()
@@ -593,9 +639,12 @@ final class AudioProbe: ObservableObject {
             }
             do {
                 let pcm = try standaloneAudio.endRecording()
-                let result = try await generateTurn(pcm) { self.standaloneStatus = $0 }
-                standaloneStatus = "応答を再生中"
-                try await standaloneAudio.play(result.wave)
+                let skipTTS = isRunning && skipDeviceTTSForUSB
+                let result = try await generateTurn(pcm, skipTTS: skipTTS) { self.standaloneStatus = $0 }
+                if !result.wave.isEmpty {
+                    standaloneStatus = "応答を再生中"
+                    try await standaloneAudio.play(result.wave)
+                }
                 standaloneStatus = "待機中"
             } catch {
                 standaloneStatus = Task.isCancelled ? "停止しました" : error.localizedDescription
@@ -609,13 +658,19 @@ final class AudioProbe: ObservableObject {
 
     func start() {
         guard !isStandaloneBusy else { return }
+        wifiIPAddress = LocalNetworkInfo.wifiIPAddress()
         if skipDeviceTTSForUSB {
             speechModels.unloadTTS()
         }
         do {
             let parameters = NWParameters.tcp
-            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: 8765)
-            let listener = try NWListener(using: parameters)
+            let listener: NWListener
+            if allowWiFiAccess {
+                listener = try NWListener(using: parameters, on: 8765)
+            } else {
+                parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: 8765)
+                listener = try NWListener(using: parameters)
+            }
             self.listener = listener
             isRunning = true
             status = "起動中"
@@ -624,7 +679,8 @@ final class AudioProbe: ObservableObject {
                     guard let self, let listener, self.listener === listener else { return }
                     switch state {
                     case .ready:
-                        self.status = "PCからの接続待ち"
+                        self.wifiIPAddress = LocalNetworkInfo.wifiIPAddress()
+                        self.status = self.allowWiFiAccess ? "USB / Wi-Fi 接続待ち (8765)" : "USB 接続待ち (127.0.0.1:8765)"
                     case .failed(let error):
                         self.stop()
                         self.status = "起動エラー: \(error)"
@@ -635,12 +691,11 @@ final class AudioProbe: ObservableObject {
             }
             listener.newConnectionHandler = { [weak self, weak listener] connection in
                 MainActor.assumeIsolated {
-                    guard let self, let listener, self.listener === listener,
-                          self.activeConnection == nil else {
+                    guard let self, let listener, self.listener === listener else {
                         connection.cancel()
                         return
                     }
-                    self.handle(connection)
+                    self.routeIncomingConnection(connection)
                 }
             }
             listener.start(queue: .main)
@@ -656,59 +711,273 @@ final class AudioProbe: ObservableObject {
         conversation = nil
         activeConnection?.cancel()
         activeConnection = nil
+        for conn in sseConnections.values {
+            conn.cancel()
+        }
+        sseConnections.removeAll()
+        sseClientCount = 0
         isRunning = false
         status = "停止中"
     }
 
-    private func handle(_ connection: NWConnection) {
-        activeConnection = connection
+    private func routeIncomingConnection(_ connection: NWConnection) {
         connection.start(queue: .main)
+        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, _, error in
+            MainActor.assumeIsolated {
+                guard let self, self.isRunning else {
+                    connection.cancel()
+                    return
+                }
+                guard error == nil, let data, data.count == 4 else {
+                    connection.cancel()
+                    return
+                }
+                if LocalHTTPBridge.isHTTPPrefix(data) {
+                    self.readHTTPRequest(connection, buffer: data)
+                    return
+                }
+                guard self.activeConnection == nil else {
+                    connection.cancel()
+                    return
+                }
+                self.handleBinaryConnection(connection, headerData: data)
+            }
+        }
+    }
+
+    private func readHTTPRequest(_ connection: NWConnection, buffer: Data) {
+        let separator = Data("\r\n\r\n".utf8)
+        if let headerRange = buffer.range(of: separator) {
+            let parsed = LocalHTTPBridge.parseRequest(buffer)
+            let contentLength = parsed?.headers["content-length"].flatMap(Int.init) ?? 0
+            let bodyCount = buffer.count - buffer.distance(from: buffer.startIndex, to: headerRange.upperBound)
+            if bodyCount >= contentLength {
+                if let request = parsed {
+                    handleHTTPRequest(request, on: connection)
+                } else {
+                    sendHTTPAndClose(
+                        LocalHTTPBridge.makeResponse(status: "400 Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Bad Request".utf8)),
+                        on: connection
+                    )
+                }
+                return
+            }
+        }
+        guard buffer.count < 262_144 else {
+            connection.cancel()
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] chunk, _, isComplete, error in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    connection.cancel()
+                    return
+                }
+                if let error {
+                    _ = error
+                    connection.cancel()
+                    return
+                }
+                var updated = buffer
+                if let chunk { updated.append(chunk) }
+                if isComplete {
+                    if let request = LocalHTTPBridge.parseRequest(updated) {
+                        self.handleHTTPRequest(request, on: connection)
+                    } else {
+                        connection.cancel()
+                    }
+                    return
+                }
+                self.readHTTPRequest(connection, buffer: updated)
+            }
+        }
+    }
+
+    private func handleHTTPRequest(_ request: LocalHTTPRequest, on connection: NWConnection) {
+        if request.method == "OPTIONS" {
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(status: "204 No Content", contentType: "text/plain", body: Data()),
+                on: connection
+            )
+            return
+        }
+
+        switch (request.method, request.path) {
+        case ("GET", "/"), ("GET", "/index.html"):
+            let html = Data(LocalHTTPBridge.webUIHTML().utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "text/html; charset=utf-8", body: html),
+                on: connection
+            )
+
+        case ("GET", "/latest.json"):
+            let body = Data((latestDialogueEvent?.jsonLine() ?? "{}").utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                on: connection
+            )
+
+        case ("GET", "/history.json"):
+            let body = Data(LocalHTTPBridge.exportHistoryJSON(history).utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                on: connection
+            )
+
+        case ("GET", "/bridge.py"):
+            let body = Data(LocalHTTPBridge.bridgePythonScript.utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    contentType: "text/x-python; charset=utf-8",
+                    body: body,
+                    extraHeaders: ["Content-Disposition": "attachment; filename=\"bridge.py\""]
+                ),
+                on: connection
+            )
+
+        case ("GET", "/events"):
+            let id = ObjectIdentifier(connection)
+            sseConnections[id] = connection
+            sseClientCount = sseConnections.count
+            connection.send(content: LocalHTTPBridge.makeSSEHeader(), completion: .contentProcessed { [weak self] error in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if error != nil {
+                        self.removeSSEConnection(id)
+                        return
+                    }
+                    // Watch for client disconnect
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 64) { [weak self] _, _, isComplete, err in
+                        Task { @MainActor in
+                            if isComplete || err != nil {
+                                self?.removeSSEConnection(id)
+                            }
+                        }
+                    }
+                }
+            })
+
+        case ("POST", "/api/chat"):
+            Task {
+                await handleHTTPChat(body: request.body, on: connection)
+            }
+
+        default:
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    status: "404 Not Found",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"error\":\"not_found\"}".utf8)
+                ),
+                on: connection
+            )
+        }
+    }
+
+    private func handleHTTPChat(body: Data, on connection: NWConnection) async {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let text = (json["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    status: "400 Bad Request",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"error\":\"text is required\"}".utf8)
+                ),
+                on: connection
+            )
+            return
+        }
+        guard !isStandaloneBusy else {
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    status: "409 Conflict",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"error\":\"iPhone is busy\"}".utf8)
+                ),
+                on: connection
+            )
+            return
+        }
+        isStandaloneBusy = true
+        defer { isStandaloneBusy = false }
+        do {
+            transcript = text
+            let system = systemPrompt()
+            let llmResult = try await languageModel.replyWithWebSearch(
+                to: text,
+                system: system,
+                history: history
+            )
+            reply = llmResult.reply
+            lastWebSearchOutcome = llmResult.outcome
+            history = Array((history + [ConversationTurn(user: text, assistant: llmResult.reply)]).suffix(8))
+            await syncLoadedLLMState()
+            broadcastDialogueEvent(transcript: text, reply: llmResult.reply, outcome: llmResult.outcome)
+            let responseBody = Data((latestDialogueEvent?.jsonLine() ?? "{}").utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: responseBody),
+                on: connection
+            )
+        } catch {
+            let errObj = ["error": error.localizedDescription]
+            let errData = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"error\":\"failed\"}".utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    status: "500 Internal Server Error",
+                    contentType: "application/json; charset=utf-8",
+                    body: errData
+                ),
+                on: connection
+            )
+        }
+    }
+
+    private func sendHTTPAndClose(_ data: Data, on connection: NWConnection) {
+        connection.send(content: data, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    private func handleBinaryConnection(_ connection: NWConnection, headerData data: Data) {
+        activeConnection = connection
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self, weak connection] in
             guard let connection else { return }
             guard let self, self.conversation == nil else { return }
             self.finish(connection, status: "通信がタイムアウトしました")
         }
-        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, _, error in
+        let header = data.reduce(0) { ($0 << 8) | Int($1) }
+        if header == 0x2000_0000 {
+            startStreaming(connection)
+            return
+        }
+        let isConversation = (header & 0x8000_0000) != 0
+        let includeText = isConversation && (header & 0x4000_0000) != 0
+        let byteCount = header & 0x3fff_ffff
+        guard byteCount > 0, byteCount <= maximumBytes, byteCount.isMultiple(of: 2) else {
+            finish(connection, status: "音声データの長さが範囲外です")
+            return
+        }
+        connection.receive(minimumIncompleteLength: byteCount, maximumLength: byteCount) {
+            [weak self] audio, _, _, error in
             MainActor.assumeIsolated {
                 guard let self, self.activeConnection === connection else { return }
-                guard error == nil, let data, data.count == 4 else {
-                    self.finish(connection, status: "ヘッダーの受信に失敗しました")
+                guard error == nil, let audio, audio.count == byteCount else {
+                    self.finish(connection, status: "音声データの受信に失敗しました")
                     return
                 }
-                let header = data.reduce(0) { ($0 << 8) | Int($1) }
-                if header == 0x2000_0000 {
-                    self.startStreaming(connection)
+                if isConversation {
+                    self.startConversation(audio, includeText: includeText, connection: connection)
                     return
                 }
-                let isConversation = (header & 0x8000_0000) != 0
-                let includeText = isConversation && (header & 0x4000_0000) != 0
-                let byteCount = header & 0x3fff_ffff
-                guard byteCount > 0, byteCount <= self.maximumBytes, byteCount.isMultiple(of: 2) else {
-                    self.finish(connection, status: "音声データの長さが範囲外です")
-                    return
-                }
-                connection.receive(minimumIncompleteLength: byteCount, maximumLength: byteCount) {
-                    [weak self] audio, _, _, error in
-                    MainActor.assumeIsolated {
-                        guard let self, self.activeConnection === connection else { return }
-                        guard error == nil, let audio, audio.count == byteCount else {
-                            self.finish(connection, status: "音声データの受信に失敗しました")
-                            return
-                        }
-                        if isConversation {
-                            self.startConversation(audio, includeText: includeText, connection: connection)
-                            return
-                        }
 
-                        var response = data
-                        response.append(audio)
-                        connection.send(content: response, completion: .contentProcessed { [weak self] error in
-                            MainActor.assumeIsolated {
-                                self?.finish(connection, status: error == nil ? "\(byteCount) バイトを返送しました" : "返送に失敗しました")
-                            }
-                        })
+                var response = data
+                response.append(audio)
+                connection.send(content: response, completion: .contentProcessed { [weak self] error in
+                    MainActor.assumeIsolated {
+                        self?.finish(connection, status: error == nil ? "\(byteCount) バイトを返送しました" : "返送に失敗しました")
                     }
-                }
+                })
             }
         }
     }
@@ -823,6 +1092,7 @@ final class AudioProbe: ObservableObject {
             }
         }
         history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(8))
+        broadcastDialogueEvent(transcript: text, reply: response, outcome: lastWebSearchOutcome)
         return (text, response, wave)
     }
 
@@ -908,6 +1178,7 @@ final class AudioProbe: ObservableObject {
             lastWebSearchOutcome = llmResult.outcome
             reply = llmResult.reply
             history = Array((priorHistory + [ConversationTurn(user: lastTurn.user, assistant: llmResult.reply)]).suffix(8))
+            broadcastDialogueEvent(transcript: lastTurn.user, reply: llmResult.reply, outcome: llmResult.outcome)
             await syncLoadedLLMState()
             standaloneStatus = "応答を再生中"
             let wave = try await synthesizeTurn(llmResult.reply)
@@ -1067,6 +1338,7 @@ final class AudioProbe: ObservableObject {
                 let event = try JSONEncoder().encode(["transcript": text, "reply": final])
                 try await stream.send(kind: 1, data: event)
                 history = Array((history + [ConversationTurn(user: text, assistant: final)]).suffix(8))
+                broadcastDialogueEvent(transcript: text, reply: final, outcome: outcome)
             }
         }
         try Task.checkCancellation()

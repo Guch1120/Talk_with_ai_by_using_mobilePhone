@@ -931,7 +931,7 @@ private struct ConversationTab: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(probe.isRecording ? .red : .accentColor)
-                    .disabled(probe.isRunning || (probe.isStandaloneBusy && !probe.isRecording))
+                    .disabled(probe.isStandaloneBusy && !probe.isRecording)
 
                     if probe.isStandaloneBusy && !probe.isRecording {
                         Button(role: .destructive) {
@@ -997,7 +997,7 @@ private struct ConversationTab: View {
 
             PipelineControlSection(probe: probe)
 
-            Section("PCとのUSB会話") {
+            Section("PC連携（USB / Wi-Fi ・ JSON API）") {
                 HStack {
                     Circle()
                         .fill(probe.isRunning ? Color.green : Color.secondary.opacity(0.4))
@@ -1005,11 +1005,15 @@ private struct ConversationTab: View {
                     Text(probe.status)
                         .font(.subheadline)
                     Spacer()
+                    if probe.sseClientCount > 0 {
+                        StatusBadge(text: "受信中 \(probe.sseClientCount)", color: .teal)
+                    }
                     ConnectionButton(probe: probe)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
 
+                Toggle("同一Wi-Fiからの接続も許可する", isOn: $probe.allowWiFiAccess)
                 Toggle("PC側でTTSを行う（iPhoneのTTSをロードしない）", isOn: $probe.skipDeviceTTSForUSB)
                     .disabled(probe.isStandaloneBusy)
                 Text("PC側の VOICEVOX 等で発話する場合に ON にすると、iPhone 側の TTS を解放・スキップして LLM 用のメモリを確保できます。")
@@ -1017,7 +1021,7 @@ private struct ConversationTab: View {
                     .foregroundStyle(.secondary)
 
                 if probe.isRunning {
-                    USBConnectionGuideCard(skipDeviceTTS: probe.skipDeviceTTSForUSB)
+                    USBConnectionGuideCard(probe: probe)
                 }
             }
     }
@@ -1642,25 +1646,29 @@ private struct ConnectionTab: View {
 
     var body: some View {
         Form {
-            Section("USB接続（localhost:8765）") {
+            Section("PC連携サーバー（USB / Wi-Fi :8765）") {
                 HStack {
                     Circle()
                         .fill(probe.isRunning ? Color.green : Color.secondary.opacity(0.4))
                         .frame(width: 10, height: 10)
                     LabeledContent("状態", value: probe.status)
                 }
+                if probe.sseClientCount > 0 {
+                    LabeledContent("リアルタイムJSON受信クライアント", value: "\(probe.sseClientCount) 台接続中")
+                }
                 ConnectionButton(probe: probe)
+                Toggle("同一Wi-Fiからの接続も許可する", isOn: $probe.allowWiFiAccess)
                 Toggle("PC側でTTSを行う（iPhoneのTTSをロードしない）", isOn: $probe.skipDeviceTTSForUSB)
                     .disabled(probe.isStandaloneBusy)
-                Text("VOICEVOX 等を PC 側で使う構成向けです。ON にすると iPhone の TTS メモリを節約し、応答テキスト（JSON）のみ PC へ返します。")
+                Text("ON にすると iPhone の TTS を解放して LLM メモリを節約し、会話結果の JSON を HTTP / SSE で PC へ配信します。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 if probe.isRunning {
-                    USBConnectionGuideCard(skipDeviceTTS: probe.skipDeviceTTSForUSB)
+                    USBConnectionGuideCard(probe: probe)
                 } else {
-                    DisclosureGroup("PC側で行う手順を確認", isExpanded: $showPCGuide) {
-                        USBConnectionGuideCard(skipDeviceTTS: probe.skipDeviceTTSForUSB)
+                    DisclosureGroup("PC側で行う手順・共有メニューを確認", isExpanded: $showPCGuide) {
+                        USBConnectionGuideCard(probe: probe)
                     }
                     .font(.caption.weight(.medium))
                 }
@@ -1814,15 +1822,22 @@ private struct PipelineControlSection: View {
 // MARK: - Shared Controls
 
 private struct USBConnectionGuideCard: View {
-    let skipDeviceTTS: Bool
+    @ObservedObject var probe: AudioProbe
     @State private var copiedCommand: String?
+
+    private var primaryBaseURL: String {
+        if probe.allowWiFiAccess, let ip = probe.wifiIPAddress, !ip.isEmpty {
+            return "http://\(ip):8765"
+        }
+        return "http://127.0.0.1:8765"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "desktopcomputer")
                     .foregroundStyle(Color.accentColor)
-                Text("PC側で行う手順（USB接続ガイド）")
+                Text("PC連携ガイド（アプリ単体完結・リポジトリ不要）")
                     .font(.caption.weight(.bold))
                 Spacer()
                 if copiedCommand != nil {
@@ -1830,34 +1845,77 @@ private struct USBConnectionGuideCard: View {
                 }
             }
 
+            if probe.allowWiFiAccess, let ip = probe.wifiIPAddress, !ip.isEmpty {
+                stepRow(
+                    number: "Wi-Fi",
+                    title: "同一Wi-FiのPCブラウザから開く（USB不要）",
+                    command: "http://\(ip):8765"
+                )
+            }
+
             stepRow(
-                number: "1",
-                title: "USBケーブルでPCと接続し、ポート転送を起動",
+                number: "USB",
+                title: "USBケーブル接続時はPC側でポート転送を起動 → http://127.0.0.1:8765",
                 command: "iproxy 8765 8765"
             )
 
             stepRow(
-                number: "2",
-                title: "PC側（Docker）で会話スクリプトを起動（標準で毎ターンJSON出力）",
-                command: "python3 pc/continuous_conversation.py"
+                number: "JSON",
+                title: "リアルタイムJSON受信（SSE・VOICEVOXやROS 2連携向け）",
+                command: "curl -N \(primaryBaseURL)/events"
             )
 
             stepRow(
-                number: "3",
-                title: "JSONファイルへ保存したい場合（毎ターン最新を上書き）",
-                command: "python3 pc/continuous_conversation.py --json-file latest_reply.json"
+                number: "最新",
+                title: "直近ターンのJSONを取得（履歴は /history.json）",
+                command: "curl \(primaryBaseURL)/latest.json"
             )
 
             stepRow(
-                number: "4",
-                title: "ROS 2 トピック（talk_with_ai/reply）へ流す場合",
-                command: "python3 pc/continuous_conversation.py | python3 pc/ros/publish.py"
+                number: "PC用",
+                title: "内蔵PythonブリッジをiPhoneから直接取得（ファイル保存・VOICEVOX対応）",
+                command: "curl -O \(primaryBaseURL)/bridge.py && python3 bridge.py --url \(primaryBaseURL) --json-file latest_reply.json"
             )
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("AirDrop / ファイル共有で直接渡す")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    if let bridgeURL = LocalHTTPBridge.writeShareFile(
+                        named: "bridge.py",
+                        content: LocalHTTPBridge.bridgePythonScript
+                    ) {
+                        ShareLink(item: bridgeURL) {
+                            Label("bridge.py を共有", systemImage: "square.and.arrow.up")
+                                .font(.caption2.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if let historyURL = LocalHTTPBridge.writeShareFile(
+                        named: "talkwithai_history.json",
+                        content: LocalHTTPBridge.exportHistoryJSON(probe.history)
+                    ) {
+                        ShareLink(item: historyURL) {
+                            Label("会話JSONを書き出す", systemImage: "doc.text")
+                                .font(.caption2.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
 
             Text(
-                skipDeviceTTS
-                    ? "PC側TTSモード ON：iPhoneはWAVを送らず {\"transcript\": ..., \"reply\": ...} のJSONのみPCへ返します。PC側のVOICEVOX等で読み上げてください。"
-                    : "出力形式：標準出力(stdout)へ {\"transcript\": ..., \"reply\": ...} が1ターン1行で出力されます（ログはstderr）。"
+                probe.skipDeviceTTSForUSB
+                    ? "PC側TTSモード ON：iPhoneで話すか POST /api/chat へ送ると、TTSをスキップして JSON イベントのみ即座に配信します。"
+                    : "iPhone単体で話した会話も、サーバー開始中ならリアルタイムで /events・/latest.json へ配信されます。"
             )
             .font(.caption2)
             .foregroundStyle(.secondary)
@@ -1869,7 +1927,7 @@ private struct USBConnectionGuideCard: View {
 
     private func stepRow(number: String, title: String, command: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("\(number). \(title)")
+            Text("[\(number)] \(title)")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.primary)
             HStack(spacing: 6) {
