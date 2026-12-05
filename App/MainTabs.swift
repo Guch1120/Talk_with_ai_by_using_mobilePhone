@@ -362,12 +362,174 @@ struct LLMInferenceSettingsContent: View {
     }
 }
 
+struct WebSearchSettingsContent: View {
+    var detectedDialect: ToolCallDialect?
+    @AppStorage(WebSearchSettings.modeKey) private var modeRaw = WebSearchMode.auto.rawValue
+    @AppStorage(WebSearchSettings.strategyKey) private var strategyRaw = WebSearchJudgeStrategy.nativeToolFirst.rawValue
+    @AppStorage(WebSearchSettings.maxResultsKey) private var maxResults = WebSearchSettings.defaultMaxResults
+    @State private var showDetails = false
+
+    private var mode: WebSearchMode {
+        WebSearchMode(rawValue: modeRaw) ?? .auto
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Web検索モード", selection: $modeRaw) {
+                ForEach(WebSearchMode.allCases) { item in
+                    Text(item.shortLabel).tag(item.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text(modeDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if mode != .off {
+                if let dialect = detectedDialect {
+                    HStack(spacing: 6) {
+                        Label("検出形式", systemImage: "wrench.and.screwdriver")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        StatusBadge(
+                            text: dialect.displayName,
+                            color: dialect.supportsNativeLazyGrammar ? .teal : .orange
+                        )
+                    }
+                }
+
+                DisclosureGroup("詳細（判定方式・採用件数）", isExpanded: $showDetails) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if mode == .auto {
+                            Picker("検索判定方式", selection: $strategyRaw) {
+                                ForEach(WebSearchJudgeStrategy.allCases) { item in
+                                    Text(item.shortLabel).tag(item.rawValue)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+
+                            Text(
+                                (WebSearchJudgeStrategy(rawValue: strategyRaw) ?? .nativeToolFirst) == .nativeToolFirst
+                                    ? "ロード中モデルのチャットテンプレートから呼び出しタグを動的検出し、Lazy GBNF 制約で安全に Tool Calling します（未対応モデルは自動で GBNF ルーターへ切替）。"
+                                    : "全モデル共通で、本回答前に GBNF 制約付き JSON ルーター（5〜25トークン）で検索要否とクエリを判定します。"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+
+                        Stepper(value: $maxResults, in: 2...8, step: 1) {
+                            HStack {
+                                Text("DuckDuckGo 上位採用件数")
+                                    .font(.subheadline)
+                                Spacer()
+                                Text("\(maxResults) 件")
+                                    .font(.subheadline.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("多いほど情報量が増えますがコンテキストを消費します。4GB 端末では 2〜4 件がおすすめです。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .font(.caption.weight(.medium))
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var modeDescription: String {
+        switch mode {
+        case .off:
+            return "完全オフラインで回答します（DuckDuckGo への通信は行いません）。"
+        case .auto:
+            return "最新情報・天気・ニュース等が必要と判断したときだけ DuckDuckGo（APIキー不要）で検索して回答します。"
+        case .always:
+            return "毎回 DuckDuckGo で検索してから回答します（連続実行時はクールダウン保護あり）。"
+        }
+    }
+}
+
+struct WebSearchOutcomeCard: View {
+    let outcome: WebSearchOutcome
+    var isBusy: Bool = false
+    var onRetry: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: outcome.didSearch ? "globe" : (outcome.cooldownRemainingSeconds != nil ? "clock.badge.exclamationmark" : "sparkles"))
+                    .font(.caption)
+                    .foregroundStyle(outcome.didSearch ? .teal : (outcome.cooldownRemainingSeconds != nil ? .orange : .secondary))
+                Text(outcome.didSearch ? "Web検索を使用" : (outcome.cooldownRemainingSeconds != nil ? "検索クールダウン中" : "検索不要と判断"))
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                StatusBadge(text: outcome.strategyLabel, color: outcome.didSearch ? .teal : .secondary)
+            }
+
+            if let query = outcome.query, !query.isEmpty {
+                Label("クエリ: \(query)", systemImage: "magnifyingglass")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            if !outcome.hits.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("採用ソース（上位 \(outcome.hits.count) 件）")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(Array(outcome.hits.enumerated()), id: \.element.id) { index, hit in
+                        Text("\(index + 1). \(hit.title)")
+                            .font(.caption2)
+                            .foregroundStyle(.primary.opacity(0.85))
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            if let notice = outcome.fallbackNotice, !notice.isEmpty {
+                Label(notice, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+
+            if outcome.canRetrySearch, let onRetry {
+                Button(action: onRetry) {
+                    Label(
+                        outcome.cooldownRemainingSeconds.map { "クールダウン後に再検索して再回答（目安 \($0)秒）" }
+                            ?? "もう一度 Web 検索して再回答",
+                        systemImage: "arrow.clockwise"
+                    )
+                    .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(.orange)
+                .disabled(isBusy)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 private struct LLMInferenceSettingsSection: View {
     var body: some View {
         Section {
             LLMInferenceSettingsContent(includeThinkingToggle: true)
         } header: {
             Text("LLM推論・品質設定（再ロード不要）")
+        }
+
+        Section {
+            WebSearchSettingsContent(detectedDialect: nil)
+        } header: {
+            Text("Web検索ツール（DuckDuckGo・APIキー不要）")
         }
     }
 }
@@ -780,6 +942,16 @@ private struct ConversationTab: View {
                     }
                     if !probe.reply.isEmpty, probe.history.last?.assistant != probe.reply {
                         chatBubble(role: "AI", text: probe.reply, isUser: false)
+                    }
+
+                    if let outcome = probe.lastWebSearchOutcome {
+                        WebSearchOutcomeCard(
+                            outcome: outcome,
+                            isBusy: probe.isStandaloneBusy || probe.isRunning,
+                            onRetry: {
+                                Task { await probe.retryLastTurnWithWebSearch() }
+                            }
+                        )
                     }
 
                     Button(role: .destructive) {
@@ -1593,6 +1765,11 @@ private struct PipelineControlSection: View {
             }
             .font(.caption.weight(.medium))
             .disabled(probe.isStandaloneBusy)
+        }
+
+        Section("Web検索ツール（DuckDuckGo・APIキー不要）") {
+            WebSearchSettingsContent(detectedDialect: probe.loadedToolDialect)
+                .disabled(probe.isStandaloneBusy)
         }
     }
 }

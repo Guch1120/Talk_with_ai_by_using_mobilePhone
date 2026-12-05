@@ -13,6 +13,7 @@ struct ComponentBenchmarkView: View {
         let user: String
         let assistant: String
         let elapsedMs: Double
+        let webSearchOutcome: WebSearchOutcome?
     }
 
     @ObservedObject var probe: AudioProbe
@@ -34,6 +35,7 @@ struct ComponentBenchmarkView: View {
     @State private var llmContinueConversation = true
     @State private var showLLMSettings = false
     @State private var isRunningLLM = false
+    @State private var llmRunStatus = "LLMが応答を生成中..."
     @State private var isRecordingDirectAudio = false
     @State private var llmTurns: [LLMBenchmarkTurn] = []
     @State private var llmError: String?
@@ -47,9 +49,10 @@ struct ComponentBenchmarkView: View {
     @State private var ttsError: String?
 
     private let quickLLMPrompts: [(label: String, prompt: String)] = [
+        ("今日の天気", "今日の東京の天気を教えて。"),
+        ("最新ニュース", "今日の主要な日本のニュースを1つ教えて。"),
         ("しりとり", "しりとりをしよう！私から言うね。「りんご」"),
         ("自己紹介", "ロボットの会話AIとして、日本語で2文以内で自己紹介して。"),
-        ("英単語テスト", "iPhoneで動くGemma 4とWhisperの利点を短く教えて。"),
         ("計算・論理", "りんごが3個、みかんが5個あります。りんごを1個食べたら果物は全部で何個？")
     ]
 
@@ -279,6 +282,11 @@ struct ComponentBenchmarkView: View {
             .font(.subheadline.weight(.medium))
         }
 
+        Section("Web検索ツール（DuckDuckGo・APIキー不要）") {
+            WebSearchSettingsContent(detectedDialect: probe.loadedToolDialect)
+                .disabled(isAnyBusy)
+        }
+
         if !llmTurns.isEmpty {
             Section {
                 ForEach(llmTurns) { turn in
@@ -310,6 +318,16 @@ struct ComponentBenchmarkView: View {
                             Text(turn.assistant)
                                 .font(.body)
                                 .textSelection(.enabled)
+
+                            if let outcome = turn.webSearchOutcome {
+                                WebSearchOutcomeCard(
+                                    outcome: outcome,
+                                    isBusy: isAnyBusy,
+                                    onRetry: {
+                                        Task { await retryTurnWithSearch(turn) }
+                                    }
+                                )
+                            }
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -393,7 +411,7 @@ struct ComponentBenchmarkView: View {
             if isRunningLLM {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("LLMが応答を生成中...")
+                    Text(llmRunStatus)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -526,6 +544,7 @@ struct ComponentBenchmarkView: View {
         isInputFocused = false
         llmPrompt = ""
         llmError = nil
+        llmRunStatus = "LLMが応答を生成中..."
         isRunningLLM = true
         defer { isRunningLLM = false }
         let contextHistory: [ConversationTurn] = llmContinueConversation
@@ -535,14 +554,62 @@ struct ComponentBenchmarkView: View {
             let result = try await probe.runLLMBenchmark(
                 prompt: sentText,
                 includeSystemPrompt: llmIncludeSystemPrompt,
-                history: contextHistory
+                history: contextHistory,
+                onStatus: { message in
+                    Task { @MainActor in llmRunStatus = message }
+                }
             )
             if !llmContinueConversation {
                 llmTurns.removeAll()
             }
-            llmTurns.append(LLMBenchmarkTurn(user: sentText, assistant: result.reply, elapsedMs: result.elapsedMs))
+            llmTurns.append(
+                LLMBenchmarkTurn(
+                    user: sentText,
+                    assistant: result.reply,
+                    elapsedMs: result.elapsedMs,
+                    webSearchOutcome: result.webSearchOutcome
+                )
+            )
         } catch {
             llmPrompt = sentText
+            llmError = error.localizedDescription
+        }
+    }
+
+    private func retryTurnWithSearch(_ turn: LLMBenchmarkTurn) async {
+        guard !isAnyBusy else { return }
+        llmError = nil
+        llmRunStatus = "DuckDuckGo で再検索中..."
+        isRunningLLM = true
+        defer { isRunningLLM = false }
+        let turnIndex = llmTurns.firstIndex(where: { $0.id == turn.id })
+        let priorTurns = turnIndex.map { Array(llmTurns.prefix($0)) } ?? []
+        let contextHistory: [ConversationTurn] = llmContinueConversation
+            ? priorTurns.suffix(6).map { ConversationTurn(user: $0.user, assistant: $0.assistant) }
+            : []
+        do {
+            let result = try await probe.runLLMBenchmark(
+                prompt: turn.user,
+                includeSystemPrompt: llmIncludeSystemPrompt,
+                history: contextHistory,
+                forceSearch: true,
+                overrideQuery: turn.webSearchOutcome?.query,
+                onStatus: { message in
+                    Task { @MainActor in llmRunStatus = message }
+                }
+            )
+            let updated = LLMBenchmarkTurn(
+                user: turn.user,
+                assistant: result.reply,
+                elapsedMs: result.elapsedMs,
+                webSearchOutcome: result.webSearchOutcome
+            )
+            if let idx = turnIndex, idx < llmTurns.count {
+                llmTurns[idx] = updated
+            } else {
+                llmTurns.append(updated)
+            }
+        } catch {
             llmError = error.localizedDescription
         }
     }
@@ -551,6 +618,7 @@ struct ComponentBenchmarkView: View {
         llmError = nil
         if isRecordingDirectAudio {
             isRecordingDirectAudio = false
+            llmRunStatus = "LLMが音声から応答を生成中..."
             isRunningLLM = true
             defer { isRunningLLM = false }
             let contextHistory: [ConversationTurn] = llmContinueConversation
@@ -564,7 +632,14 @@ struct ComponentBenchmarkView: View {
                     llmTurns.removeAll()
                 }
                 let userLabel = String(format: "（直接音声入力・%.1f秒）", seconds)
-                llmTurns.append(LLMBenchmarkTurn(user: userLabel, assistant: result.reply, elapsedMs: result.elapsedMs))
+                llmTurns.append(
+                    LLMBenchmarkTurn(
+                        user: userLabel,
+                        assistant: result.reply,
+                        elapsedMs: result.elapsedMs,
+                        webSearchOutcome: nil
+                    )
+                )
             } catch {
                 llmError = error.localizedDescription
             }

@@ -58,6 +58,7 @@ struct LLMLoadResult: Sendable {
     let requestedContextSize: Int
     let contextDowngraded: Bool
     let projectorSkipped: Bool
+    let toolDialect: ToolCallDialect
 }
 
 struct ConversationTurn: Identifiable, Sendable, Equatable {
@@ -266,8 +267,14 @@ actor LocalLanguageModel {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    func loadedState() -> (modelID: String?, architecture: String?, supportsAudio: Bool, contextSize: Int?) {
-        (loadedID, session?.architecture, session?.supportsAudio ?? false, session?.contextSize)
+    func loadedState() -> (
+        modelID: String?,
+        architecture: String?,
+        supportsAudio: Bool,
+        contextSize: Int?,
+        toolDialect: ToolCallDialect?
+    ) {
+        (loadedID, session?.architecture, session?.supportsAudio ?? false, session?.contextSize, session?.toolDialect)
     }
 
     func install(_ source: URL, name: String? = nil, move: Bool = false) throws -> InstalledLLM {
@@ -328,7 +335,8 @@ actor LocalLanguageModel {
                 contextSize: session.contextSize,
                 requestedContextSize: session.requestedContextSize,
                 contextDowngraded: session.contextDowngraded,
-                projectorSkipped: session.projectorSkipped
+                projectorSkipped: session.projectorSkipped,
+                toolDialect: session.toolDialect
             )
         }
         session = nil
@@ -345,7 +353,8 @@ actor LocalLanguageModel {
             contextSize: loaded.contextSize,
             requestedContextSize: loaded.requestedContextSize,
             contextDowngraded: loaded.contextDowngraded,
-            projectorSkipped: loaded.projectorSkipped
+            projectorSkipped: loaded.projectorSkipped,
+            toolDialect: loaded.toolDialect
         )
     }
 
@@ -372,8 +381,246 @@ actor LocalLanguageModel {
 
     func reply(to text: String, system: String, history: [ConversationTurn],
                onPhrase: (@Sendable (String) -> Void)? = nil) async throws -> String {
+        let result = try await replyWithWebSearch(
+            to: text,
+            system: system,
+            history: history,
+            onPhrase: onPhrase
+        )
+        return result.reply
+    }
+
+    func replyWithWebSearch(
+        to text: String,
+        system: String,
+        history: [ConversationTurn],
+        forceSearch: Bool = false,
+        overrideQuery: String? = nil,
+        onStatus: (@Sendable (String) -> Void)? = nil,
+        onPhrase: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (reply: String, outcome: WebSearchOutcome?) {
         let runtime = try await ensureSession()
-        return try runtime.generate(system: system, user: text, history: history, onPhrase: onPhrase)
+        let searchSettings = WebSearchSettings.load()
+        let effectiveMode: WebSearchMode = forceSearch ? .always : searchSettings.mode
+
+        if effectiveMode == .off {
+            let reply = try runtime.generate(system: system, user: text, history: history, onPhrase: onPhrase)
+            return (reply, nil)
+        }
+
+        let currentDateText = ToolCallDialect.formattedCurrentDate()
+        let datedSystem = "\(system)\n現在日時: \(currentDateText)"
+
+        // 1. Always-search or explicit retry path
+        if effectiveMode == .always {
+            let query: String
+            if let overrideQuery, !overrideQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                query = overrideQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                onStatus?("検索クエリを作成中...")
+                let decision = try? runtime.decideSearchWithRouter(
+                    user: text,
+                    history: history,
+                    currentDate: currentDateText,
+                    forceQuery: true
+                )
+                query = decision?.query ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return try await executeSearchAndAnswer(
+                runtime: runtime,
+                text: text,
+                baseSystem: datedSystem,
+                history: history,
+                query: query,
+                mode: effectiveMode,
+                strategyLabel: forceSearch ? "手動再検索 (DuckDuckGo)" : "常に検索 (DuckDuckGo)",
+                maxResults: searchSettings.maxResults,
+                onStatus: onStatus,
+                onPhrase: onPhrase
+            )
+        }
+
+        // 2. Auto mode: Native Tool Calling with Lazy GBNF when supported and preferred
+        if searchSettings.strategy == .nativeToolFirst,
+           runtime.toolDialect.supportsNativeLazyGrammar,
+           let lazyGrammar = runtime.toolDialect.lazyGrammar,
+           let triggerPattern = runtime.toolDialect.triggerPattern {
+            let toolSystem = "\(system)\n\n\(runtime.toolDialect.toolSystemInstruction(currentDateText: currentDateText))"
+            let firstOutput = try runtime.generate(
+                system: toolSystem,
+                user: text,
+                history: history,
+                grammar: .lazy(
+                    grammar: lazyGrammar,
+                    triggerPattern: triggerPattern,
+                    triggerLiteral: runtime.toolDialect.triggerLiteral
+                ),
+                includeSpecialTokens: true,
+                onPhrase: nil
+            )
+            if let query = runtime.toolDialect.extractQuery(from: firstOutput) {
+                return try await executeSearchAndAnswer(
+                    runtime: runtime,
+                    text: text,
+                    baseSystem: datedSystem,
+                    history: history,
+                    query: query,
+                    mode: .auto,
+                    strategyLabel: runtime.toolDialect.displayName,
+                    maxResults: searchSettings.maxResults,
+                    onStatus: onStatus,
+                    onPhrase: onPhrase
+                )
+            }
+            // No tool call emitted — use the first output directly!
+            let cleaned = Self.stripControlTokens(firstOutput)
+            if let onPhrase, !cleaned.isEmpty {
+                onPhrase(cleaned)
+            }
+            let outcome = WebSearchOutcome(
+                mode: .auto,
+                strategyLabel: runtime.toolDialect.displayName,
+                didSearch: false,
+                query: nil,
+                hits: [],
+                cooldownRemainingSeconds: nil,
+                fallbackNotice: nil
+            )
+            return (cleaned, outcome)
+        }
+
+        // 3. Auto mode fallback or explicit GBNF Router strategy
+        onStatus?("検索の必要性を判定中...")
+        let decision = try runtime.decideSearchWithRouter(
+            user: text,
+            history: history,
+            currentDate: currentDateText,
+            forceQuery: false
+        )
+        let routerLabel = runtime.toolDialect == .gbnfRouterOnly
+            ? "GBNF 事前ルーター（自動フォールバック）"
+            : "GBNF 事前ルーター"
+        if decision.shouldSearch, let query = decision.query {
+            return try await executeSearchAndAnswer(
+                runtime: runtime,
+                text: text,
+                baseSystem: datedSystem,
+                history: history,
+                query: query,
+                mode: .auto,
+                strategyLabel: routerLabel,
+                maxResults: searchSettings.maxResults,
+                onStatus: onStatus,
+                onPhrase: onPhrase
+            )
+        }
+
+        onStatus?("応答を生成中")
+        let reply = try runtime.generate(system: datedSystem, user: text, history: history, onPhrase: onPhrase)
+        let outcome = WebSearchOutcome(
+            mode: .auto,
+            strategyLabel: routerLabel,
+            didSearch: false,
+            query: nil,
+            hits: [],
+            cooldownRemainingSeconds: nil,
+            fallbackNotice: nil
+        )
+        return (reply, outcome)
+    }
+
+    private func executeSearchAndAnswer(
+        runtime: GGUFSession,
+        text: String,
+        baseSystem: String,
+        history: [ConversationTurn],
+        query: String,
+        mode: WebSearchMode,
+        strategyLabel: String,
+        maxResults: Int,
+        onStatus: (@Sendable (String) -> Void)?,
+        onPhrase: (@Sendable (String) -> Void)?
+    ) async throws -> (reply: String, outcome: WebSearchOutcome) {
+        onStatus?("DuckDuckGo で検索中: \(query)")
+        let searchResult = await DuckDuckGoSearchClient.shared.search(query: query, maxResults: maxResults)
+        try Task.checkCancellation()
+
+        switch searchResult {
+        case .success(let hits) where !hits.isEmpty:
+            onStatus?("検索結果をもとに応答を生成中...")
+            let contextBlock = DuckDuckGoSearchClient.formatContextBlock(query: query, hits: hits)
+            let enrichedSystem = "\(baseSystem)\n\n\(contextBlock)"
+            let reply = try runtime.generate(
+                system: enrichedSystem,
+                user: text,
+                history: history,
+                onPhrase: onPhrase
+            )
+            let outcome = WebSearchOutcome(
+                mode: mode,
+                strategyLabel: strategyLabel,
+                didSearch: true,
+                query: query,
+                hits: hits,
+                cooldownRemainingSeconds: nil,
+                fallbackNotice: nil
+            )
+            return (reply, outcome)
+
+        case .success:
+            onStatus?("検索結果なし・モデルの知識で応答中...")
+            let reply = try runtime.generate(system: baseSystem, user: text, history: history, onPhrase: onPhrase)
+            let outcome = WebSearchOutcome(
+                mode: mode,
+                strategyLabel: strategyLabel,
+                didSearch: true,
+                query: query,
+                hits: [],
+                cooldownRemainingSeconds: nil,
+                fallbackNotice: "「\(query)」の検索結果が見つからなかったため、モデルの知識のみで回答しました。"
+            )
+            return (reply, outcome)
+
+        case .cooldown(let remainingSeconds, let reason):
+            onStatus?("クールダウン中（あと\(remainingSeconds)秒）・モデルの知識で応答中...")
+            let reply = try runtime.generate(system: baseSystem, user: text, history: history, onPhrase: onPhrase)
+            let outcome = WebSearchOutcome(
+                mode: mode,
+                strategyLabel: strategyLabel,
+                didSearch: false,
+                query: query,
+                hits: [],
+                cooldownRemainingSeconds: remainingSeconds,
+                fallbackNotice: "\(reason) 今回はモデルの知識のみで回答しました。クールダウン後に再検索できます。"
+            )
+            return (reply, outcome)
+
+        case .failed(let reason):
+            onStatus?("検索失敗・モデルの知識で応答中...")
+            let reply = try runtime.generate(system: baseSystem, user: text, history: history, onPhrase: onPhrase)
+            let outcome = WebSearchOutcome(
+                mode: mode,
+                strategyLabel: strategyLabel,
+                didSearch: false,
+                query: query,
+                hits: [],
+                cooldownRemainingSeconds: nil,
+                fallbackNotice: "\(reason) 今回はモデルの知識のみで回答しました。"
+            )
+            return (reply, outcome)
+        }
+    }
+
+    private static func stripControlTokens(_ text: String) -> String {
+        var cleaned = text
+        let tokens = [
+            "<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<turn|>",
+            "<|endoftext|>", "</s>", "<tool_call>", "</tool_call>"
+        ]
+        for token in tokens {
+            cleaned = cleaned.replacingOccurrences(of: token, with: "")
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func replyToAudio(_ pcm16k: Data, system: String, history: [ConversationTurn],
@@ -415,6 +662,7 @@ private final class GGUFSession: @unchecked Sendable {
     private let usesGemma4Template: Bool
     private var cachedTokens: [llama_token] = []
     let architecture: String?
+    let toolDialect: ToolCallDialect
     let projectorPath: String?
     let requestedProjectorPath: String?
     let projectorSkipped: Bool
@@ -422,6 +670,11 @@ private final class GGUFSession: @unchecked Sendable {
     let contextSize: Int
     var contextDowngraded: Bool { contextSize < requestedContextSize }
     var supportsAudio: Bool { multimodal.map { mtmd_support_audio($0) } ?? false }
+
+    enum GrammarConstraint {
+        case strict(grammar: String)
+        case lazy(grammar: String, triggerPattern: String, triggerLiteral: String?)
+    }
 
     private let batchSize: Int32 = 512
 
@@ -540,9 +793,12 @@ private final class GGUFSession: @unchecked Sendable {
         self.projectorSkipped = skippedProjector
         self.requestedContextSize = clampedRequested
         self.contextSize = resolvedContextSize
-        self.chatTemplate = llama_model_chat_template(model, nil).map { String(cString: $0) }
-        self.architecture = Self.metadata(model, "general.architecture")
-        self.usesGemma4Template = self.architecture == "gemma4"
+        let detectedTemplate = llama_model_chat_template(model, nil).map { String(cString: $0) }
+        let detectedArchitecture = Self.metadata(model, "general.architecture")
+        self.chatTemplate = detectedTemplate
+        self.architecture = detectedArchitecture
+        self.toolDialect = ToolCallDialect.detect(chatTemplate: detectedTemplate, architecture: detectedArchitecture)
+        self.usesGemma4Template = detectedArchitecture == "gemma4"
     }
 
     deinit {
@@ -611,10 +867,58 @@ private final class GGUFSession: @unchecked Sendable {
         return String(bytes: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, encoding: .utf8)
     }
 
-    func generate(system: String, user: String, history: [ConversationTurn],
-                  onPhrase: (@Sendable (String) -> Void)?) throws -> String {
+    func decideSearchWithRouter(
+        user: String,
+        history: [ConversationTurn],
+        currentDate: String,
+        forceQuery: Bool
+    ) throws -> (shouldSearch: Bool, query: String?) {
+        let routerSystem: String
+        if forceQuery {
+            routerSystem = """
+            現在日時: \(currentDate)
+            ユーザーの発言をDuckDuckGoで調べるための最適な日本語検索クエリを1つだけ作ってください。
+            必ずJSONのみで {"search":true,"query":"検索キーワード"} の形式で出力してください。
+            """
+        } else {
+            routerSystem = """
+            現在日時: \(currentDate)
+            ユーザーの発言に答えるために最新のインターネット検索（天気・ニュース・最新情報・知らない固有名詞など）が必要か判定してください。
+            雑談・挨拶・しりとり・一般常識・計算は検索不要です。
+            不要なら {"search":false}、必要なら {"search":true,"query":"簡潔な検索語"} のJSONのみを出力してください。
+            """
+        }
+        let recentHistory = Array(history.suffix(3))
+        let raw = try generate(
+            system: routerSystem,
+            user: user,
+            history: recentHistory,
+            grammar: .strict(grammar: ToolCallDialect.routerGrammar),
+            maxTokensOverride: 48,
+            temperatureOverride: 0.0,
+            forceDisableThinking: true,
+            cacheResult: false,
+            onPhrase: nil
+        )
+        return ToolCallDialect.parseRouterDecision(from: raw)
+    }
+
+    func generate(
+        system: String,
+        user: String,
+        history: [ConversationTurn],
+        grammar: GrammarConstraint? = nil,
+        maxTokensOverride: Int? = nil,
+        temperatureOverride: Double? = nil,
+        forceDisableThinking: Bool = false,
+        includeSpecialTokens: Bool = false,
+        cacheResult: Bool = true,
+        onPhrase: (@Sendable (String) -> Void)?
+    ) throws -> String {
         let settings = LLMGenerationSettings.load()
-        let generationLimit = min(contextSize - 256, settings.effectiveGenerationLimit)
+        let effectiveThinking = forceDisableThinking ? false : settings.thinkingEnabled
+        let rawLimit = maxTokensOverride ?? settings.effectiveGenerationLimit
+        let generationLimit = min(contextSize - 256, max(16, rawLimit))
         let budget = contextSize - generationLimit
         var tokens = [llama_token](repeating: 0, count: budget)
         var promptCount: Int32 = 0
@@ -623,7 +927,7 @@ private final class GGUFSession: @unchecked Sendable {
                 system: system,
                 user: user,
                 history: history.dropFirst(dropped),
-                thinkingEnabled: settings.thinkingEnabled
+                thinkingEnabled: effectiveThinking
             )
             promptCount = llama_tokenize(vocabulary, prompt, Int32(prompt.utf8.count), &tokens, Int32(budget), true, true)
             if promptCount > 0 { break }
@@ -651,9 +955,12 @@ private final class GGUFSession: @unchecked Sendable {
         return try sampleResponse(
             from: nextPosition,
             promptTokens: promptTokens,
-            cacheResult: true,
+            cacheResult: cacheResult,
             settings: settings,
             generationLimit: generationLimit,
+            grammar: grammar,
+            temperatureOverride: temperatureOverride,
+            includeSpecialTokens: includeSpecialTokens,
             onPhrase: onPhrase
         )
     }
@@ -753,18 +1060,77 @@ private final class GGUFSession: @unchecked Sendable {
         )
     }
 
-    private func makeSampler(settings: LLMGenerationSettings) -> UnsafeMutablePointer<llama_sampler>? {
+    private func makeGrammarSampler(_ constraint: GrammarConstraint) -> UnsafeMutablePointer<llama_sampler>? {
+        switch constraint {
+        case .strict(let grammar):
+            return grammar.withCString { gPtr in
+                "root".withCString { rPtr in
+                    llama_sampler_init_grammar(vocabulary, gPtr, rPtr)
+                }
+            }
+        case .lazy(let grammar, let triggerPattern, let triggerLiteral):
+            var triggerTokens: [llama_token] = []
+            if let literal = triggerLiteral, !literal.isEmpty {
+                var tokBuf = [llama_token](repeating: 0, count: 4)
+                let count = llama_tokenize(vocabulary, literal, Int32(literal.utf8.count), &tokBuf, 4, false, true)
+                if count == 1 {
+                    triggerTokens.append(tokBuf[0])
+                }
+            }
+            let patternCStr = strdup(triggerPattern)
+            defer { if let patternCStr { free(patternCStr) } }
+            var patterns: [UnsafePointer<CChar>?] = [patternCStr.map { UnsafePointer($0) }]
+            return grammar.withCString { gPtr in
+                "root".withCString { rPtr in
+                    patterns.withUnsafeMutableBufferPointer { patternBuf in
+                        if triggerTokens.isEmpty {
+                            return llama_sampler_init_grammar_lazy_patterns(
+                                vocabulary,
+                                gPtr,
+                                rPtr,
+                                patternBuf.baseAddress,
+                                patternBuf.count,
+                                nil,
+                                0
+                            )
+                        }
+                        return triggerTokens.withUnsafeBufferPointer { tokBuf in
+                            llama_sampler_init_grammar_lazy_patterns(
+                                vocabulary,
+                                gPtr,
+                                rPtr,
+                                patternBuf.baseAddress,
+                                patternBuf.count,
+                                tokBuf.baseAddress,
+                                tokBuf.count
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func makeSampler(
+        settings: LLMGenerationSettings,
+        grammar: GrammarConstraint? = nil,
+        temperatureOverride: Double? = nil
+    ) -> UnsafeMutablePointer<llama_sampler>? {
         let chainParams = llama_sampler_chain_default_params()
         guard let chain = llama_sampler_chain_init(chainParams) else { return nil }
+        let effectiveTemp = temperatureOverride ?? settings.temperature
 
-        if settings.repeatPenalty > 1.001 {
+        if settings.repeatPenalty > 1.001 && temperatureOverride == nil {
             let vocabSize = llama_vocab_n_tokens(vocabulary)
             if let penalty = llama_sampler_init_penalties(vocabSize, 64, Float(settings.repeatPenalty), 0.0, 0.0) {
                 llama_sampler_chain_add(chain, penalty)
             }
         }
 
-        if settings.temperature <= 0.001 {
+        if effectiveTemp <= 0.001 {
+            if let grammar, let grammarSampler = makeGrammarSampler(grammar) {
+                llama_sampler_chain_add(chain, grammarSampler)
+            }
             if let greedy = llama_sampler_init_greedy() {
                 llama_sampler_chain_add(chain, greedy)
             }
@@ -780,8 +1146,11 @@ private final class GGUFSession: @unchecked Sendable {
         if settings.minP > 0.001, let minP = llama_sampler_init_min_p(Float(settings.minP), 1) {
             llama_sampler_chain_add(chain, minP)
         }
-        if let temp = llama_sampler_init_temp(Float(settings.temperature)) {
+        if let temp = llama_sampler_init_temp(Float(effectiveTemp)) {
             llama_sampler_chain_add(chain, temp)
+        }
+        if let grammar, let grammarSampler = makeGrammarSampler(grammar) {
+            llama_sampler_chain_add(chain, grammarSampler)
         }
         if let dist = llama_sampler_init_dist(UInt32.random(in: 0..<UInt32.max)) {
             llama_sampler_chain_add(chain, dist)
@@ -795,9 +1164,16 @@ private final class GGUFSession: @unchecked Sendable {
         cacheResult: Bool,
         settings: LLMGenerationSettings,
         generationLimit: Int,
+        grammar: GrammarConstraint? = nil,
+        temperatureOverride: Double? = nil,
+        includeSpecialTokens: Bool = false,
         onPhrase: (@Sendable (String) -> Void)?
     ) throws -> String {
-        guard let sampler = makeSampler(settings: settings) else {
+        guard let sampler = makeSampler(
+            settings: settings,
+            grammar: grammar,
+            temperatureOverride: temperatureOverride
+        ) else {
             cachedTokens.removeAll()
             throw ConversationError.message("LLMのサンプラーを初期化できません")
         }
@@ -816,7 +1192,7 @@ private final class GGUFSession: @unchecked Sendable {
             if llama_vocab_is_eog(vocabulary, token) { break }
             generatedTokens.append(token)
             var piece = [CChar](repeating: 0, count: 256)
-            let count = llama_token_to_piece(vocabulary, token, &piece, 256, 0, false)
+            let count = llama_token_to_piece(vocabulary, token, &piece, 256, 0, includeSpecialTokens)
             guard count >= 0 else {
                 cachedTokens.removeAll()
                 throw ConversationError.message("LLMの出力を変換できません")

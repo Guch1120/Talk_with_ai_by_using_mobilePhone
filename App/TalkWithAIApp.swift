@@ -92,6 +92,8 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var loadedArchitecture: String?
     @Published private(set) var loadedLLMSupportsAudio = false
     @Published private(set) var loadedContextSize: Int?
+    @Published private(set) var loadedToolDialect: ToolCallDialect?
+    @Published private(set) var lastWebSearchOutcome: WebSearchOutcome?
     @Published private(set) var downloadProgress: ModelDownloadProgress?
     @Published private(set) var activeDownloadFile: HubModelFile?
     @Published private(set) var downloadQueue: [HubModelFile] = []
@@ -430,6 +432,7 @@ final class AudioProbe: ObservableObject {
         loadedArchitecture = state.architecture
         loadedLLMSupportsAudio = state.supportsAudio
         loadedContextSize = state.contextSize
+        loadedToolDialect = state.toolDialect
     }
 
     func selectProjector(_ projector: InstalledLLM?) async {
@@ -486,6 +489,7 @@ final class AudioProbe: ObservableObject {
             loadedArchitecture = result.architecture
             loadedLLMSupportsAudio = result.supportsAudio
             loadedContextSize = result.contextSize
+            loadedToolDialect = result.toolDialect
             if !result.supportsAudio && UserDefaults.standard.bool(forKey: "conversation.directAudioInput") {
                 UserDefaults.standard.set(false, forKey: "conversation.directAudioInput")
             }
@@ -518,6 +522,7 @@ final class AudioProbe: ObservableObject {
         await languageModel.unload()
         loadedModelID = nil
         loadedArchitecture = nil
+        loadedToolDialect = nil
         modelStatus = "LLMをメモリから解放しました"
     }
 
@@ -538,6 +543,7 @@ final class AudioProbe: ObservableObject {
         history.removeAll()
         transcript = ""
         reply = ""
+        lastWebSearchOutcome = nil
     }
 
     func authorizeSpeech() async {
@@ -748,12 +754,13 @@ final class AudioProbe: ObservableObject {
         }
     }
 
-    private func generateTurn(_ audio: Data, skipTTS: Bool = false, report: (String) -> Void) async throws
+    private func generateTurn(_ audio: Data, skipTTS: Bool = false, report: @escaping @MainActor (String) -> Void) async throws
         -> (text: String, response: String, wave: Data) {
         let offload = shouldOffloadBetweenStages
         let directAudio = useDirectAudioInput
         transcript = ""
         reply = ""
+        lastWebSearchOutcome = nil
         let system = systemPrompt()
         let text: String
         let response: String
@@ -783,7 +790,16 @@ final class AudioProbe: ObservableObject {
             try Task.checkCancellation()
             transcript = text
             report("応答を生成中")
-            response = try await languageModel.reply(to: text, system: system, history: history)
+            let llmResult = try await languageModel.replyWithWebSearch(
+                to: text,
+                system: system,
+                history: history,
+                onStatus: { message in
+                    Task { @MainActor in report(message) }
+                }
+            )
+            response = llmResult.reply
+            lastWebSearchOutcome = llmResult.outcome
             await syncLoadedLLMState()
             try Task.checkCancellation()
         }
@@ -870,21 +886,64 @@ final class AudioProbe: ObservableObject {
         return (recognized, elapsedMs)
     }
 
+    func retryLastTurnWithWebSearch() async {
+        guard !isStandaloneBusy, !isRunning, let lastTurn = history.last else { return }
+        isStandaloneBusy = true
+        defer { isStandaloneBusy = false }
+        let priorHistory = Array(history.dropLast())
+        let queryOverride = lastWebSearchOutcome?.query
+        let system = systemPrompt()
+        do {
+            standaloneStatus = "Web検索を再実行中..."
+            let llmResult = try await languageModel.replyWithWebSearch(
+                to: lastTurn.user,
+                system: system,
+                history: priorHistory,
+                forceSearch: true,
+                overrideQuery: queryOverride,
+                onStatus: { [weak self] message in
+                    Task { @MainActor in self?.standaloneStatus = message }
+                }
+            )
+            lastWebSearchOutcome = llmResult.outcome
+            reply = llmResult.reply
+            history = Array((priorHistory + [ConversationTurn(user: lastTurn.user, assistant: llmResult.reply)]).suffix(8))
+            await syncLoadedLLMState()
+            standaloneStatus = "応答を再生中"
+            let wave = try await synthesizeTurn(llmResult.reply)
+            try await standaloneAudio.play(wave)
+            standaloneStatus = "待機中"
+        } catch {
+            standaloneStatus = Task.isCancelled ? "停止しました" : error.localizedDescription
+        }
+    }
+
     func runLLMBenchmark(
         prompt: String,
         includeSystemPrompt: Bool,
-        history: [ConversationTurn] = []
-    ) async throws -> (reply: String, elapsedMs: Double) {
+        history: [ConversationTurn] = [],
+        forceSearch: Bool = false,
+        overrideQuery: String? = nil,
+        onStatus: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (reply: String, elapsedMs: Double, webSearchOutcome: WebSearchOutcome?) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ConversationError.message("入力テキストを入力してください")
         }
         let system = includeSystemPrompt ? systemPrompt() : "日本語で短く自然に答えてください。"
         let started = ProcessInfo.processInfo.systemUptime
-        let generated = try await languageModel.reply(to: trimmed, system: system, history: history)
+        let result = try await languageModel.replyWithWebSearch(
+            to: trimmed,
+            system: system,
+            history: history,
+            forceSearch: forceSearch,
+            overrideQuery: overrideQuery,
+            onStatus: onStatus
+        )
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+        lastWebSearchOutcome = result.outcome
         await syncLoadedLLMState()
-        return (generated, elapsedMs)
+        return (result.reply, elapsedMs, result.outcome)
     }
 
     func runLLMDirectAudioBenchmark(
@@ -953,12 +1012,13 @@ final class AudioProbe: ObservableObject {
 
     private enum ReplyPart: Sendable {
         case phrase(String)
-        case finished(String)
+        case finished(String, WebSearchOutcome?)
     }
 
     private func streamReply(_ pcm: Data, stream: StreamingConnection) async throws {
         transcript = ""
         reply = ""
+        lastWebSearchOutcome = nil
         status = "音声を認識中"
         let text = try await recognizeTurn(pcm)
         try Task.checkCancellation()
@@ -970,12 +1030,20 @@ final class AudioProbe: ObservableObject {
         let (segments, output) = AsyncThrowingStream<ReplyPart, Error>.makeStream()
         let generation = Task {
             do {
-                let final = try await languageModel.reply(to: text, system: system, history: context) {
-                    if !skipTTS {
-                        output.yield(.phrase($0))
+                let result = try await languageModel.replyWithWebSearch(
+                    to: text,
+                    system: system,
+                    history: context,
+                    onStatus: { [weak self] message in
+                        Task { @MainActor in self?.status = message }
+                    },
+                    onPhrase: {
+                        if !skipTTS {
+                            output.yield(.phrase($0))
+                        }
                     }
-                }
-                output.yield(.finished(final))
+                )
+                output.yield(.finished(result.reply, result.outcome))
                 output.finish()
             } catch {
                 output.finish(throwing: error)
@@ -992,8 +1060,9 @@ final class AudioProbe: ObservableObject {
                 let audio = try await synthesizeTurn(trimmed)
                 try Task.checkCancellation()
                 try await stream.send(kind: 0, data: audio)
-            case let .finished(final):
+            case let .finished(final, outcome):
                 await syncLoadedLLMState()
+                lastWebSearchOutcome = outcome
                 reply = final
                 let event = try JSONEncoder().encode(["transcript": text, "reply": final])
                 try await stream.send(kind: 1, data: event)
