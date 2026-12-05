@@ -284,6 +284,22 @@ struct WebSearchHit: Identifiable, Sendable, Equatable {
     let title: String
     let url: String
     let snippet: String
+
+    var resolvedURL: URL? {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.hasPrefix("//") ? "https:\(trimmed)" : trimmed
+        guard let parsed = URL(string: normalized),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return parsed
+    }
+
+    var displayHost: String? {
+        resolvedURL?.host?.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
+    }
 }
 
 struct WebSearchOutcome: Sendable, Equatable {

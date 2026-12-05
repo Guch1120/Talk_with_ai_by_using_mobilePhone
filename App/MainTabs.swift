@@ -478,15 +478,38 @@ struct WebSearchOutcomeCard: View {
             }
 
             if !outcome.hits.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("採用ソース（上位 \(outcome.hits.count) 件）")
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("採用ソース（上位 \(outcome.hits.count) 件・タップで開く）")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                     ForEach(Array(outcome.hits.enumerated()), id: \.element.id) { index, hit in
-                        Text("\(index + 1). \(hit.title)")
-                            .font(.caption2)
-                            .foregroundStyle(.primary.opacity(0.85))
-                            .lineLimit(1)
+                        if let url = hit.resolvedURL {
+                            Link(destination: url) {
+                                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                    Text("\(index + 1). \(hit.title)")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Color.accentColor)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    Spacer(minLength: 4)
+                                    if let host = hit.displayHost {
+                                        Text(host)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Image(systemName: "arrow.up.right.square")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Text("\(index + 1). \(hit.title)")
+                                .font(.caption2)
+                                .foregroundStyle(.primary.opacity(0.85))
+                                .lineLimit(1)
+                        }
                     }
                 }
             }
