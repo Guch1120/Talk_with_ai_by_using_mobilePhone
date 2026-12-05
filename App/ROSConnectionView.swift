@@ -4,9 +4,11 @@ import UIKit
 struct ROSConnectionSection: View {
     @ObservedObject var rosBridge: ROSBridgeClient
     @State private var showTopicSettings = false
-    @State private var copiedLaunchCmd = false
+    @State private var copiedCommand: String?
 
+    private let installCommand = "sudo apt install ros-$ROS_DISTRO-rosbridge-suite"
     private let launchCommand = "ros2 launch rosbridge_server rosbridge_websocket_launch.xml"
+    private let ipCommand = "hostname -I"
 
     private var statusColor: Color {
         switch rosBridge.connectionState {
@@ -82,8 +84,31 @@ struct ROSConnectionSection: View {
                     .foregroundStyle(.teal)
             }
 
-            DisclosureGroup("Publish先トピック・PC側起動コマンド", isExpanded: $showTopicSettings) {
+            DisclosureGroup("PC側 rosbridge の導入・使い方・トピック設定", isExpanded: $showTopicSettings) {
                 VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("1. PC側（ROS 2環境）に標準パッケージを導入（初回のみ）")
+                            .font(.caption2.weight(.semibold))
+                        commandBox(installCommand)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("2. PC側で rosbridge_server を起動（ポート 9090・rosapi 同梱）")
+                            .font(.caption2.weight(.semibold))
+                        commandBox(launchCommand)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("3. PCのIPを確認し、上のURL欄へ ws://<PCのIP>:9090 を入力")
+                            .font(.caption2.weight(.semibold))
+                        commandBox(ipCommand)
+                        Text("・同一Wi-Fi（またはiPhoneのUSBテザリング）で接続できます。\n・USBケーブル＋iproxyのみで繋ぐ場合は、下の「PC連携サーバー」から bridge.py を取り出して `python3 bridge.py --url http://127.0.0.1:8765 --ros2` を使ってください。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Divider()
+
                     VStack(alignment: .leading, spacing: 4) {
                         Text("AI応答トピック（std_msgs/msg/String）")
                             .font(.caption2)
@@ -103,29 +128,6 @@ struct ROSConnectionSection: View {
                             .autocorrectionDisabled()
                             .font(.system(.caption, design: .monospaced))
                     }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("PC側（ROS 2環境）での起動コマンド")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 6) {
-                            Text(launchCommand)
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Button {
-                                UIPasteboard.general.string = launchCommand
-                                copiedLaunchCmd = true
-                            } label: {
-                                Image(systemName: copiedLaunchCmd ? "checkmark" : "doc.on.doc")
-                                    .font(.caption2)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
-                        .padding(6)
-                        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 6))
-                    }
                 }
                 .padding(.vertical, 4)
             }
@@ -133,8 +135,28 @@ struct ROSConnectionSection: View {
         } header: {
             Text("ROS 2 ネットワーク連携")
         } footer: {
-            Text("同一Wi-Fi（またはUSBポート転送）でPC側の rosbridge_server に直接接続し、会話のPublishとトピック一覧・中身・周波数(Hz)の疎通確認ができます。")
+            Text("ROS 2 標準の rosbridge_server に直接接続し、会話のPublishとトピック一覧・中身・周波数(Hz)の疎通確認ができます。")
         }
+    }
+
+    private func commandBox(_ command: String) -> some View {
+        HStack(spacing: 6) {
+            Text(command)
+                .font(.system(.caption2, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                UIPasteboard.general.string = command
+                copiedCommand = command
+            } label: {
+                Image(systemName: copiedCommand == command ? "checkmark" : "doc.on.doc")
+                    .font(.caption2)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(6)
+        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
