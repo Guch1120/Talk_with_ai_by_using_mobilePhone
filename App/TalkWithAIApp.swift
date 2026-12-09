@@ -107,6 +107,7 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var loadedToolDialect: ToolCallDialect?
     @Published private(set) var lastWebSearchOutcome: WebSearchOutcome?
     @Published private(set) var lastLatencySummary: String?
+    @Published private(set) var lastDetectedEmotion: SpeechEmotion = .neutral
     @Published private(set) var downloadProgress: ModelDownloadProgress?
     @Published private(set) var activeDownloadFile: HubModelFile?
     @Published private(set) var downloadQueue: [HubModelFile] = []
@@ -568,10 +569,13 @@ final class AudioProbe: ObservableObject {
 
     private func broadcastDialogueEvent(transcript: String, reply: String, outcome: WebSearchOutcome?) {
         turnCounter += 1
+        let detectedEmotion = SpeechTextPreprocessor.detectEmotion(in: reply)
+        lastDetectedEmotion = detectedEmotion
         let payload = DialogueEventPayload.make(
             turn: turnCounter,
             transcript: transcript,
             reply: reply,
+            emotion: detectedEmotion,
             outcome: outcome
         )
         latestDialogueEvent = payload
@@ -675,6 +679,7 @@ final class AudioProbe: ObservableObject {
         reply = ""
         lastWebSearchOutcome = nil
         lastLatencySummary = nil
+        lastDetectedEmotion = .neutral
 
         standaloneStatus = "音声を認識中..."
         let text = try await recognizeTurn(pcm)
@@ -708,6 +713,13 @@ final class AudioProbe: ObservableObject {
                         self.standaloneStatus = message
                     }
                 },
+                onPartialText: { [weak self] partial in
+                    let display = SpeechTextPreprocessor.cleanForDisplay(partial)
+                    guard !display.isEmpty else { return }
+                    Task { @MainActor in
+                        self?.reply = display
+                    }
+                },
                 onPhrase: { phrase in
                     phraseContinuation.yield(phrase)
                 }
@@ -725,12 +737,17 @@ final class AudioProbe: ObservableObject {
         }
 
         if useAppleDirect {
-            // Zero-file direct AVSpeechSynthesizer queue: speaks each phrase within ~50-100ms of arrival.
+            // Zero-file direct AVSpeechSynthesizer queue with emotion-aware prosody.
+            var activeEmotion: SpeechEmotion = .neutral
             for await phrase in phraseStream {
                 try Task.checkCancellation()
-                let spoken = SpeechTextPreprocessor.prepare(phrase, language: language)
-                let target = spoken.isEmpty ? phrase : spoken
-                speech.enqueueDirectSpeech(target, onFirstStart: recordFirstAudio)
+                let prepared = SpeechTextPreprocessor.prepareWithEmotion(phrase, language: language)
+                if prepared.emotion != .neutral {
+                    activeEmotion = prepared.emotion
+                    lastDetectedEmotion = activeEmotion
+                }
+                guard !prepared.spokenText.isEmpty else { continue }
+                speech.enqueueDirectSpeech(prepared.spokenText, emotion: activeEmotion, onFirstStart: recordFirstAudio)
             }
             try Task.checkCancellation()
             await speech.waitForDirectSpeechFinished()
@@ -750,9 +767,12 @@ final class AudioProbe: ObservableObject {
 
             for await phrase in phraseStream {
                 try Task.checkCancellation()
-                let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                let wav = try await synthesizeTurn(trimmed)
+                let prepared = SpeechTextPreprocessor.prepareWithEmotion(phrase, language: language)
+                if prepared.emotion != .neutral {
+                    lastDetectedEmotion = prepared.emotion
+                }
+                guard !prepared.spokenText.isEmpty else { continue }
+                let wav = try await synthesizeTurn(prepared.spokenText, emotion: prepared.emotion)
                 try Task.checkCancellation()
                 waveContinuation.yield(wav)
             }
@@ -761,11 +781,13 @@ final class AudioProbe: ObservableObject {
         }
 
         let llmResult = try await llmTask.value
-        reply = llmResult.reply
+        let displayReply = SpeechTextPreprocessor.cleanForDisplay(llmResult.reply)
+        let finalReply = displayReply.isEmpty ? llmResult.reply : displayReply
+        reply = finalReply
         lastWebSearchOutcome = llmResult.outcome
         await syncLoadedLLMState()
-        history = Array((history + [ConversationTurn(user: text, assistant: llmResult.reply)]).suffix(8))
-        broadcastDialogueEvent(transcript: text, reply: llmResult.reply, outcome: llmResult.outcome)
+        history = Array((history + [ConversationTurn(user: text, assistant: finalReply)]).suffix(8))
+        broadcastDialogueEvent(transcript: text, reply: finalReply, outcome: llmResult.outcome)
 
         let totalSeconds = ProcessInfo.processInfo.systemUptime - turnStart
         if let ttfa = firstAudioSeconds {
@@ -1190,9 +1212,15 @@ final class AudioProbe: ObservableObject {
                 history: history,
                 onStatus: { message in
                     Task { @MainActor in report(message) }
+                },
+                onPartialText: { [weak self] partial in
+                    let display = SpeechTextPreprocessor.cleanForDisplay(partial)
+                    guard !display.isEmpty else { return }
+                    Task { @MainActor in self?.reply = display }
                 }
             )
-            response = llmResult.reply
+            let cleanedReply = SpeechTextPreprocessor.cleanForDisplay(llmResult.reply)
+            response = cleanedReply.isEmpty ? llmResult.reply : cleanedReply
             lastWebSearchOutcome = llmResult.outcome
             await syncLoadedLLMState()
             try Task.checkCancellation()
@@ -1228,8 +1256,8 @@ final class AudioProbe: ObservableObject {
         let memory = defaults.string(forKey: "character.longTermMemory") ?? ""
         let language = defaults.string(forKey: "conversation.language") ?? "ja"
         let instructionLanguage = language == "en"
-            ? "Answer naturally and briefly in English without markdown symbols."
-            : "日本語で短く自然に答えてください。音声で読み上げるため、マークダウン記号は使わず、英単語や略語は自然なカタカナで書いてください。"
+            ? "Answer naturally and briefly in spoken English. Never use markdown symbols like **, ###, or bullet lists."
+            : "日本語の話し言葉で短く自然に答えてください。音声読み上げ用なので、**太字**・###見出し・箇条書きなどのマークダウン記法は一切使わず、英単語は自然なカタカナで書いてください。"
         return instructionLanguage
             + (name.isEmpty ? "" : "\n名前: " + name)
             + (instruction.isEmpty ? "" : "\n" + instruction)
@@ -1250,14 +1278,15 @@ final class AudioProbe: ObservableObject {
         return text
     }
 
-    private func synthesizeTurn(_ response: String) async throws -> Data {
+    private func synthesizeTurn(_ response: String, emotion: SpeechEmotion? = nil) async throws -> Data {
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
-        let spoken = SpeechTextPreprocessor.prepare(response, language: language)
-        let target = spoken.isEmpty ? response : spoken
+        let prepared = SpeechTextPreprocessor.prepareWithEmotion(response, language: language)
+        let target = prepared.spokenText.isEmpty ? response : prepared.spokenText
+        let effectiveEmotion = emotion ?? prepared.emotion
         if let generated = try await speechModels.synthesize(target) {
             return generated
         } else {
-            return try await speech.synthesize(target)
+            return try await speech.synthesize(target, emotion: effectiveEmotion)
         }
     }
 

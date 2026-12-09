@@ -1,29 +1,181 @@
 import Foundation
 
-/// Cleans LLM output and converts common English words/acronyms into natural Japanese katakana
+enum SpeechEmotion: String, Sendable, Equatable, Codable {
+    case neutral
+    case happy
+    case excited
+    case sad
+    case angry
+    case surprised
+    case gentle
+
+    var label: String {
+        switch self {
+        case .neutral: return "通常"
+        case .happy: return "嬉しい"
+        case .excited: return "元気"
+        case .sad: return "悲しい"
+        case .angry: return "怒り"
+        case .surprised: return "驚き"
+        case .gentle: return "優しい"
+        }
+    }
+
+    var emoji: String {
+        switch self {
+        case .neutral: return ""
+        case .happy: return "😊"
+        case .excited: return "✨"
+        case .sad: return "😢"
+        case .angry: return "😠"
+        case .surprised: return "😮"
+        case .gentle: return "☺️"
+        }
+    }
+
+    /// Pitch multiplier and rate offset for Apple AVSpeechSynthesizer prosody control.
+    var appleProsody: (pitch: Float, rateOffset: Float) {
+        switch self {
+        case .neutral: return (1.00, 0.02)
+        case .happy: return (1.12, 0.04)
+        case .excited: return (1.18, 0.06)
+        case .sad: return (0.88, -0.04)
+        case .angry: return (0.93, 0.05)
+        case .surprised: return (1.15, 0.05)
+        case .gentle: return (1.05, -0.02)
+        }
+    }
+}
+
+struct SpeechPreparedSegment: Sendable, Equatable {
+    let spokenText: String
+    let emotion: SpeechEmotion
+}
+
+/// Cleans LLM output, detects emotion cues (kaomoji / emoji / stage directions),
+/// and converts common English words/acronyms into natural Japanese katakana
 /// before passing text to Japanese TTS engines (such as Kokoro Japanese or Apple Speech).
 enum SpeechTextPreprocessor {
     static func prepare(_ text: String, language: String) -> String {
+        prepareWithEmotion(text, language: language).spokenText
+    }
+
+    /// Extracts emotion from kaomoji/emoji/annotations and returns clean TTS-ready text.
+    static func prepareWithEmotion(_ text: String, language: String) -> SpeechPreparedSegment {
+        let emotion = detectEmotion(in: text)
         var cleaned = stripMarkdown(text)
+        cleaned = stripStageDirectionsAndKaomoji(cleaned)
+        cleaned = stripEmojis(cleaned)
         if language == "ja" {
             cleaned = convertEnglishToKatakana(cleaned)
         }
-        return cleaned
+        cleaned = cleaned
+            .replacingOccurrences(of: "。{2,}", with: "。", options: .regularExpression)
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return SpeechPreparedSegment(spokenText: cleaned, emotion: emotion)
+    }
+
+    /// Cleans markdown noise for on-screen chat display while preserving kaomoji and emojis.
+    static func cleanForDisplay(_ text: String) -> String {
+        var result = text
+        result = result.replacingOccurrences(of: "<think>[\\s\\S]*?</think>", with: "", options: .regularExpression)
+        result = result.replacingOccurrences(of: "<\\|thought>[\\s\\S]*?<thought\\|>", with: "", options: .regularExpression)
+        result = result.replacingOccurrences(of: "\\[([^\\]]+)\\]\\([^\\)]+\\)", with: "$1", options: .regularExpression)
+        result = result.replacingOccurrences(of: "(?m)^\\s{0,3}#{1,6}\\s*", with: "", options: .regularExpression)
+        result = result.replacingOccurrences(of: "\\*\\*([^*]+)\\*\\*", with: "$1", options: .regularExpression)
+        result = result.replacingOccurrences(of: "__([^_]+)__", with: "$1", options: .regularExpression)
+        result = result.replacingOccurrences(of: "`([^`]+)`", with: "$1", options: .regularExpression)
+        result = result.replacingOccurrences(of: "(?m)^\\s*[-*]\\s+", with: "・", options: .regularExpression)
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func detectEmotion(in text: String) -> SpeechEmotion {
+        let lower = text.lowercased()
+        // Priority order: explicit annotations & strong emotional kaomoji/emoji
+        let excitedCues = ["🎉", "✨", "🤩", "🥳", "🔥", "😆", "わくわく", "ワクワク", "元気に", "興奮", "[excited]", "(excited)", "やったー", "すごい！"]
+        if excitedCues.contains(where: { text.contains($0) || lower.contains($0) }) {
+            return .excited
+        }
+        let surprisedCues = ["😮", "😲", "😱", "🤯", "！？", "?!", "驚い", "びっくり", "(ﾟдﾟ)", "(°д°)", "Σ(", "[surprised]", "(surprised)"]
+        if surprisedCues.contains(where: { text.contains($0) || lower.contains($0) }) {
+            return .surprised
+        }
+        let angryCues = ["😠", "😡", "💢", "😤", "怒り", "イライラ", "むっと", "(#ﾟДﾟ)", "(`Д´)", "[angry]", "(angry)"]
+        if angryCues.contains(where: { text.contains($0) || lower.contains($0) }) {
+            return .angry
+        }
+        let sadCues = ["😢", "😭", "😞", "😔", "🥺", "💧", "悲し", "しょんぼり", "残念", "申し訳", "(´・ω・`)", "(´;ω;`)", "(t_t)", "(;_;)", "(>_<)", "[sad]", "(sad)"]
+        if sadCues.contains(where: { text.contains($0) || lower.contains($0) }) {
+            return .sad
+        }
+        let gentleCues = ["☺️", "🥰", "😌", "🙏", "💕", "優しく", "照れ", "微笑", "小声", "ほっこり", "[gentle]", "(gentle)"]
+        if gentleCues.contains(where: { text.contains($0) || lower.contains($0) }) {
+            return .gentle
+        }
+        let happyCues = ["😊", "😁", "😄", "😃", "😉", "🎶", "♪", "嬉し", "楽し", "笑顔", "(笑)", "（笑）", "^▽^", "^o^", "^^", "^ω^", "´▽`", "≧▽≦", "[happy]", "(happy)", "[smile]"]
+        if happyCues.contains(where: { text.contains($0) || lower.contains($0) }) {
+            return .happy
+        }
+        return .neutral
+    }
+
+    private static func stripStageDirectionsAndKaomoji(_ text: String) -> String {
+        var result = text
+        // Remove explicit emotion/action tags like [happy], [smile], (嬉しそうに), （笑）
+        result = result.replacingOccurrences(
+            of: "\\[(?:happy|sad|angry|excited|surprised|gentle|smile|laugh|sigh|whisper|neutral)[^\\]]*\\]",
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        result = result.replacingOccurrences(
+            of: "[（(][^）)\\n]{1,14}(?:笑|嬉し|楽し|悲し|怒|驚|優し|照れ|微笑|小声|元気|興奮|わくわく|しょんぼり|ため息|うなず)[^）)\\n]{0,8}[）)]",
+            with: "",
+            options: .regularExpression
+        )
+        // Remove Japanese kaomoji wrapped in parentheses containing symbol/face glyphs
+        result = result.replacingOccurrences(
+            of: "[（(][^)）\\n]{1,20}[▽ωдДﾟ°・∀｀´^><;T_\\*☆♪♡][^)）\\n]{0,20}[）)]",
+            with: "",
+            options: .regularExpression
+        )
+        // Remove standalone shorthand kaomoji like ^^, ^-^, T_T, ;_;, m(_ _)m, ♪, ☆
+        result = result.replacingOccurrences(
+            of: "(?:m\\(_\\s*_\\)m|\\^[_-]?\\^|T_T|;_;|[♪♫♬★☆♡♥]+)",
+            with: "",
+            options: .regularExpression
+        )
+        return result
+    }
+
+    private static func stripEmojis(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if scalar.properties.isEmojiPresentation
+                || (v >= 0x1F300 && v <= 0x1FAFF)
+                || (v >= 0x2600 && v <= 0x27BF)
+                || v == 0xFE0F || v == 0x200D {
+                continue
+            }
+            scalars.append(scalar)
+        }
+        return String(scalars)
     }
 
     private static func stripMarkdown(_ text: String) -> String {
         var result = text
         // Remove thinking blocks if any remain
         result = result.replacingOccurrences(of: "<think>[\\s\\S]*?</think>", with: "", options: .regularExpression)
+        result = result.replacingOccurrences(of: "<\\|thought>[\\s\\S]*?<thought\\|>", with: "", options: .regularExpression)
         // Markdown links [label](url) -> label
         result = result.replacingOccurrences(of: "\\[([^\\]]+)\\]\\([^\\)]+\\)", with: "$1", options: .regularExpression)
         // Bare URLs
         result = result.replacingOccurrences(of: "https?://\\S+", with: "", options: .regularExpression)
-        // Code blocks / inline code / bold / italic / headers / list bullets
+        // Code blocks / inline code / bold / italic / headers / numbered & bullet lists
         result = result.replacingOccurrences(of: "```[\\s\\S]*?```", with: "", options: .regularExpression)
         result = result.replacingOccurrences(of: "(?m)^\\s{0,3}#{1,6}\\s*", with: "", options: .regularExpression)
+        result = result.replacingOccurrences(of: "(?m)^\\s*\\d+[\\.\\)]\\s+", with: "", options: .regularExpression)
         result = result.replacingOccurrences(of: "(?m)^\\s*[-*•・]+\\s+", with: "", options: .regularExpression)
         result = result.replacingOccurrences(of: "[*_`~|>]", with: "", options: .regularExpression)
         // Replace newlines with Japanese pause punctuation

@@ -46,11 +46,12 @@ struct DialogueEventPayload: Codable, Sendable, Equatable {
     let timestamp: String
     let transcript: String
     let reply: String
+    let emotion: String
     let webSearchUsed: Bool
     let webSearchQuery: String?
 
     enum CodingKeys: String, CodingKey {
-        case turn, timestamp, transcript, reply
+        case turn, timestamp, transcript, reply, emotion
         case webSearchUsed = "web_search_used"
         case webSearchQuery = "web_search_query"
     }
@@ -59,6 +60,7 @@ struct DialogueEventPayload: Codable, Sendable, Equatable {
         turn: Int,
         transcript: String,
         reply: String,
+        emotion: SpeechEmotion = .neutral,
         outcome: WebSearchOutcome?
     ) -> DialogueEventPayload {
         let formatter = ISO8601DateFormatter()
@@ -68,6 +70,7 @@ struct DialogueEventPayload: Codable, Sendable, Equatable {
             timestamp: formatter.string(from: Date()),
             transcript: transcript,
             reply: reply,
+            emotion: emotion.rawValue,
             webSearchUsed: outcome?.didSearch ?? false,
             webSearchQuery: outcome?.query
         )

@@ -990,9 +990,17 @@ private struct ConversationTab: View {
                     }
 
                     if let latency = probe.lastLatencySummary {
-                        Label(latency, systemImage: "bolt.horizontal.circle")
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.teal)
+                        HStack(spacing: 8) {
+                            Label(latency, systemImage: "bolt.horizontal.circle")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.teal)
+                            if probe.lastDetectedEmotion != .neutral {
+                                StatusBadge(
+                                    text: "\(probe.lastDetectedEmotion.emoji) \(probe.lastDetectedEmotion.label)",
+                                    color: .pink
+                                )
+                            }
+                        }
                     }
 
                     Text("話したい長さだけ録音し、「録音を終えて送る」で送信します（高速応答モードではフレーズ単位で並列合成・即発話します）。")

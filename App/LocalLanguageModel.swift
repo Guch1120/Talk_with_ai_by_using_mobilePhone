@@ -397,6 +397,7 @@ actor LocalLanguageModel {
         forceSearch: Bool = false,
         overrideQuery: String? = nil,
         onStatus: (@Sendable (String) -> Void)? = nil,
+        onPartialText: (@Sendable (String) -> Void)? = nil,
         onPhrase: (@Sendable (String) -> Void)? = nil
     ) async throws -> (reply: String, outcome: WebSearchOutcome?) {
         let runtime = try await ensureSession()
@@ -404,7 +405,13 @@ actor LocalLanguageModel {
         let effectiveMode: WebSearchMode = forceSearch ? .always : searchSettings.mode
 
         if effectiveMode == .off {
-            let reply = try runtime.generate(system: system, user: text, history: history, onPhrase: onPhrase)
+            let reply = try runtime.generate(
+                system: system,
+                user: text,
+                history: history,
+                onPartialText: onPartialText,
+                onPhrase: onPhrase
+            )
             return (reply, nil)
         }
 
@@ -436,6 +443,7 @@ actor LocalLanguageModel {
                 strategyLabel: forceSearch ? "手動再検索 (DuckDuckGo)" : "常に検索 (DuckDuckGo)",
                 maxResults: searchSettings.maxResults,
                 onStatus: onStatus,
+                onPartialText: onPartialText,
                 onPhrase: onPhrase
             )
         }
@@ -457,6 +465,7 @@ actor LocalLanguageModel {
                 ),
                 includeSpecialTokens: true,
                 toolTriggerLiteral: runtime.toolDialect.triggerLiteral,
+                onPartialText: onPartialText,
                 onPhrase: onPhrase
             )
             if let query = runtime.toolDialect.extractQuery(from: firstOutput) {
@@ -470,6 +479,7 @@ actor LocalLanguageModel {
                     strategyLabel: runtime.toolDialect.displayName,
                     maxResults: searchSettings.maxResults,
                     onStatus: onStatus,
+                    onPartialText: onPartialText,
                     onPhrase: onPhrase
                 )
             }
@@ -509,12 +519,19 @@ actor LocalLanguageModel {
                 strategyLabel: routerLabel,
                 maxResults: searchSettings.maxResults,
                 onStatus: onStatus,
+                onPartialText: onPartialText,
                 onPhrase: onPhrase
             )
         }
 
         onStatus?("応答を生成中")
-        let reply = try runtime.generate(system: datedSystem, user: text, history: history, onPhrase: onPhrase)
+        let reply = try runtime.generate(
+            system: datedSystem,
+            user: text,
+            history: history,
+            onPartialText: onPartialText,
+            onPhrase: onPhrase
+        )
         let outcome = WebSearchOutcome(
             mode: .auto,
             strategyLabel: routerLabel,
@@ -537,6 +554,7 @@ actor LocalLanguageModel {
         strategyLabel: String,
         maxResults: Int,
         onStatus: (@Sendable (String) -> Void)?,
+        onPartialText: (@Sendable (String) -> Void)?,
         onPhrase: (@Sendable (String) -> Void)?
     ) async throws -> (reply: String, outcome: WebSearchOutcome) {
         onStatus?("DuckDuckGo で検索中: \(query)")
@@ -552,6 +570,7 @@ actor LocalLanguageModel {
                 system: enrichedSystem,
                 user: text,
                 history: history,
+                onPartialText: onPartialText,
                 onPhrase: onPhrase
             )
             let outcome = WebSearchOutcome(
@@ -567,7 +586,13 @@ actor LocalLanguageModel {
 
         case .success:
             onStatus?("検索結果なし・モデルの知識で応答中...")
-            let reply = try runtime.generate(system: baseSystem, user: text, history: history, onPhrase: onPhrase)
+            let reply = try runtime.generate(
+                system: baseSystem,
+                user: text,
+                history: history,
+                onPartialText: onPartialText,
+                onPhrase: onPhrase
+            )
             let outcome = WebSearchOutcome(
                 mode: mode,
                 strategyLabel: strategyLabel,
@@ -581,7 +606,13 @@ actor LocalLanguageModel {
 
         case .cooldown(let remainingSeconds, let reason):
             onStatus?("クールダウン中（あと\(remainingSeconds)秒）・モデルの知識で応答中...")
-            let reply = try runtime.generate(system: baseSystem, user: text, history: history, onPhrase: onPhrase)
+            let reply = try runtime.generate(
+                system: baseSystem,
+                user: text,
+                history: history,
+                onPartialText: onPartialText,
+                onPhrase: onPhrase
+            )
             let outcome = WebSearchOutcome(
                 mode: mode,
                 strategyLabel: strategyLabel,
@@ -595,7 +626,13 @@ actor LocalLanguageModel {
 
         case .failed(let reason):
             onStatus?("検索失敗・モデルの知識で応答中...")
-            let reply = try runtime.generate(system: baseSystem, user: text, history: history, onPhrase: onPhrase)
+            let reply = try runtime.generate(
+                system: baseSystem,
+                user: text,
+                history: history,
+                onPartialText: onPartialText,
+                onPhrase: onPhrase
+            )
             let outcome = WebSearchOutcome(
                 mode: mode,
                 strategyLabel: strategyLabel,
@@ -912,6 +949,7 @@ private final class GGUFSession: @unchecked Sendable {
         includeSpecialTokens: Bool = false,
         toolTriggerLiteral: String? = nil,
         cacheResult: Bool = true,
+        onPartialText: (@Sendable (String) -> Void)? = nil,
         onPhrase: (@Sendable (String) -> Void)?
     ) throws -> String {
         let settings = LLMGenerationSettings.load()
@@ -961,6 +999,7 @@ private final class GGUFSession: @unchecked Sendable {
             temperatureOverride: temperatureOverride,
             includeSpecialTokens: includeSpecialTokens,
             toolTriggerLiteral: toolTriggerLiteral,
+            onPartialText: onPartialText,
             onPhrase: onPhrase
         )
     }
@@ -1168,6 +1207,7 @@ private final class GGUFSession: @unchecked Sendable {
         temperatureOverride: Double? = nil,
         includeSpecialTokens: Bool = false,
         toolTriggerLiteral: String? = nil,
+        onPartialText: (@Sendable (String) -> Void)? = nil,
         onPhrase: (@Sendable (String) -> Void)?
     ) throws -> String {
         guard let sampler = makeSampler(
@@ -1184,6 +1224,8 @@ private final class GGUFSession: @unchecked Sendable {
         var bytes = [UInt8]()
         var generatedTokens: [llama_token] = []
         var emittedAnswerLength = 0
+        var lastPartialLength = 0
+        var lastPartialTime: TimeInterval = 0
         var detectedToolCall = false
         for _ in 0..<generationLimit {
             if Task.isCancelled {
@@ -1200,7 +1242,9 @@ private final class GGUFSession: @unchecked Sendable {
                 throw ConversationError.message("LLMの出力を変換できません")
             }
             bytes.append(contentsOf: piece.prefix(Int(count)).map { UInt8(bitPattern: $0) })
-            if let onPhrase, !detectedToolCall, let fullText = String(bytes: bytes, encoding: .utf8),
+            if (onPhrase != nil || onPartialText != nil),
+               !detectedToolCall,
+               let fullText = String(bytes: bytes, encoding: .utf8),
                !Self.hasOpenThinkingBlock(fullText) {
                 let visible = Self.stripThinking(fullText)
                 if let trigger = toolTriggerLiteral, !visible.isEmpty {
@@ -1212,28 +1256,38 @@ private final class GGUFSession: @unchecked Sendable {
                         continue
                     }
                 }
-                if !detectedToolCall, visible.count > emittedAnswerLength {
-                    let startIdx = visible.index(visible.startIndex, offsetBy: emittedAnswerLength)
-                    let pending = String(visible[startIdx...])
-                    let lastChar = pending.last
-                    let isHardPunct = lastChar.map({ "。！？.!?\n".contains($0) }) == true
-                    let isSoftPunct = lastChar.map({ "、,".contains($0) }) == true
-                    let shouldEmit: Bool
-                    if emittedAnswerLength == 0 {
-                        // First-phrase fast flush for lowest TTFA (Time To First Audio).
-                        shouldEmit = pending.count >= 18
-                            || (pending.count >= 5 && (isHardPunct || isSoftPunct))
-                    } else {
-                        shouldEmit = pending.count >= 36
-                            || (pending.count >= 6 && isHardPunct)
-                            || (pending.count >= 16 && isSoftPunct)
-                    }
-                    if shouldEmit {
-                        let trimmedPending = pending.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmedPending.isEmpty {
-                            onPhrase(trimmedPending)
+                if !detectedToolCall {
+                    if let onPartialText, visible.count > lastPartialLength {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if now - lastPartialTime >= 0.045 || visible.count - lastPartialLength >= 4 {
+                            onPartialText(visible)
+                            lastPartialLength = visible.count
+                            lastPartialTime = now
                         }
-                        emittedAnswerLength = visible.count
+                    }
+                    if let onPhrase, visible.count > emittedAnswerLength {
+                        let startIdx = visible.index(visible.startIndex, offsetBy: emittedAnswerLength)
+                        let pending = String(visible[startIdx...])
+                        let lastChar = pending.last
+                        let isHardPunct = lastChar.map({ "。！？.!?\n".contains($0) }) == true
+                        let isSoftPunct = lastChar.map({ "、,".contains($0) }) == true
+                        let shouldEmit: Bool
+                        if emittedAnswerLength == 0 {
+                            // First-phrase ultra-fast flush for lowest TTFA (Time To First Audio).
+                            shouldEmit = pending.count >= 14
+                                || (pending.count >= 4 && (isHardPunct || isSoftPunct))
+                        } else {
+                            shouldEmit = pending.count >= 32
+                                || (pending.count >= 6 && isHardPunct)
+                                || (pending.count >= 14 && isSoftPunct)
+                        }
+                        if shouldEmit {
+                            let trimmedPending = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmedPending.isEmpty {
+                                onPhrase(trimmedPending)
+                            }
+                            emittedAnswerLength = visible.count
+                        }
                     }
                 }
             }
@@ -1249,10 +1303,15 @@ private final class GGUFSession: @unchecked Sendable {
         let raw = String(decoding: bytes, as: UTF8.self)
         let response = Self.stripThinking(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         let isToolOutput = detectedToolCall || (toolTriggerLiteral.map { response.contains($0) } ?? false)
-        if let onPhrase, !isToolOutput, response.count > emittedAnswerLength {
-            let startIdx = response.index(response.startIndex, offsetBy: emittedAnswerLength)
-            let tail = String(response[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty { onPhrase(tail) }
+        if !isToolOutput {
+            if let onPartialText, !response.isEmpty {
+                onPartialText(response)
+            }
+            if let onPhrase, response.count > emittedAnswerLength {
+                let startIdx = response.index(response.startIndex, offsetBy: emittedAnswerLength)
+                let tail = String(response[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty { onPhrase(tail) }
+            }
         }
         if response.isEmpty {
             if Self.hasOpenThinkingBlock(raw) {

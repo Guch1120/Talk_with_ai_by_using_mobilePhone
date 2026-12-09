@@ -16,8 +16,12 @@ final class ConversationSpeech {
     }
 
     /// Directly speaks a phrase through AVSpeechSynthesizer's internal queue with minimal latency
-    /// (skips temporary WAV file rendering and AVAudioPlayer overhead).
-    func enqueueDirectSpeech(_ text: String, onFirstStart: (@MainActor () -> Void)? = nil) {
+    /// and prosody matched to the detected emotion (skips temporary WAV file rendering).
+    func enqueueDirectSpeech(
+        _ text: String,
+        emotion: SpeechEmotion = .neutral,
+        onFirstStart: (@MainActor () -> Void)? = nil
+    ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let voice = AVSpeechSynthesisVoice(language: locale) else { return }
         if let onFirstStart {
@@ -25,8 +29,12 @@ final class ConversationSpeech {
         }
         let utterance = AVSpeechUtterance(string: trimmed)
         utterance.voice = voice
+        let prosody = emotion.appleProsody
+        utterance.pitchMultiplier = prosody.pitch
+        let targetRate = AVSpeechUtteranceDefaultSpeechRate + prosody.rateOffset
+        utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, targetRate))
         utterance.preUtteranceDelay = 0
-        utterance.postUtteranceDelay = 0.02
+        utterance.postUtteranceDelay = 0
         directDelegate.pendingCount += 1
         synthesizer.speak(utterance)
     }
@@ -83,12 +91,16 @@ final class ConversationSpeech {
         throw ConversationError.message("音声を認識できませんでした")
     }
 
-    func synthesize(_ text: String) async throws -> Data {
+    func synthesize(_ text: String, emotion: SpeechEmotion = .neutral) async throws -> Data {
         guard let voice = AVSpeechSynthesisVoice(language: locale) else {
             throw ConversationError.message("iPhoneの日本語音声を利用できません")
         }
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = voice
+        let prosody = emotion.appleProsody
+        utterance.pitchMultiplier = prosody.pitch
+        let targetRate = AVSpeechUtteranceDefaultSpeechRate + prosody.rateOffset
+        utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, targetRate))
         let output = FileManager.default.temporaryDirectory
             .appending(path: UUID().uuidString).appendingPathExtension("wav")
         defer { try? FileManager.default.removeItem(at: output) }
