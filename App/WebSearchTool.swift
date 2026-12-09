@@ -164,7 +164,9 @@ enum ToolCallDialect: String, Sendable, Equatable {
     ws ::= [ \t]*
     """#
 
-    func toolSystemInstruction(currentDateText: String) -> String {
+    /// Fixed (cache-friendly) tool instruction appended to the system prompt.
+    /// Current date/time is injected at the end of the prompt (user turn) so the system prompt KV cache stays 100% warm.
+    func toolSystemInstruction() -> String {
         let example: String
         switch self {
         case .xmlToolCall:
@@ -179,7 +181,6 @@ enum ToolCallDialect: String, Sendable, Equatable {
             example = #"{"search":true,"query":"検索キーワード"}"#
         }
         return """
-        現在日時: \(currentDateText)
         利用可能なツール: web_search(query: string) — DuckDuckGo で最新情報・天気・ニュース・固有名詞などを検索します。
         ルール:
         - 最新の事実、天気、ニュース、知らない出来事・価格・発売日などインターネット検索が必要な場合のみ、回答本文を書かずに次の形式で web_search を呼び出してください:

@@ -379,6 +379,22 @@ actor LocalLanguageModel {
         }
     }
 
+    /// Pre-evaluates the stable system prompt (+ tool instruction if active) and conversation history
+    /// into the KV cache while the user is speaking so post-ASR prefill latency approaches 0 ms.
+    func warmUpPrefix(system: String, history: [ConversationTurn]) {
+        guard let session else { return }
+        let searchSettings = WebSearchSettings.load()
+        let effectiveSystem: String
+        if searchSettings.mode == .auto,
+           searchSettings.strategy == .nativeToolFirst,
+           session.toolDialect.supportsNativeLazyGrammar {
+            effectiveSystem = "\(system)\n\n\(session.toolDialect.toolSystemInstruction())"
+        } else {
+            effectiveSystem = system
+        }
+        session.warmUpPrefix(system: effectiveSystem, history: history)
+    }
+
     func reply(to text: String, system: String, history: [ConversationTurn],
                onPhrase: (@Sendable (String) -> Void)? = nil) async throws -> String {
         let result = try await replyWithWebSearch(
@@ -416,7 +432,9 @@ actor LocalLanguageModel {
         }
 
         let currentDateText = ToolCallDialect.formattedCurrentDate()
-        let datedSystem = "\(system)\n現在日時: \(currentDateText)"
+        // Keep system prompt 100% static for maximum KV prefix cache hit rate;
+        // attach current date/time right before the latest user utterance.
+        let datedUserText = "[現在日時: \(currentDateText)]\n\(text)"
 
         // 1. Always-search or explicit retry path
         if effectiveMode == .always {
@@ -435,8 +453,8 @@ actor LocalLanguageModel {
             }
             return try await executeSearchAndAnswer(
                 runtime: runtime,
-                text: text,
-                baseSystem: datedSystem,
+                text: datedUserText,
+                baseSystem: system,
                 history: history,
                 query: query,
                 mode: effectiveMode,
@@ -453,10 +471,10 @@ actor LocalLanguageModel {
            runtime.toolDialect.supportsNativeLazyGrammar,
            let lazyGrammar = runtime.toolDialect.lazyGrammar,
            let triggerPattern = runtime.toolDialect.triggerPattern {
-            let toolSystem = "\(system)\n\n\(runtime.toolDialect.toolSystemInstruction(currentDateText: currentDateText))"
+            let toolSystem = "\(system)\n\n\(runtime.toolDialect.toolSystemInstruction())"
             let firstOutput = try runtime.generate(
                 system: toolSystem,
-                user: text,
+                user: datedUserText,
                 history: history,
                 grammar: .lazy(
                     grammar: lazyGrammar,
@@ -471,8 +489,8 @@ actor LocalLanguageModel {
             if let query = runtime.toolDialect.extractQuery(from: firstOutput) {
                 return try await executeSearchAndAnswer(
                     runtime: runtime,
-                    text: text,
-                    baseSystem: datedSystem,
+                    text: datedUserText,
+                    baseSystem: system,
                     history: history,
                     query: query,
                     mode: .auto,
@@ -511,8 +529,8 @@ actor LocalLanguageModel {
         if decision.shouldSearch, let query = decision.query {
             return try await executeSearchAndAnswer(
                 runtime: runtime,
-                text: text,
-                baseSystem: datedSystem,
+                text: datedUserText,
+                baseSystem: system,
                 history: history,
                 query: query,
                 mode: .auto,
@@ -526,8 +544,8 @@ actor LocalLanguageModel {
 
         onStatus?("応答を生成中")
         let reply = try runtime.generate(
-            system: datedSystem,
-            user: text,
+            system: system,
+            user: datedUserText,
             history: history,
             onPartialText: onPartialText,
             onPhrase: onPhrase
@@ -565,10 +583,11 @@ actor LocalLanguageModel {
         case .success(let hits) where !hits.isEmpty:
             onStatus?("検索結果をもとに応答を生成中...")
             let contextBlock = DuckDuckGoSearchClient.formatContextBlock(query: query, hits: hits)
-            let enrichedSystem = "\(baseSystem)\n\n\(contextBlock)"
+            // Keep baseSystem static so KV cache prefix stays warm; place search results alongside the user turn.
+            let enrichedUser = "\(contextBlock)\n\nユーザーの発言:\n\(text)"
             let reply = try runtime.generate(
-                system: enrichedSystem,
-                user: text,
+                system: baseSystem,
+                user: enrichedUser,
                 history: history,
                 onPartialText: onPartialText,
                 onPhrase: onPhrase
@@ -882,7 +901,11 @@ private final class GGUFSession: @unchecked Sendable {
         return formatted
     }
 
-    private static func applyTemplate(_ template: String, to rows: [(role: String, content: String)]) -> String? {
+    private static func applyTemplate(
+        _ template: String,
+        to rows: [(role: String, content: String)],
+        addGenerationPrompt: Bool = true
+    ) -> String? {
         var pointers: [UnsafeMutablePointer<CChar>] = []
         defer { pointers.forEach { free($0) } }
         var messages: [llama_chat_message] = []
@@ -893,13 +916,58 @@ private final class GGUFSession: @unchecked Sendable {
             messages.append(llama_chat_message(role: rolePointer, content: contentPointer))
         }
         var buffer = [CChar](repeating: 0, count: rows.reduce(2048) { $0 + $1.content.utf8.count * 2 + 64 })
-        var length = llama_chat_apply_template(template, messages, messages.count, true, &buffer, Int32(buffer.count))
+        var length = llama_chat_apply_template(template, messages, messages.count, addGenerationPrompt, &buffer, Int32(buffer.count))
         if length > Int32(buffer.count) {
             buffer = [CChar](repeating: 0, count: Int(length) + 1)
-            length = llama_chat_apply_template(template, messages, messages.count, true, &buffer, Int32(buffer.count))
+            length = llama_chat_apply_template(template, messages, messages.count, addGenerationPrompt, &buffer, Int32(buffer.count))
         }
         guard length > 0, Int(length) <= buffer.count else { return nil }
         return String(bytes: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, encoding: .utf8)
+    }
+
+    /// Pre-decodes the fixed system prompt + history prefix into the KV cache so the next user turn
+    /// can reuse 100% of the prefix without re-evaluating it.
+    func warmUpPrefix(system: String, history: [ConversationTurn]) {
+        let rows: [(role: String, content: String)] = [("system", system)]
+            + history.flatMap { [("user", $0.user), ("assistant", $0.assistant)] }
+        let prefixPrompt: String
+        if usesGemma4Template {
+            prefixPrompt = rows.map { role, content in
+                let mappedRole = role == "assistant" ? "model" : role
+                return "<|turn>\(mappedRole)\n\(content.trimmingCharacters(in: .whitespacesAndNewlines))<turn|>\n"
+            }.joined()
+        } else {
+            prefixPrompt = chatTemplate.flatMap { Self.applyTemplate($0, to: rows, addGenerationPrompt: false) }
+                ?? Self.applyTemplate("chatml", to: rows, addGenerationPrompt: false)
+                ?? rows.map { "\($0.role): \($0.content)" }.joined(separator: "\n") + "\n"
+        }
+        let budget = max(128, contextSize - 384)
+        var tokens = [llama_token](repeating: 0, count: budget)
+        let count = llama_tokenize(vocabulary, prefixPrompt, Int32(prefixPrompt.utf8.count), &tokens, Int32(budget), true, true)
+        guard count > 0 else { return }
+        let prefixTokens = Array(tokens.prefix(Int(count)))
+
+        var reused = 0
+        while reused < prefixTokens.count, reused < cachedTokens.count, cachedTokens[reused] == prefixTokens[reused] {
+            reused += 1
+        }
+        if reused == prefixTokens.count {
+            // Already 100% warm in KV cache.
+            return
+        }
+        let memory = llama_get_memory(context)
+        do {
+            if reused > 0, llama_memory_seq_rm(memory, 0, llama_pos(reused), -1) {
+                _ = try decodeTokens(Array(prefixTokens[reused...]), from: llama_pos(reused))
+            } else {
+                llama_memory_clear(memory, true)
+                cachedTokens.removeAll()
+                _ = try decodeTokens(prefixTokens, from: 0)
+            }
+            cachedTokens = prefixTokens
+        } catch {
+            cachedTokens.removeAll()
+        }
     }
 
     func decideSearchWithRouter(

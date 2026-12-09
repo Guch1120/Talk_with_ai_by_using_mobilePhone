@@ -8,6 +8,8 @@ final class StandaloneAudio {
     private var playbackDelegate: PlayerFinishDelegate?
     private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
+    private var timePitchNode: AVAudioUnitTimePitch?
+    private var engineFormat: AVAudioFormat?
     private var isStreamingSessionActive = false
 
     func record() async throws {
@@ -68,11 +70,14 @@ final class StandaloneAudio {
         if !isStreamingSessionActive {
             try beginStreamingPlayback()
         }
-        if SpeechEmotion.isProsodyEnabled && emotion != .neutral {
-            if (try? await playChunkWithProsody(data, emotion: emotion)) != nil {
+        // Zero-disk-I/O in-memory PCM playback via persistent turn-scoped AVAudioEngine + AVAudioUnitTimePitch.
+        if let buffer = Self.decodeWAVToPCMBuffer(data) {
+            let effectiveEmotion = SpeechEmotion.isProsodyEnabled ? emotion : .neutral
+            if (try? await playPCMBuffer(buffer, emotion: effectiveEmotion)) != nil {
                 return
             }
         }
+        // Fallback to AVAudioPlayer for non-PCM WAV variants.
         let player = try AVAudioPlayer(data: data)
         let delegate = PlayerFinishDelegate()
         player.delegate = delegate
@@ -95,48 +100,59 @@ final class StandaloneAudio {
         self.playbackDelegate = nil
     }
 
-    private func playChunkWithProsody(_ data: Data, emotion: SpeechEmotion) async throws {
-        let tempURL = URL.temporaryDirectory.appending(path: UUID().uuidString).appendingPathExtension("wav")
-        try data.write(to: tempURL, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-
-        let file = try AVAudioFile(forReading: tempURL)
-        let frameCount = AVAudioFrameCount(file.length)
-        guard frameCount > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
-            throw ConversationError.message("音声バッファを読み込めません")
+    private func ensureEngine(for format: AVAudioFormat) throws -> (AVAudioPlayerNode, AVAudioUnitTimePitch) {
+        if let engine = audioEngine,
+           let node = playerNode,
+           let timePitch = timePitchNode,
+           let currentFormat = engineFormat,
+           currentFormat.sampleRate == format.sampleRate,
+           currentFormat.channelCount == format.channelCount {
+            if !engine.isRunning {
+                try engine.start()
+            }
+            return (node, timePitch)
         }
-        try file.read(into: buffer)
+
+        // Rebuild only when audio format changes (once per turn in practice).
+        playerNode?.stop()
+        audioEngine?.stop()
 
         let engine = AVAudioEngine()
         let node = AVAudioPlayerNode()
         let timePitch = AVAudioUnitTimePitch()
+        engine.attach(node)
+        engine.attach(timePitch)
+        engine.connect(node, to: timePitch, format: format)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+        engine.prepare()
+        try engine.start()
+
+        audioEngine = engine
+        playerNode = node
+        timePitchNode = timePitch
+        engineFormat = format
+        return (node, timePitch)
+    }
+
+    private func playPCMBuffer(_ buffer: AVAudioPCMBuffer, emotion: SpeechEmotion) async throws {
+        let (node, timePitch) = try ensureEngine(for: buffer.format)
         let prosody = emotion.neuralProsody
         timePitch.pitch = prosody.pitchCents
         timePitch.rate = prosody.rate
-
-        engine.attach(node)
-        engine.attach(timePitch)
-        engine.connect(node, to: timePitch, format: buffer.format)
-        engine.connect(timePitch, to: engine.mainMixerNode, format: buffer.format)
-
-        try engine.start()
-        self.audioEngine = engine
-        self.playerNode = node
 
         let finishedSignal = PlayerFinishDelegate()
         self.playbackDelegate = finishedSignal
         node.scheduleBuffer(buffer, at: nil, options: []) {
             finishedSignal.resumeNow()
         }
-        node.play()
+        if !node.isPlaying {
+            node.play()
+        }
 
         defer {
-            node.stop()
-            engine.stop()
-            self.playerNode = nil
-            self.audioEngine = nil
-            self.playbackDelegate = nil
+            if self.playbackDelegate === finishedSignal {
+                self.playbackDelegate = nil
+            }
         }
 
         try await withTaskCancellationHandler {
@@ -144,11 +160,100 @@ final class StandaloneAudio {
         } onCancel: {
             Task { @MainActor [weak self] in
                 self?.playerNode?.stop()
-                self?.audioEngine?.stop()
                 self?.playbackDelegate?.resumeNow()
             }
         }
         try Task.checkCancellation()
+    }
+
+    /// Parses standard uncompressed RIFF/WAVE bytes directly in memory into a Float32 AVAudioPCMBuffer.
+    private static func decodeWAVToPCMBuffer(_ data: Data) -> AVAudioPCMBuffer? {
+        guard data.count >= 44,
+              String(data: data.prefix(4), encoding: .ascii) == "RIFF",
+              String(data: data.subdata(in: 8..<12), encoding: .ascii) == "WAVE" else {
+            return nil
+        }
+
+        var audioFormat: UInt16 = 0
+        var channels: UInt16 = 0
+        var sampleRate: UInt32 = 0
+        var bitsPerSample: UInt16 = 0
+        var pcmRange: Range<Int>?
+
+        var offset = 12
+        while offset + 8 <= data.count {
+            let chunkID = String(data: data.subdata(in: offset..<(offset + 4)), encoding: .ascii) ?? ""
+            let chunkSize = Int(readUInt32LE(data, at: offset + 4))
+            let payloadStart = offset + 8
+            let payloadEnd = min(data.count, payloadStart + chunkSize)
+            if chunkID == "fmt " && payloadEnd - payloadStart >= 16 {
+                audioFormat = readUInt16LE(data, at: payloadStart)
+                channels = readUInt16LE(data, at: payloadStart + 2)
+                sampleRate = readUInt32LE(data, at: payloadStart + 4)
+                bitsPerSample = readUInt16LE(data, at: payloadStart + 14)
+            } else if chunkID == "data" && payloadEnd > payloadStart {
+                pcmRange = payloadStart..<payloadEnd
+                break
+            }
+            offset = payloadStart + chunkSize + (chunkSize & 1)
+        }
+
+        guard let pcmRange,
+              channels == 1 || channels == 2,
+              sampleRate >= 8000,
+              (audioFormat == 1 && bitsPerSample == 16) || (audioFormat == 3 && bitsPerSample == 32) else {
+            return nil
+        }
+
+        let bytesPerSample = Int(bitsPerSample / 8)
+        let frameStride = bytesPerSample * Int(channels)
+        let frameCount = (pcmRange.upperBound - pcmRange.lowerBound) / frameStride
+        guard frameCount > 0,
+              let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: Double(sampleRate),
+                channels: AVAudioChannelCount(channels),
+                interleaved: false
+              ),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+              let channelData = buffer.floatChannelData else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+
+        let chCount = Int(channels)
+        data.withUnsafeBytes { raw in
+            let base = raw.baseAddress!.advanced(by: pcmRange.lowerBound)
+            if audioFormat == 1 {
+                let src = base.assumingMemoryBound(to: Int16.self)
+                for frame in 0..<frameCount {
+                    for ch in 0..<chCount {
+                        let sample = Int16(littleEndian: src[frame * chCount + ch])
+                        channelData[ch][frame] = Float(sample) / 32768.0
+                    }
+                }
+            } else {
+                let src = base.assumingMemoryBound(to: UInt32.self)
+                for frame in 0..<frameCount {
+                    for ch in 0..<chCount {
+                        let bits = UInt32(littleEndian: src[frame * chCount + ch])
+                        channelData[ch][frame] = Float(bitPattern: bits)
+                    }
+                }
+            }
+        }
+        return buffer
+    }
+
+    private static func readUInt16LE(_ data: Data, at offset: Int) -> UInt16 {
+        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    }
+
+    private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
     }
 
     func endStreamingPlayback() {
@@ -158,6 +263,8 @@ final class StandaloneAudio {
         playerNode = nil
         audioEngine?.stop()
         audioEngine = nil
+        timePitchNode = nil
+        engineFormat = nil
         playbackDelegate?.resumeNow()
         playbackDelegate = nil
         isStreamingSessionActive = false

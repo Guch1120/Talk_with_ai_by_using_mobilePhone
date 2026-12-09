@@ -88,6 +88,9 @@ final class AudioProbe: ObservableObject {
     private let standaloneAudio = StandaloneAudio()
     private var standaloneTask: Task<Void, Never>?
     private var recordingTimer: Task<Void, Never>?
+    private var prefixWarmupTask: Task<Void, Never>?
+    private var isUsingLiveASR = false
+    private var fillerAudioCache: [String: Data] = [:]
     @Published private(set) var isRunning = false
 
     @Published private(set) var modelStatus = FileManager.default.fileExists(
@@ -530,6 +533,7 @@ final class AudioProbe: ObservableObject {
             }
             let baseMessage = "\(model.name)（\(notes.joined(separator: "・"))）をロードしました"
             modelStatus = extraNotices.isEmpty ? baseMessage : "\(baseMessage)。\(extraNotices.joined(separator: "。"))"
+            triggerPrefixWarmup()
         } catch {
             await syncLoadedLLMState()
             modelStatus = error.localizedDescription
@@ -608,6 +612,20 @@ final class AudioProbe: ObservableObject {
         speechAuthorization = SFSpeechRecognizer.authorizationStatus()
     }
 
+    private func triggerPrefixWarmup() {
+        guard isLLMLoaded else { return }
+        let system = systemPrompt()
+        let currentHistory = history
+        prefixWarmupTask?.cancel()
+        prefixWarmupTask = Task {
+            await languageModel.warmUpPrefix(system: system, history: currentHistory)
+        }
+    }
+
+    private var isFillerEnabled: Bool {
+        UserDefaults.standard.object(forKey: "conversation.fillerEnabled") as? Bool ?? true
+    }
+
     func toggleStandaloneRecording() async {
         if isRecording {
             finishStandaloneRecording()
@@ -615,20 +633,37 @@ final class AudioProbe: ObservableObject {
         }
         guard activeConnection == nil, !isStandaloneBusy else { return }
         isStandaloneBusy = true
+        // Warm up the static system prompt + history KV cache in parallel while the user speaks.
+        triggerPrefixWarmup()
         do {
-            try await standaloneAudio.record()
-            standaloneStatus = "録音中 0:00"
+            let canLiveASR = speechModels.transcriptionModel == nil
+                && !useDirectAudioInput
+                && speech.canUseLiveRecognition
+            if canLiveASR {
+                transcript = ""
+                try await speech.startLiveRecognition { [weak self] partial in
+                    self?.transcript = partial
+                }
+                isUsingLiveASR = true
+                standaloneStatus = "聞き取り中 0:00"
+            } else {
+                isUsingLiveASR = false
+                try await standaloneAudio.record()
+                standaloneStatus = "録音中 0:00"
+            }
             isRecording = true
             let startedAt = ProcessInfo.processInfo.systemUptime
+            let prefixLabel = isUsingLiveASR ? "聞き取り中" : "録音中"
             recordingTimer = Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(1))
                     guard !Task.isCancelled else { break }
                     let elapsed = Int(ProcessInfo.processInfo.systemUptime - startedAt)
-                    standaloneStatus = String(format: "録音中 %d:%02d", elapsed / 60, elapsed % 60)
+                    standaloneStatus = String(format: "%@ %d:%02d", prefixLabel, elapsed / 60, elapsed % 60)
                 }
             }
         } catch {
+            isUsingLiveASR = false
             isStandaloneBusy = false
             standaloneStatus = error.localizedDescription
         }
@@ -639,6 +674,8 @@ final class AudioProbe: ObservableObject {
         recordingTimer?.cancel()
         recordingTimer = nil
         isRecording = false
+        let usedLiveASR = isUsingLiveASR
+        isUsingLiveASR = false
         standaloneTask = Task {
             defer {
                 isStandaloneBusy = false
@@ -647,23 +684,41 @@ final class AudioProbe: ObservableObject {
             do {
                 let skipTTS = isRunning && skipDeviceTTSForUSB
                 let useStreamingPipeline = !shouldOffloadBetweenStages && !useDirectAudioInput && !skipTTS
-                let pcm = try standaloneAudio.endRecording(keepSessionActive: useStreamingPipeline)
-                if useStreamingPipeline {
-                    try await runStreamingStandaloneTurn(pcm)
-                } else {
-                    let startedAt = ProcessInfo.processInfo.systemUptime
-                    let result = try await generateTurn(pcm, skipTTS: skipTTS) { self.standaloneStatus = $0 }
-                    let readyAt = ProcessInfo.processInfo.systemUptime
-                    if !result.wave.isEmpty {
-                        lastLatencySummary = String(format: "初声 %.2f秒", readyAt - startedAt)
-                        standaloneStatus = "応答を再生中"
-                        try await standaloneAudio.play(result.wave, emotion: lastDetectedEmotion)
+                if usedLiveASR {
+                    let turnStart = ProcessInfo.processInfo.systemUptime
+                    standaloneStatus = "認識を確定中..."
+                    let recognized = try await speech.finishLiveRecognition()
+                    let asrSeconds = ProcessInfo.processInfo.systemUptime - turnStart
+                    if useStreamingPipeline {
+                        try await runStreamingStandaloneTurn(
+                            pcm: nil,
+                            preRecognizedText: recognized,
+                            preAsrSeconds: asrSeconds,
+                            turnStartOverride: turnStart
+                        )
                     } else {
-                        lastLatencySummary = String(format: "応答 %.2f秒（PC側TTS）", readyAt - startedAt)
+                        try await runNonStreamingWithText(recognized, skipTTS: skipTTS, turnStart: turnStart)
+                    }
+                } else {
+                    let pcm = try standaloneAudio.endRecording(keepSessionActive: useStreamingPipeline)
+                    if useStreamingPipeline {
+                        try await runStreamingStandaloneTurn(pcm: pcm)
+                    } else {
+                        let startedAt = ProcessInfo.processInfo.systemUptime
+                        let result = try await generateTurn(pcm, skipTTS: skipTTS) { self.standaloneStatus = $0 }
+                        let readyAt = ProcessInfo.processInfo.systemUptime
+                        if !result.wave.isEmpty {
+                            lastLatencySummary = String(format: "初声 %.2f秒", readyAt - startedAt)
+                            standaloneStatus = "応答を再生中"
+                            try await standaloneAudio.play(result.wave, emotion: lastDetectedEmotion)
+                        } else {
+                            lastLatencySummary = String(format: "応答 %.2f秒（PC側TTS）", readyAt - startedAt)
+                        }
                     }
                 }
                 standaloneStatus = "待機中"
             } catch {
+                speech.cancelLiveRecognition()
                 speech.stopDirectSpeech()
                 standaloneAudio.endStreamingPlayback()
                 standaloneStatus = Task.isCancelled ? "停止しました" : error.localizedDescription
@@ -671,26 +726,87 @@ final class AudioProbe: ObservableObject {
         }
     }
 
+    private func runNonStreamingWithText(_ text: String, skipTTS: Bool, turnStart: TimeInterval) async throws {
+        transcript = text
+        reply = ""
+        lastWebSearchOutcome = nil
+        let system = systemPrompt()
+        standaloneStatus = "応答を生成中"
+        let llmResult = try await languageModel.replyWithWebSearch(
+            to: text,
+            system: system,
+            history: history,
+            onStatus: { [weak self] msg in
+                Task { @MainActor in self?.standaloneStatus = msg }
+            },
+            onPartialText: { [weak self] partial in
+                let display = SpeechTextPreprocessor.cleanForDisplay(partial)
+                guard !display.isEmpty else { return }
+                Task { @MainActor in self?.reply = display }
+            }
+        )
+        let displayReply = SpeechTextPreprocessor.cleanForDisplay(llmResult.reply)
+        let finalReply = displayReply.isEmpty ? llmResult.reply : displayReply
+        reply = finalReply
+        lastWebSearchOutcome = llmResult.outcome
+        await syncLoadedLLMState()
+        history = Array((history + [ConversationTurn(user: text, assistant: finalReply)]).suffix(8))
+        broadcastDialogueEvent(transcript: text, reply: finalReply, outcome: llmResult.outcome)
+        if !skipTTS {
+            if shouldOffloadBetweenStages, !speechModels.synthesisEngine.isBuiltIn {
+                await unloadModel()
+            }
+            standaloneStatus = "応答音声を合成中"
+            let wave = try await synthesizeTurn(finalReply)
+            if shouldOffloadBetweenStages, !speechModels.synthesisEngine.isBuiltIn {
+                speechModels.unloadTTS()
+            }
+            let readyAt = ProcessInfo.processInfo.systemUptime
+            lastLatencySummary = String(format: "初声 %.2f秒", readyAt - turnStart)
+            standaloneStatus = "応答を再生中"
+            try await standaloneAudio.play(wave, emotion: lastDetectedEmotion)
+        } else {
+            let readyAt = ProcessInfo.processInfo.systemUptime
+            lastLatencySummary = String(format: "応答 %.2f秒（PC側TTS）", readyAt - turnStart)
+        }
+    }
+
     /// 3-stage concurrent pipeline (LLM streaming || phrase TTS synthesis || audio playback)
     /// for lowest Time-To-First-Audio (TTFA) on iPhone standalone conversation.
-    private func runStreamingStandaloneTurn(_ pcm: Data) async throws {
-        let turnStart = ProcessInfo.processInfo.systemUptime
-        transcript = ""
+    private func runStreamingStandaloneTurn(
+        pcm: Data?,
+        preRecognizedText: String? = nil,
+        preAsrSeconds: Double? = nil,
+        turnStartOverride: TimeInterval? = nil
+    ) async throws {
+        let turnStart = turnStartOverride ?? ProcessInfo.processInfo.systemUptime
         reply = ""
         lastWebSearchOutcome = nil
         lastLatencySummary = nil
         lastDetectedEmotion = .neutral
 
-        standaloneStatus = "音声を認識中..."
-        let text = try await recognizeTurn(pcm)
-        try Task.checkCancellation()
-        let asrSeconds = ProcessInfo.processInfo.systemUptime - turnStart
+        let text: String
+        let asrSeconds: Double
+        if let preRecognizedText {
+            text = preRecognizedText
+            asrSeconds = preAsrSeconds ?? (ProcessInfo.processInfo.systemUptime - turnStart)
+        } else if let pcm {
+            transcript = ""
+            standaloneStatus = "音声を認識中..."
+            text = try await recognizeTurn(pcm)
+            try Task.checkCancellation()
+            asrSeconds = ProcessInfo.processInfo.systemUptime - turnStart
+        } else {
+            throw ConversationError.message("音声データがありません")
+        }
         transcript = text
 
         let system = systemPrompt()
         let currentHistory = history
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let useAppleDirect = speechModels.synthesisEngine.isBuiltIn
+        let allowFiller = isFillerEnabled
+        let thinkingEnabled = LLMGenerationSettings.load().thinkingEnabled
 
         try standaloneAudio.beginStreamingPlayback()
         defer {
@@ -699,7 +815,32 @@ final class AudioProbe: ObservableObject {
         }
 
         let (phraseStream, phraseContinuation) = AsyncStream<String>.makeStream()
+        let (waveStream, waveContinuation) = AsyncStream<(wav: Data, emotion: SpeechEmotion, isFiller: Bool)>.makeStream()
         standaloneStatus = "応答を生成中..."
+
+        var fillerPlayed = false
+        let playFillerIfNeeded: @MainActor (String) -> Void = { [weak self] fillerText in
+            guard let self, allowFiller, !fillerPlayed else { return }
+            fillerPlayed = true
+            if useAppleDirect {
+                self.speech.enqueueDirectSpeech(fillerText, emotion: .gentle)
+            } else {
+                let cacheKey = "\(self.speechModels.synthesisEngine.rawValue):\(fillerText)"
+                Task { @MainActor in
+                    if let cached = self.fillerAudioCache[cacheKey] {
+                        waveContinuation.yield((wav: cached, emotion: .gentle, isFiller: true))
+                    } else if let synthesized = try? await self.synthesizeTurn(fillerText, emotion: .gentle) {
+                        self.fillerAudioCache[cacheKey] = synthesized
+                        waveContinuation.yield((wav: synthesized, emotion: .gentle, isFiller: true))
+                    }
+                }
+            }
+        }
+
+        if thinkingEnabled {
+            let thinkingFiller = language == "en" ? "Let me think." : "えっと、考えますね。"
+            playFillerIfNeeded(thinkingFiller)
+        }
 
         let llmTask = Task { () async throws -> (reply: String, outcome: WebSearchOutcome?) in
             defer { phraseContinuation.finish() }
@@ -709,8 +850,14 @@ final class AudioProbe: ObservableObject {
                 history: currentHistory,
                 onStatus: { [weak self] message in
                     Task { @MainActor in
-                        guard let self, self.standaloneStatus != "応答を再生中" else { return }
-                        self.standaloneStatus = message
+                        guard let self else { return }
+                        if message.contains("DuckDuckGo で検索中") {
+                            let searchFiller = language == "en" ? "Let me look that up." : "少し調べてみますね。"
+                            playFillerIfNeeded(searchFiller)
+                        }
+                        if self.standaloneStatus != "応答を再生中" {
+                            self.standaloneStatus = message
+                        }
                     }
                 },
                 onPartialText: { [weak self] partial in
@@ -732,6 +879,7 @@ final class AudioProbe: ObservableObject {
             guard firstAudioSeconds == nil else { return }
             let ttfa = ProcessInfo.processInfo.systemUptime - turnStart
             firstAudioSeconds = ttfa
+            fillerPlayed = true
             self?.standaloneStatus = "応答を再生中"
             self?.lastLatencySummary = String(format: "ASR %.2f秒 ・ 初声 %.2f秒", asrSeconds, ttfa)
         }
@@ -754,12 +902,12 @@ final class AudioProbe: ObservableObject {
         } else {
             // 3-way pipeline for Kokoro / PocketTTS:
             // LLM streams phrases -> synthesis task converts each phrase -> playback task plays with emotion prosody.
-            let (waveStream, waveContinuation) = AsyncStream<(wav: Data, emotion: SpeechEmotion)>.makeStream()
-
             let playbackTask = Task { @MainActor in
                 for await item in waveStream {
                     try Task.checkCancellation()
-                    recordFirstAudio()
+                    if !item.isFiller {
+                        recordFirstAudio()
+                    }
                     try await standaloneAudio.playChunk(item.wav, emotion: item.emotion)
                 }
             }
@@ -776,7 +924,7 @@ final class AudioProbe: ObservableObject {
                 guard !prepared.spokenText.isEmpty else { continue }
                 let wav = try await synthesizeTurn(prepared.spokenText, emotion: activeEmotion)
                 try Task.checkCancellation()
-                waveContinuation.yield((wav: wav, emotion: activeEmotion))
+                waveContinuation.yield((wav: wav, emotion: activeEmotion, isFiller: false))
             }
             waveContinuation.finish()
             try await playbackTask.value
@@ -801,6 +949,7 @@ final class AudioProbe: ObservableObject {
 
     func cancelStandalonePlayback() {
         standaloneTask?.cancel()
+        speech.cancelLiveRecognition()
         speech.stopDirectSpeech()
         standaloneAudio.endStreamingPlayback()
     }

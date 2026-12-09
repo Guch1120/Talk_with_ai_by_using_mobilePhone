@@ -6,6 +6,12 @@ import Speech
 final class ConversationSpeech {
     private let synthesizer = AVSpeechSynthesizer()
     private let directDelegate = DirectSpeechDelegate()
+    private var liveEngine: AVAudioEngine?
+    private var liveRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var liveTask: SFSpeechRecognitionTask?
+    private var liveLatestText = ""
+    private var liveFinalContinuation: CheckedContinuation<String, Never>?
+    private var isLiveRecognizing = false
 
     init() {
         synthesizer.delegate = directDelegate
@@ -13,6 +19,118 @@ final class ConversationSpeech {
 
     private var locale: String {
         UserDefaults.standard.string(forKey: "conversation.language") == "en" ? "en-US" : "ja-JP"
+    }
+
+    var canUseLiveRecognition: Bool {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)) else {
+            return false
+        }
+        return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
+    }
+
+    /// Starts real-time on-device speech recognition while the user is speaking so ASR finishes
+    /// almost instantly when the user taps stop.
+    func startLiveRecognition(onPartial: @escaping @MainActor (String) -> Void) async throws {
+        cancelLiveRecognition()
+        guard await AVAudioApplication.requestRecordPermission() else {
+            throw ConversationError.message("iPhoneの設定でマイクを許可してください")
+        }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)),
+              recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
+            throw ConversationError.message("日本語のオンデバイス音声認識を利用できません")
+        }
+
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+        try session.setActive(true)
+
+        let engine = AVAudioEngine()
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        if #available(iOS 16.0, *) {
+            request.addsPunctuation = true
+        }
+
+        let inputNode = engine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+
+        engine.prepare()
+        try engine.start()
+
+        liveEngine = engine
+        liveRequest = request
+        liveLatestText = ""
+        isLiveRecognizing = true
+
+        liveTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor [weak self] in
+                guard let self, self.isLiveRecognizing else { return }
+                if let result {
+                    let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty {
+                        self.liveLatestText = text
+                        onPartial(text)
+                    }
+                    if result.isFinal {
+                        self.resolveLiveContinuation(with: self.liveLatestText)
+                    }
+                }
+                if error != nil {
+                    self.resolveLiveContinuation(with: self.liveLatestText)
+                }
+            }
+        }
+    }
+
+    func finishLiveRecognition() async throws -> String {
+        guard isLiveRecognizing else {
+            throw ConversationError.message("音声認識が開始されていません")
+        }
+        liveEngine?.inputNode.removeTap(onBus: 0)
+        liveEngine?.stop()
+        liveEngine = nil
+        liveRequest?.endAudio()
+
+        let text: String = await withCheckedContinuation { continuation in
+            liveFinalContinuation = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(450))
+                guard let self else { return }
+                self.resolveLiveContinuation(with: self.liveLatestText)
+            }
+        }
+
+        cancelLiveRecognition()
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ConversationError.message("音声を認識できませんでした")
+        }
+        return trimmed
+    }
+
+    func cancelLiveRecognition() {
+        isLiveRecognizing = false
+        liveEngine?.inputNode.removeTap(onBus: 0)
+        liveEngine?.stop()
+        liveEngine = nil
+        liveRequest?.endAudio()
+        liveRequest = nil
+        liveTask?.cancel()
+        liveTask = nil
+        resolveLiveContinuation(with: liveLatestText)
+        liveLatestText = ""
+    }
+
+    private func resolveLiveContinuation(with text: String) {
+        if let cont = liveFinalContinuation {
+            liveFinalContinuation = nil
+            cont.resume(returning: text)
+        }
     }
 
     /// Directly speaks a phrase through AVSpeechSynthesizer's internal queue with minimal latency
