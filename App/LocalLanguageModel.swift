@@ -1271,15 +1271,19 @@ private final class GGUFSession: @unchecked Sendable {
                         let lastChar = pending.last
                         let isHardPunct = lastChar.map({ "。！？.!?\n".contains($0) }) == true
                         let isSoftPunct = lastChar.map({ "、,".contains($0) }) == true
+                        let isClauseBoundary = lastChar.map({ "はがをにでとのもへやねよかて ".contains($0) }) == true
                         let shouldEmit: Bool
                         if emittedAnswerLength == 0 {
-                            // First-phrase ultra-fast flush for lowest TTFA (Time To First Audio).
-                            shouldEmit = pending.count >= 14
-                                || (pending.count >= 4 && (isHardPunct || isSoftPunct))
+                            // First phrase: fast flush at natural punctuation, or snap to a clause particle boundary
+                            // instead of cutting mid-word at a fixed character count.
+                            shouldEmit = (pending.count >= 4 && (isHardPunct || isSoftPunct))
+                                || (pending.count >= 18 && isClauseBoundary)
+                                || pending.count >= 30
                         } else {
-                            shouldEmit = pending.count >= 32
-                                || (pending.count >= 6 && isHardPunct)
+                            shouldEmit = (pending.count >= 6 && isHardPunct)
                                 || (pending.count >= 14 && isSoftPunct)
+                                || (pending.count >= 28 && isClauseBoundary)
+                                || pending.count >= 46
                         }
                         if shouldEmit {
                             let trimmedPending = pending.trimmingCharacters(in: .whitespacesAndNewlines)

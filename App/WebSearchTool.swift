@@ -179,9 +179,12 @@ enum ToolCallDialect: String, Sendable, Equatable {
             example = #"{"search":true,"query":"検索キーワード"}"#
         }
         return """
-        現在日時:\(currentDateText)
-        最新情報・天気・ニュース等が必要な時だけ次の形式でweb_searchを呼ぶ: \(example)
-        雑談・挨拶・一般知識はツール不要、そのまま回答。
+        現在日時: \(currentDateText)
+        利用可能なツール: web_search(query: string) — DuckDuckGo で最新情報・天気・ニュース・固有名詞などを検索します。
+        ルール:
+        - 最新の事実、天気、ニュース、知らない出来事・価格・発売日などインターネット検索が必要な場合のみ、回答本文を書かずに次の形式で web_search を呼び出してください:
+          \(example)
+        - 雑談、挨拶、しりとり、一般的な知識、計算など検索が不要な場合はツールを呼ばず、そのまま自然に回答してください。
         """
     }
 
