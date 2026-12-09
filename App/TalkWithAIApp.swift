@@ -657,7 +657,7 @@ final class AudioProbe: ObservableObject {
                     if !result.wave.isEmpty {
                         lastLatencySummary = String(format: "初声 %.2f秒", readyAt - startedAt)
                         standaloneStatus = "応答を再生中"
-                        try await standaloneAudio.play(result.wave)
+                        try await standaloneAudio.play(result.wave, emotion: lastDetectedEmotion)
                     } else {
                         lastLatencySummary = String(format: "応答 %.2f秒（PC側TTS）", readyAt - startedAt)
                     }
@@ -753,28 +753,30 @@ final class AudioProbe: ObservableObject {
             await speech.waitForDirectSpeechFinished()
         } else {
             // 3-way pipeline for Kokoro / PocketTTS:
-            // LLM streams phrases -> synthesis task converts each phrase -> playback task plays without gaps.
-            let (waveStream, waveContinuation) = AsyncStream<Data>.makeStream()
+            // LLM streams phrases -> synthesis task converts each phrase -> playback task plays with emotion prosody.
+            let (waveStream, waveContinuation) = AsyncStream<(wav: Data, emotion: SpeechEmotion)>.makeStream()
 
             let playbackTask = Task { @MainActor in
-                for await wav in waveStream {
+                for await item in waveStream {
                     try Task.checkCancellation()
                     recordFirstAudio()
-                    try await standaloneAudio.playChunk(wav)
+                    try await standaloneAudio.playChunk(item.wav, emotion: item.emotion)
                 }
             }
             defer { playbackTask.cancel() }
 
+            var activeEmotion: SpeechEmotion = .neutral
             for await phrase in phraseStream {
                 try Task.checkCancellation()
                 let prepared = SpeechTextPreprocessor.prepareWithEmotion(phrase, language: language)
                 if prepared.emotion != .neutral {
-                    lastDetectedEmotion = prepared.emotion
+                    activeEmotion = prepared.emotion
+                    lastDetectedEmotion = activeEmotion
                 }
                 guard !prepared.spokenText.isEmpty else { continue }
-                let wav = try await synthesizeTurn(prepared.spokenText, emotion: prepared.emotion)
+                let wav = try await synthesizeTurn(prepared.spokenText, emotion: activeEmotion)
                 try Task.checkCancellation()
-                waveContinuation.yield(wav)
+                waveContinuation.yield((wav: wav, emotion: activeEmotion))
             }
             waveContinuation.finish()
             try await playbackTask.value
@@ -1389,18 +1391,18 @@ final class AudioProbe: ObservableObject {
             throw ConversationError.message("読み上げるテキストを入力してください")
         }
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
-        let spoken = SpeechTextPreprocessor.prepare(trimmed, language: language)
-        let target = spoken.isEmpty ? trimmed : spoken
+        let prepared = SpeechTextPreprocessor.prepareWithEmotion(trimmed, language: language)
+        let target = prepared.spokenText.isEmpty ? trimmed : prepared.spokenText
         let started = ProcessInfo.processInfo.systemUptime
         let wave: Data
         if let generated = try await speechModels.synthesize(target) {
             wave = generated
         } else {
-            wave = try await speech.synthesize(target)
+            wave = try await speech.synthesize(target, emotion: prepared.emotion)
         }
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
         if playAudio {
-            try await standaloneAudio.play(wave)
+            try await standaloneAudio.play(wave, emotion: prepared.emotion)
         }
         return (target, wave.count, elapsedMs)
     }

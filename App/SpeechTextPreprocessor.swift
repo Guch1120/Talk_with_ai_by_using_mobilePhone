@@ -1,6 +1,12 @@
 import Foundation
 
 enum SpeechEmotion: String, Sendable, Equatable, Codable {
+    static let prosodyEnabledKey = "tts.emotionProsodyEnabled"
+
+    static var isProsodyEnabled: Bool {
+        UserDefaults.standard.object(forKey: prosodyEnabledKey) as? Bool ?? true
+    }
+
     case neutral
     case happy
     case excited
@@ -43,6 +49,19 @@ enum SpeechEmotion: String, Sendable, Equatable, Codable {
         case .angry: return (0.93, 0.05)
         case .surprised: return (1.15, 0.05)
         case .gentle: return (1.05, -0.02)
+        }
+    }
+
+    /// Pitch shift (in cents) and playback rate for neural TTS engines (Kokoro / PocketTTS).
+    var neuralProsody: (pitchCents: Float, rate: Float) {
+        switch self {
+        case .neutral: return (0, 1.00)
+        case .happy: return (85, 1.04)
+        case .excited: return (125, 1.07)
+        case .sad: return (-95, 0.93)
+        case .angry: return (-55, 1.05)
+        case .surprised: return (110, 1.06)
+        case .gentle: return (40, 0.96)
         }
     }
 }

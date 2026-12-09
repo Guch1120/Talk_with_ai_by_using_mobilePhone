@@ -29,7 +29,8 @@ final class ConversationSpeech {
         }
         let utterance = AVSpeechUtterance(string: trimmed)
         utterance.voice = voice
-        let prosody = emotion.appleProsody
+        let effectiveEmotion = SpeechEmotion.isProsodyEnabled ? emotion : .neutral
+        let prosody = effectiveEmotion.appleProsody
         utterance.pitchMultiplier = prosody.pitch
         let targetRate = AVSpeechUtteranceDefaultSpeechRate + prosody.rateOffset
         utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, targetRate))
@@ -97,7 +98,8 @@ final class ConversationSpeech {
         }
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = voice
-        let prosody = emotion.appleProsody
+        let effectiveEmotion = SpeechEmotion.isProsodyEnabled ? emotion : .neutral
+        let prosody = effectiveEmotion.appleProsody
         utterance.pitchMultiplier = prosody.pitch
         let targetRate = AVSpeechUtteranceDefaultSpeechRate + prosody.rateOffset
         utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, targetRate))

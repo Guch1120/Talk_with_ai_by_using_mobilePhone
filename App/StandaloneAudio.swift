@@ -6,6 +6,8 @@ final class StandaloneAudio {
     private var recorder: AVAudioRecorder?
     private var player: AVAudioPlayer?
     private var playbackDelegate: PlayerFinishDelegate?
+    private var audioEngine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
     private var isStreamingSessionActive = false
 
     func record() async throws {
@@ -62,9 +64,14 @@ final class StandaloneAudio {
         isStreamingSessionActive = true
     }
 
-    func playChunk(_ data: Data) async throws {
+    func playChunk(_ data: Data, emotion: SpeechEmotion = .neutral) async throws {
         if !isStreamingSessionActive {
             try beginStreamingPlayback()
+        }
+        if SpeechEmotion.isProsodyEnabled && emotion != .neutral {
+            if (try? await playChunkWithProsody(data, emotion: emotion)) != nil {
+                return
+            }
         }
         let player = try AVAudioPlayer(data: data)
         let delegate = PlayerFinishDelegate()
@@ -88,19 +95,79 @@ final class StandaloneAudio {
         self.playbackDelegate = nil
     }
 
+    private func playChunkWithProsody(_ data: Data, emotion: SpeechEmotion) async throws {
+        let tempURL = URL.temporaryDirectory.appending(path: UUID().uuidString).appendingPathExtension("wav")
+        try data.write(to: tempURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let file = try AVAudioFile(forReading: tempURL)
+        let frameCount = AVAudioFrameCount(file.length)
+        guard frameCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
+            throw ConversationError.message("音声バッファを読み込めません")
+        }
+        try file.read(into: buffer)
+
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        let timePitch = AVAudioUnitTimePitch()
+        let prosody = emotion.neuralProsody
+        timePitch.pitch = prosody.pitchCents
+        timePitch.rate = prosody.rate
+
+        engine.attach(node)
+        engine.attach(timePitch)
+        engine.connect(node, to: timePitch, format: buffer.format)
+        engine.connect(timePitch, to: engine.mainMixerNode, format: buffer.format)
+
+        try engine.start()
+        self.audioEngine = engine
+        self.playerNode = node
+
+        let finishedSignal = PlayerFinishDelegate()
+        self.playbackDelegate = finishedSignal
+        node.scheduleBuffer(buffer, at: nil, options: []) {
+            finishedSignal.resumeNow()
+        }
+        node.play()
+
+        defer {
+            node.stop()
+            engine.stop()
+            self.playerNode = nil
+            self.audioEngine = nil
+            self.playbackDelegate = nil
+        }
+
+        try await withTaskCancellationHandler {
+            await finishedSignal.wait()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.playerNode?.stop()
+                self?.audioEngine?.stop()
+                self?.playbackDelegate?.resumeNow()
+            }
+        }
+        try Task.checkCancellation()
+    }
+
     func endStreamingPlayback() {
         player?.stop()
         player = nil
+        playerNode?.stop()
+        playerNode = nil
+        audioEngine?.stop()
+        audioEngine = nil
         playbackDelegate?.resumeNow()
         playbackDelegate = nil
         isStreamingSessionActive = false
         deactivate()
     }
 
-    func play(_ data: Data) async throws {
+    func play(_ data: Data, emotion: SpeechEmotion = .neutral) async throws {
         try beginStreamingPlayback()
         defer { endStreamingPlayback() }
-        try await playChunk(data)
+        try await playChunk(data, emotion: emotion)
     }
 
     func deactivate() {

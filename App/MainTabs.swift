@@ -11,6 +11,7 @@ struct MainTabs: View {
     @AppStorage("conversation.language") private var language = "ja"
     @AppStorage("llm.kvCacheQuantized") private var kvCacheQuantized = true
     @AppStorage("memory.managementMode") private var memoryModeRaw = MemoryManagementMode.fastResponse.rawValue
+    @AppStorage(SpeechEmotion.prosodyEnabledKey) private var ttsEmotionProsodyEnabled = true
 
     private var memoryMode: MemoryManagementMode {
         MemoryManagementMode.resolve(memoryModeRaw)
@@ -60,6 +61,10 @@ struct MainTabs: View {
                         } label: {
                             Label("キャラクター設定", systemImage: "person.text.rectangle")
                         }
+                        Toggle("TTS 感情連動（声の高さ・速度調整）", isOn: $ttsEmotionProsodyEnabled)
+                        Text("顔文字・絵文字・感情注釈は常に読み上げテキストから除外されます。OFF にすると声の高さ・話速の感情変化だけを無効化できます（iPhone標準・Kokoro・PocketTTS 対応）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
 
                     Section("AI・推論・Web検索") {

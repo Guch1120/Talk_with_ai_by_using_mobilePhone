@@ -41,7 +41,8 @@ struct ComponentBenchmarkView: View {
     @State private var llmError: String?
 
     // TTS test state
-    @State private var ttsInput = "こんにちは、iPhoneのオンデバイスAIとKokoroのテストです。Gemma 4やLLMの読み上げを確認します。"
+    @AppStorage(SpeechEmotion.prosodyEnabledKey) private var ttsEmotionProsodyEnabled = true
+    @State private var ttsInput = "こんにちは！今日はとてもいい天気ですね😊（嬉しそうに）"
     @State private var isRunningTTS = false
     @State private var ttsSpokenText = ""
     @State private var ttsElapsedMs: Double?
@@ -459,6 +460,11 @@ struct ComponentBenchmarkView: View {
             TextField("読み上げるテキスト", text: $ttsInput, axis: .vertical)
                 .focused($isInputFocused)
                 .lineLimit(2...6)
+
+            Toggle("TTS 感情連動（声の高さ・速度調整）", isOn: $ttsEmotionProsodyEnabled)
+            Text("顔文字や感情注釈は常に除去されます。ON/OFF を切り替えて聞き比べられます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             Button {
                 Task { await runTTSTest() }
