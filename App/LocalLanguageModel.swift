@@ -456,7 +456,8 @@ actor LocalLanguageModel {
                     triggerLiteral: runtime.toolDialect.triggerLiteral
                 ),
                 includeSpecialTokens: true,
-                onPhrase: nil
+                toolTriggerLiteral: runtime.toolDialect.triggerLiteral,
+                onPhrase: onPhrase
             )
             if let query = runtime.toolDialect.extractQuery(from: firstOutput) {
                 return try await executeSearchAndAnswer(
@@ -472,11 +473,8 @@ actor LocalLanguageModel {
                     onPhrase: onPhrase
                 )
             }
-            // No tool call emitted — use the first output directly!
+            // No tool call emitted — phrases were already streamed live via onPhrase.
             let cleaned = Self.stripControlTokens(firstOutput)
-            if let onPhrase, !cleaned.isEmpty {
-                onPhrase(cleaned)
-            }
             let outcome = WebSearchOutcome(
                 mode: .auto,
                 strategyLabel: runtime.toolDialect.displayName,
@@ -912,6 +910,7 @@ private final class GGUFSession: @unchecked Sendable {
         temperatureOverride: Double? = nil,
         forceDisableThinking: Bool = false,
         includeSpecialTokens: Bool = false,
+        toolTriggerLiteral: String? = nil,
         cacheResult: Bool = true,
         onPhrase: (@Sendable (String) -> Void)?
     ) throws -> String {
@@ -961,6 +960,7 @@ private final class GGUFSession: @unchecked Sendable {
             grammar: grammar,
             temperatureOverride: temperatureOverride,
             includeSpecialTokens: includeSpecialTokens,
+            toolTriggerLiteral: toolTriggerLiteral,
             onPhrase: onPhrase
         )
     }
@@ -1167,6 +1167,7 @@ private final class GGUFSession: @unchecked Sendable {
         grammar: GrammarConstraint? = nil,
         temperatureOverride: Double? = nil,
         includeSpecialTokens: Bool = false,
+        toolTriggerLiteral: String? = nil,
         onPhrase: (@Sendable (String) -> Void)?
     ) throws -> String {
         guard let sampler = makeSampler(
@@ -1183,6 +1184,7 @@ private final class GGUFSession: @unchecked Sendable {
         var bytes = [UInt8]()
         var generatedTokens: [llama_token] = []
         var emittedAnswerLength = 0
+        var detectedToolCall = false
         for _ in 0..<generationLimit {
             if Task.isCancelled {
                 cachedTokens.removeAll()
@@ -1198,15 +1200,39 @@ private final class GGUFSession: @unchecked Sendable {
                 throw ConversationError.message("LLMの出力を変換できません")
             }
             bytes.append(contentsOf: piece.prefix(Int(count)).map { UInt8(bitPattern: $0) })
-            if let onPhrase, let fullText = String(bytes: bytes, encoding: .utf8),
+            if let onPhrase, !detectedToolCall, let fullText = String(bytes: bytes, encoding: .utf8),
                !Self.hasOpenThinkingBlock(fullText) {
                 let visible = Self.stripThinking(fullText)
-                if visible.count > emittedAnswerLength {
+                if let trigger = toolTriggerLiteral, !visible.isEmpty {
+                    if visible.contains(trigger) {
+                        detectedToolCall = true
+                    } else if trigger.hasPrefix(visible) {
+                        // Still ambiguous prefix of tool trigger; wait for next token before streaming.
+                        nextPosition = try decodeTokens([token], from: nextPosition)
+                        continue
+                    }
+                }
+                if !detectedToolCall, visible.count > emittedAnswerLength {
                     let startIdx = visible.index(visible.startIndex, offsetBy: emittedAnswerLength)
                     let pending = String(visible[startIdx...])
-                    if pending.count >= 36
-                        || (pending.count >= 6 && pending.last.map({ "。！？.!?\n".contains($0) }) == true) {
-                        onPhrase(pending)
+                    let lastChar = pending.last
+                    let isHardPunct = lastChar.map({ "。！？.!?\n".contains($0) }) == true
+                    let isSoftPunct = lastChar.map({ "、,".contains($0) }) == true
+                    let shouldEmit: Bool
+                    if emittedAnswerLength == 0 {
+                        // First-phrase fast flush for lowest TTFA (Time To First Audio).
+                        shouldEmit = pending.count >= 18
+                            || (pending.count >= 5 && (isHardPunct || isSoftPunct))
+                    } else {
+                        shouldEmit = pending.count >= 36
+                            || (pending.count >= 6 && isHardPunct)
+                            || (pending.count >= 16 && isSoftPunct)
+                    }
+                    if shouldEmit {
+                        let trimmedPending = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedPending.isEmpty {
+                            onPhrase(trimmedPending)
+                        }
                         emittedAnswerLength = visible.count
                     }
                 }
@@ -1222,7 +1248,8 @@ private final class GGUFSession: @unchecked Sendable {
 
         let raw = String(decoding: bytes, as: UTF8.self)
         let response = Self.stripThinking(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        if let onPhrase, response.count > emittedAnswerLength {
+        let isToolOutput = detectedToolCall || (toolTriggerLiteral.map { response.contains($0) } ?? false)
+        if let onPhrase, !isToolOutput, response.count > emittedAnswerLength {
             let startIdx = response.index(response.startIndex, offsetBy: emittedAnswerLength)
             let tail = String(response[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !tail.isEmpty { onPhrase(tail) }

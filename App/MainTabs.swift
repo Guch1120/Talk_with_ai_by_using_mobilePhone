@@ -989,7 +989,13 @@ private struct ConversationTab: View {
                         .buttonStyle(.bordered)
                     }
 
-                    Text("話したい長さだけ録音し、「録音を終えて送る」で送信します。")
+                    if let latency = probe.lastLatencySummary {
+                        Label(latency, systemImage: "bolt.horizontal.circle")
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.teal)
+                    }
+
+                    Text("話したい長さだけ録音し、「録音を終えて送る」で送信します（高速応答モードではフレーズ単位で並列合成・即発話します）。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

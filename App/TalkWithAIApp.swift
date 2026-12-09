@@ -106,6 +106,7 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var loadedContextSize: Int?
     @Published private(set) var loadedToolDialect: ToolCallDialect?
     @Published private(set) var lastWebSearchOutcome: WebSearchOutcome?
+    @Published private(set) var lastLatencySummary: String?
     @Published private(set) var downloadProgress: ModelDownloadProgress?
     @Published private(set) var activeDownloadFile: HubModelFile?
     @Published private(set) var downloadQueue: [HubModelFile] = []
@@ -640,22 +641,144 @@ final class AudioProbe: ObservableObject {
                 standaloneTask = nil
             }
             do {
-                let pcm = try standaloneAudio.endRecording()
                 let skipTTS = isRunning && skipDeviceTTSForUSB
-                let result = try await generateTurn(pcm, skipTTS: skipTTS) { self.standaloneStatus = $0 }
-                if !result.wave.isEmpty {
-                    standaloneStatus = "応答を再生中"
-                    try await standaloneAudio.play(result.wave)
+                let useStreamingPipeline = !shouldOffloadBetweenStages && !useDirectAudioInput && !skipTTS
+                let pcm = try standaloneAudio.endRecording(keepSessionActive: useStreamingPipeline)
+                if useStreamingPipeline {
+                    try await runStreamingStandaloneTurn(pcm)
+                } else {
+                    let startedAt = ProcessInfo.processInfo.systemUptime
+                    let result = try await generateTurn(pcm, skipTTS: skipTTS) { self.standaloneStatus = $0 }
+                    let readyAt = ProcessInfo.processInfo.systemUptime
+                    if !result.wave.isEmpty {
+                        lastLatencySummary = String(format: "初声 %.2f秒", readyAt - startedAt)
+                        standaloneStatus = "応答を再生中"
+                        try await standaloneAudio.play(result.wave)
+                    } else {
+                        lastLatencySummary = String(format: "応答 %.2f秒（PC側TTS）", readyAt - startedAt)
+                    }
                 }
                 standaloneStatus = "待機中"
             } catch {
+                speech.stopDirectSpeech()
+                standaloneAudio.endStreamingPlayback()
                 standaloneStatus = Task.isCancelled ? "停止しました" : error.localizedDescription
             }
         }
     }
 
+    /// 3-stage concurrent pipeline (LLM streaming || phrase TTS synthesis || audio playback)
+    /// for lowest Time-To-First-Audio (TTFA) on iPhone standalone conversation.
+    private func runStreamingStandaloneTurn(_ pcm: Data) async throws {
+        let turnStart = ProcessInfo.processInfo.systemUptime
+        transcript = ""
+        reply = ""
+        lastWebSearchOutcome = nil
+        lastLatencySummary = nil
+
+        standaloneStatus = "音声を認識中..."
+        let text = try await recognizeTurn(pcm)
+        try Task.checkCancellation()
+        let asrSeconds = ProcessInfo.processInfo.systemUptime - turnStart
+        transcript = text
+
+        let system = systemPrompt()
+        let currentHistory = history
+        let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+        let useAppleDirect = speechModels.synthesisEngine.isBuiltIn
+
+        try standaloneAudio.beginStreamingPlayback()
+        defer {
+            speech.stopDirectSpeech()
+            standaloneAudio.endStreamingPlayback()
+        }
+
+        let (phraseStream, phraseContinuation) = AsyncStream<String>.makeStream()
+        standaloneStatus = "応答を生成中..."
+
+        let llmTask = Task { () async throws -> (reply: String, outcome: WebSearchOutcome?) in
+            defer { phraseContinuation.finish() }
+            return try await languageModel.replyWithWebSearch(
+                to: text,
+                system: system,
+                history: currentHistory,
+                onStatus: { [weak self] message in
+                    Task { @MainActor in
+                        guard let self, self.standaloneStatus != "応答を再生中" else { return }
+                        self.standaloneStatus = message
+                    }
+                },
+                onPhrase: { phrase in
+                    phraseContinuation.yield(phrase)
+                }
+            )
+        }
+        defer { llmTask.cancel() }
+
+        var firstAudioSeconds: Double?
+        let recordFirstAudio: @MainActor () -> Void = { [weak self] in
+            guard firstAudioSeconds == nil else { return }
+            let ttfa = ProcessInfo.processInfo.systemUptime - turnStart
+            firstAudioSeconds = ttfa
+            self?.standaloneStatus = "応答を再生中"
+            self?.lastLatencySummary = String(format: "ASR %.2f秒 ・ 初声 %.2f秒", asrSeconds, ttfa)
+        }
+
+        if useAppleDirect {
+            // Zero-file direct AVSpeechSynthesizer queue: speaks each phrase within ~50-100ms of arrival.
+            for await phrase in phraseStream {
+                try Task.checkCancellation()
+                let spoken = SpeechTextPreprocessor.prepare(phrase, language: language)
+                let target = spoken.isEmpty ? phrase : spoken
+                speech.enqueueDirectSpeech(target, onFirstStart: recordFirstAudio)
+            }
+            try Task.checkCancellation()
+            await speech.waitForDirectSpeechFinished()
+        } else {
+            // 3-way pipeline for Kokoro / PocketTTS:
+            // LLM streams phrases -> synthesis task converts each phrase -> playback task plays without gaps.
+            let (waveStream, waveContinuation) = AsyncStream<Data>.makeStream()
+
+            let playbackTask = Task { @MainActor in
+                for await wav in waveStream {
+                    try Task.checkCancellation()
+                    recordFirstAudio()
+                    try await standaloneAudio.playChunk(wav)
+                }
+            }
+            defer { playbackTask.cancel() }
+
+            for await phrase in phraseStream {
+                try Task.checkCancellation()
+                let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let wav = try await synthesizeTurn(trimmed)
+                try Task.checkCancellation()
+                waveContinuation.yield(wav)
+            }
+            waveContinuation.finish()
+            try await playbackTask.value
+        }
+
+        let llmResult = try await llmTask.value
+        reply = llmResult.reply
+        lastWebSearchOutcome = llmResult.outcome
+        await syncLoadedLLMState()
+        history = Array((history + [ConversationTurn(user: text, assistant: llmResult.reply)]).suffix(8))
+        broadcastDialogueEvent(transcript: text, reply: llmResult.reply, outcome: llmResult.outcome)
+
+        let totalSeconds = ProcessInfo.processInfo.systemUptime - turnStart
+        if let ttfa = firstAudioSeconds {
+            lastLatencySummary = String(format: "ASR %.2f秒 ・ 初声 %.2f秒 ・ 全体 %.2f秒", asrSeconds, ttfa, totalSeconds)
+        } else {
+            lastLatencySummary = String(format: "ASR %.2f秒 ・ 全体 %.2f秒", asrSeconds, totalSeconds)
+        }
+    }
+
     func cancelStandalonePlayback() {
         standaloneTask?.cancel()
+        speech.stopDirectSpeech()
+        standaloneAudio.endStreamingPlayback()
     }
 
     func start() {

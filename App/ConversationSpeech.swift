@@ -5,9 +5,39 @@ import Speech
 @MainActor
 final class ConversationSpeech {
     private let synthesizer = AVSpeechSynthesizer()
+    private let directDelegate = DirectSpeechDelegate()
+
+    init() {
+        synthesizer.delegate = directDelegate
+    }
 
     private var locale: String {
         UserDefaults.standard.string(forKey: "conversation.language") == "en" ? "en-US" : "ja-JP"
+    }
+
+    /// Directly speaks a phrase through AVSpeechSynthesizer's internal queue with minimal latency
+    /// (skips temporary WAV file rendering and AVAudioPlayer overhead).
+    func enqueueDirectSpeech(_ text: String, onFirstStart: (@MainActor () -> Void)? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let voice = AVSpeechSynthesisVoice(language: locale) else { return }
+        if let onFirstStart {
+            directDelegate.onFirstStart = onFirstStart
+        }
+        let utterance = AVSpeechUtterance(string: trimmed)
+        utterance.voice = voice
+        utterance.preUtteranceDelay = 0
+        utterance.postUtteranceDelay = 0.02
+        directDelegate.pendingCount += 1
+        synthesizer.speak(utterance)
+    }
+
+    func waitForDirectSpeechFinished() async {
+        await directDelegate.waitUntilDrained()
+    }
+
+    func stopDirectSpeech() {
+        synthesizer.stopSpeaking(at: .immediate)
+        directDelegate.reset()
     }
 
     static func authorize() async -> Bool {
@@ -121,5 +151,60 @@ private final class SynthesisWriter: @unchecked Sendable {
         defer { lock.unlock() }
         finished = true
         file = nil
+    }
+}
+
+private final class DirectSpeechDelegate: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+    var pendingCount = 0
+    var onFirstStart: (@MainActor () -> Void)?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let callback = self.onFirstStart {
+                self.onFirstStart = nil
+                callback()
+            }
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.decrementAndResumeIfIdle()
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.reset()
+        }
+    }
+
+    @MainActor
+    func waitUntilDrained() async {
+        guard pendingCount > 0 else { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    @MainActor
+    func reset() {
+        pendingCount = 0
+        onFirstStart = nil
+        let current = waiters
+        waiters.removeAll()
+        current.forEach { $0.resume() }
+    }
+
+    @MainActor
+    private func decrementAndResumeIfIdle() {
+        pendingCount = max(0, pendingCount - 1)
+        if pendingCount == 0 {
+            let current = waiters
+            waiters.removeAll()
+            current.forEach { $0.resume() }
+        }
     }
 }
