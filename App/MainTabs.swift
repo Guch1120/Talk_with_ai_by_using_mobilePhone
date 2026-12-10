@@ -1146,16 +1146,76 @@ private struct ModelsTab: View {
         var id: String { rawValue }
     }
 
+    enum ActiveFileImport: Identifiable {
+        case llm
+        case pocketVoice
+        case irodoriGGUF
+        case irodoriRefVoice
+
+        var id: Int { hashValue }
+
+        var contentTypes: [UTType] {
+            switch self {
+            case .llm, .irodoriGGUF:
+                return [.data]
+            case .pocketVoice, .irodoriRefVoice:
+                return [.audio, .data]
+            }
+        }
+    }
+
     @ObservedObject var probe: AudioProbe
     @ObservedObject var speechModels: SpeechModelStore
     @ObservedObject var fullDuplex: FullDuplexStore
+    @StateObject private var presetStore = PresetStore()
     @State private var selectedCategory: Category = .presets
     @State private var showModelSummary = true
     @State private var savedLLMSort: SavedLLMSort = .downloadedNewest
     @State private var savedLLMQuantFilter: GGUFQuantFilter = .all
-    @State private var importingLLM = false
-    @State private var importingVoice = false
+    @State private var activeImport: ActiveFileImport?
+    @State private var isFileImporterPresented = false
+    @State private var editingPreset: RecommendedPreset?
+    @State private var creatingPreset: RecommendedPreset?
     @AppStorage("llm.kvCacheQuantized") private var kvCacheQuantized = true
+
+    private func startImport(_ kind: ActiveFileImport) {
+        activeImport = kind
+        isFileImporterPresented = true
+    }
+
+    private func buildPresetFromCurrentConfig() -> RecommendedPreset {
+        let isHaru = (UserDefaults.standard.string(forKey: "conversation.mode") == "Full-Duplex (Haru)")
+        if isHaru {
+            return RecommendedPreset(
+                id: "custom-" + UUID().uuidString,
+                title: "現在の構成（Haru-4B）",
+                badge: "カスタム",
+                subtitle: "現在選択中の Full-Duplex 構成を保存したプリセットです。",
+                estimatedMemoryBytes: ModelMemoryEstimator.haruMemoryBytes(),
+                kind: .fullDuplex(engineRawValue: fullDuplex.selectedEngine == .gguf ? "gguf" : "mlx")
+            )
+        }
+        let currentWhisper = speechModels.installedWhisperModels.first(where: { $0.id == speechModels.transcriptionModel })
+        let currentMode = MemoryManagementMode.resolve(UserDefaults.standard.string(forKey: "memory.managementMode"))
+        let totalMem = probe.estimatedASRBytes + probe.estimatedLLMBytes + probe.estimatedTTSBytes
+        return RecommendedPreset(
+            id: "custom-" + UUID().uuidString,
+            title: "現在の構成（\(probe.activeModelDisplayName)）",
+            badge: "カスタム",
+            subtitle: "現在選択中の ASR / LLM / TTS の組み合わせです。",
+            estimatedMemoryBytes: max(800 * 1_048_576, totalMem),
+            kind: .pipeline(RecommendedPreset.PipelineSpec(
+                llmRepository: "unsloth/Qwen3-4B-GGUF",
+                llmPreferredQuant: "q4_k_m",
+                whisperRepository: currentWhisper?.repository,
+                whisperFolder: currentWhisper?.displayName,
+                ttsEngine: speechModels.synthesisEngine,
+                irodoriRepository: speechModels.synthesisEngine == .irodoriV5 ? "sakasegawa/Irodori-TTS-v5-Small-GGUF" : nil,
+                irodoriPreferredQuant: speechModels.synthesisEngine == .irodoriV5 ? "q4_k" : nil,
+                recommendedMode: currentMode
+            ))
+        )
+    }
 
     private var displayedInstalledModels: [InstalledLLM] {
         let filtered = probe.installedModels.filter { $0.matchesQuantFilter(savedLLMQuantFilter) }
@@ -1250,11 +1310,32 @@ private struct ModelsTab: View {
         }
         .navigationTitle("モデル")
         .onAppear { probe.refreshStorage() }
-        .fileImporter(isPresented: $importingLLM, allowedContentTypes: [.data]) { result in
-            Task { await probe.importModel(result) }
+        .fileImporter(
+            isPresented: $isFileImporterPresented,
+            allowedContentTypes: activeImport?.contentTypes ?? [.data]
+        ) { result in
+            guard let kind = activeImport else { return }
+            activeImport = nil
+            switch kind {
+            case .llm:
+                Task { await probe.importModel(result) }
+            case .pocketVoice:
+                Task { await speechModels.importClonedVoice(result) }
+            case .irodoriGGUF:
+                Task { await speechModels.importIrodoriModel(result) }
+            case .irodoriRefVoice:
+                Task { await speechModels.importIrodoriReferenceVoice(result) }
+            }
         }
-        .fileImporter(isPresented: $importingVoice, allowedContentTypes: [.audio, .data]) { result in
-            Task { await speechModels.importClonedVoice(result) }
+        .sheet(item: $editingPreset) { preset in
+            PresetEditorSheet(preset: preset) { updated in
+                presetStore.save(updated)
+            }
+        }
+        .sheet(item: $creatingPreset) { draft in
+            PresetEditorSheet(preset: draft) { created in
+                presetStore.save(created)
+            }
         }
     }
 
@@ -1267,7 +1348,43 @@ private struct ModelsTab: View {
                     .foregroundStyle(.secondary)
             }
 
-            ForEach(RecommendedPreset.all) { preset in
+            HStack(spacing: 8) {
+                Button {
+                    creatingPreset = buildPresetFromCurrentConfig()
+                } label: {
+                    Label("現在の構成を保存", systemImage: "square.and.arrow.down")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    creatingPreset = RecommendedPreset(
+                        id: "custom-" + UUID().uuidString,
+                        title: "新しいプリセット",
+                        badge: "カスタム",
+                        subtitle: "",
+                        estimatedMemoryBytes: 2_500 * 1_048_576,
+                        kind: .pipeline(RecommendedPreset.PipelineSpec(
+                            llmRepository: "unsloth/Qwen3-4B-GGUF",
+                            llmPreferredQuant: "q4_k_m",
+                            whisperRepository: nil,
+                            whisperFolder: nil,
+                            ttsEngine: .irodoriV5,
+                            irodoriRepository: "sakasegawa/Irodori-TTS-v5-Small-GGUF",
+                            irodoriPreferredQuant: "q4_k",
+                            recommendedMode: .fastResponse
+                        ))
+                    )
+                } label: {
+                    Label("新規作成", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            ForEach(presetStore.presets) { preset in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(preset.title)
@@ -1276,9 +1393,11 @@ private struct ModelsTab: View {
                         StatusBadge(text: preset.badge, color: .accentColor)
                     }
 
-                    Text(preset.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if !preset.subtitle.isEmpty {
+                        Text(preset.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     Text(preset.summaryLine)
                         .font(.caption2.weight(.medium))
@@ -1290,22 +1409,50 @@ private struct ModelsTab: View {
                         label: "構成メモリ目安"
                     )
 
-                    Button {
-                        Task { await probe.applyPreset(preset) }
-                    } label: {
-                        Label("このプリセットを適用", systemImage: "wand.and.stars")
-                            .font(.caption.weight(.semibold))
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await probe.applyPreset(preset) }
+                        } label: {
+                            Label("適用", systemImage: "wand.and.stars")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(probe.isPreparingModel || speechModels.isPreparing || fullDuplex.isDownloading)
+
+                        Button {
+                            editingPreset = preset
+                        } label: {
+                            Label("編集", systemImage: "pencil")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            presetStore.delete(id: preset.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(probe.isPreparingModel || speechModels.isPreparing || fullDuplex.isDownloading)
                 }
                 .padding(.vertical, 4)
             }
+
+            Button(role: .destructive) {
+                presetStore.resetToDefaults()
+            } label: {
+                Label("初期プリセットに戻す", systemImage: "arrow.counterclockwise")
+                    .font(.caption)
+            }
         } header: {
-            Text("おすすめプリセット（ワンタップ導入）")
+            Text("おすすめプリセット（編集・追加可能）")
         } footer: {
-            Text("未保存のモデルは自動でダウンロード・設定されます。個別に探したい場合は上の「LLM / ASR / TTS / Haru」タブから選べます。")
+            Text("プリセットは自由に編集・新規作成できます。未保存のモデルは適用時に自動でダウンロード・設定されます。")
         }
     }
 
@@ -1509,7 +1656,7 @@ private struct ModelsTab: View {
             }
 
             Button {
-                importingLLM = true
+                startImport(.llm)
             } label: {
                 Label("ファイルからGGUFを読み込む", systemImage: "folder")
             }
@@ -1689,17 +1836,125 @@ private struct ModelsTab: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(speechModels.isPreparing || (engine == .pocketClone && !speechModels.hasClonedVoice))
+                            .disabled(
+                                speechModels.isPreparing
+                                || (engine == .pocketClone && !speechModels.hasClonedVoice)
+                                || (engine == .irodoriV5 && speechModels.installedIrodoriModels.isEmpty)
+                            )
                         }
+                    }
+                    if engine == .irodoriV5 && speechModels.installedIrodoriModels.isEmpty {
+                        Text("下の「Irodori-TTS v5」セクションから GGUF モデルを取得すると選択できます。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.vertical, 4)
             }
         }
 
-        Section("ボイスクローニング（英語）") {
+        Section("Irodori-TTS v5（高品質日本語・声質自由）") {
+            NavigationLink {
+                IrodoriModelBrowser(speechModels: speechModels)
+            } label: {
+                Label("Hugging Face から Irodori GGUF を探す", systemImage: "magnifyingglass")
+                    .font(.subheadline.weight(.medium))
+            }
+
             Button {
-                importingVoice = true
+                startImport(.irodoriGGUF)
+            } label: {
+                Label("ローカルの .gguf をインポート", systemImage: "folder.badge.plus")
+                    .font(.subheadline)
+            }
+            .disabled(speechModels.isPreparing)
+
+            if speechModels.installedIrodoriModels.isEmpty {
+                Text("まだ Irodori-TTS の GGUF モデルが保存されていません。sakasegawa/Irodori-TTS-v5-Small-GGUF の Q4_K (約1.1GB) がおすすめです。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(speechModels.installedIrodoriModels) { model in
+                    let isActive = (speechModels.synthesisEngine == .irodoriV5 && speechModels.activeIrodoriModelID == model.id)
+                    let isLoaded = isActive && speechModels.isIrodoriLoaded
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text(model.name)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            if isLoaded {
+                                StatusBadge(text: "ロード済", color: .green)
+                            } else if isActive {
+                                StatusBadge(text: "選択中", color: .blue)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Text(modelBytes(model.size))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            if let quant = model.quantTag {
+                                StatusBadge(text: quant, color: .secondary)
+                            }
+                            if model.isMeanFlow {
+                                StatusBadge(text: "MeanFlow 高速", color: .orange)
+                            }
+                            if model.isSref {
+                                StatusBadge(text: "Sref 声クローン", color: .purple)
+                            }
+                            Text(model.fit.label)
+                                .font(.caption2)
+                                .foregroundStyle(model.fit.color)
+                        }
+
+                        HStack(spacing: 8) {
+                            if isLoaded {
+                                Button(role: .destructive) {
+                                    speechModels.unloadTTS()
+                                } label: {
+                                    Label("メモリ解放", systemImage: "eject")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(speechModels.isPreparing)
+                            } else {
+                                Button {
+                                    Task { await speechModels.selectIrodoriModel(model) }
+                                } label: {
+                                    Label("ロードして使用", systemImage: "play.fill")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(speechModels.isPreparing)
+                            }
+
+                            Spacer()
+
+                            Button(role: .destructive) {
+                                Task { await speechModels.deleteIrodoriModel(model) }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(speechModels.isPreparing)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            IrodoriTTSSettingsView(speechModels: speechModels) {
+                startImport(.irodoriRefVoice)
+            }
+        }
+
+        Section("ボイスクローニング（英語 / PocketTTS）") {
+            Button {
+                startImport(.pocketVoice)
             } label: {
                 Label("声を複製する（音声 / PocketTTS .bin）", systemImage: "waveform.badge.plus")
             }

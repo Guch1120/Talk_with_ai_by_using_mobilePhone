@@ -3,6 +3,16 @@ import Foundation
 import SwiftUI
 import os
 
+extension ModelMemoryFit {
+    var color: Color {
+        switch self {
+        case .comfortable: return .green
+        case .tight: return .orange
+        case .tooLarge: return .red
+        }
+    }
+}
+
 struct DeviceMemorySnapshot: Sendable, Equatable {
     let physicalMemory: Int64
     let appFootprint: Int64
@@ -79,6 +89,13 @@ enum ModelMemoryEstimator {
         case .apple: return 40 * 1_048_576
         case .kokoroJapanese, .kokoroEnglish: return 550 * 1_048_576
         case .pocketClone: return 450 * 1_048_576
+        case .irodoriV5:
+            if let url = IrodoriSpeechEngine.activeModelURL,
+               let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+               size > 0 {
+                return Int64(Double(size) * 1.35)
+            }
+            return 1_550 * 1_048_576
         }
     }
 

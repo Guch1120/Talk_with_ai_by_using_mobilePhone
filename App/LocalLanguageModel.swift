@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import llama
 import os
@@ -732,10 +733,21 @@ private final class GGUFSession: @unchecked Sendable {
 
     private let batchSize: Int32 = 512
 
+    private static func performanceCoreCount() -> Int {
+        var count: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nil, 0) == 0, count > 0 {
+            return Int(count)
+        }
+        return max(2, ProcessInfo.processInfo.activeProcessorCount / 2)
+    }
+
     init(url: URL, projectorURL: URL? = nil, contextSize: Int = LLMGenerationSettings.defaultContextSizeTokens) throws {
         _ = Self.backend
         LlamaLogCapture.reset()
         var parameters = llama_model_default_params()
+        parameters.use_mmap = true
+        parameters.use_mlock = false
         #if targetEnvironment(simulator)
         parameters.n_gpu_layers = 0
         #else
@@ -747,10 +759,15 @@ private final class GGUFSession: @unchecked Sendable {
                 detail.map { "GGUFモデルをロードできません: \($0)" } ?? "GGUFモデルをロードできません"
             )
         }
-        let threads = Int32(max(2, min(6, ProcessInfo.processInfo.activeProcessorCount - 2)))
+        // Query actual Apple Silicon P-core count (2 on iPhone A13-A18, 4 on iPad M-series)
+        // so token decode stays on P-cores without E-core Metal sync stalls.
+        let pCoreCount = Self.performanceCoreCount()
+        let decodeThreads = Int32(max(2, min(4, pCoreCount)))
+        let batchThreads = Int32(max(decodeThreads, min(4, ProcessInfo.processInfo.activeProcessorCount / 2)))
         let preferQ8KV = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
         let clampedRequested = min(8192, max(1024, contextSize))
         let bSize = UInt32(512)
+        let ubSize = UInt32(256)
 
         // Memory safety guard: verify remaining Jetsam headroom before allocating a large KV cache.
         let availableBytes = Int64(os_proc_available_memory())
@@ -776,10 +793,15 @@ private final class GGUFSession: @unchecked Sendable {
             var options = llama_context_default_params()
             options.n_ctx = UInt32(ctx)
             options.n_batch = bSize
-            options.n_ubatch = bSize
-            options.n_threads = threads
-            options.n_threads_batch = threads
+            options.n_ubatch = ubSize
+            options.n_threads = decodeThreads
+            options.n_threads_batch = batchThreads
             options.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+            options.no_perf = true
+            #if !targetEnvironment(simulator)
+            options.offload_kqv = true
+            options.op_offload = true
+            #endif
             if quantizedKV {
                 options.type_k = GGML_TYPE_Q8_0
                 options.type_v = GGML_TYPE_Q8_0
@@ -828,7 +850,7 @@ private final class GGUFSession: @unchecked Sendable {
             #else
             mtmdParams.use_gpu = true
             #endif
-            mtmdParams.n_threads = threads
+            mtmdParams.n_threads = batchThreads
             mtmdParams.print_timings = false
             LlamaLogCapture.reset()
             if let mtmd = mtmd_init_from_file(projectorURL.path, model, mtmdParams) {

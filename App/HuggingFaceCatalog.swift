@@ -601,6 +601,23 @@ enum HuggingFaceCatalog {
         return models.filter { $0.gated != .restricted && validRepository($0.id) }
     }
 
+    static func irodoriRepositories(
+        _ query: String,
+        sort: HubSortOrder = .downloads
+    ) async throws -> [HubRepository] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searchTerm = trimmed.isEmpty ? "Irodori-TTS" : trimmed
+        let items: [URLQueryItem] = [
+            .init(name: "search", value: searchTerm),
+            .init(name: "filter", value: "gguf"),
+            .init(name: "sort", value: sort.apiValue),
+            .init(name: "direction", value: "-1"),
+            .init(name: "limit", value: "50")
+        ]
+        let models: [HubRepository] = try await read("/api/models", items: items)
+        return models.filter { $0.gated != .restricted && validRepository($0.id) }
+    }
+
     static func whisperVariants(in repository: String) async throws -> [WhisperVariant] {
         struct Directory: Decodable { let type: String; let path: String }
         guard validRepository(repository) else { throw URLError(.badURL) }

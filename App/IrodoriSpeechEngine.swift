@@ -1,0 +1,445 @@
+import AVFoundation
+import Darwin
+import Foundation
+import IrodoriSpeechCpp
+
+struct InstalledIrodoriModel: Identifiable, Sendable, Equatable {
+    let url: URL
+    let size: Int64
+    let addedAt: Date
+
+    var id: String { url.lastPathComponent }
+    var name: String { url.deletingPathExtension().lastPathComponent }
+    var quantTag: String? { HubModelFile.extractQuantTag(from: name) }
+    var isMeanFlow: Bool {
+        let lower = name.lowercased()
+        return lower.contains("-mf") || lower.contains("_mf") || lower.contains("meanflow")
+    }
+    var isSref: Bool { name.lowercased().contains("sref") }
+    var fit: ModelMemoryFit { ModelMemoryFit.estimate(sizeBytes: size) }
+}
+
+struct IrodoriSynthesisConfig: Sendable, Equatable {
+    static let voiceCaptionKey = "irodori.voiceCaption"
+    static let instructionsKey = "irodori.instructions"
+    static let stepsKey = "irodori.steps"
+    static let useReferenceVoiceKey = "irodori.useReferenceVoice"
+
+    static let defaultVoiceCaption = "明るくクリアな若い女性の声"
+    static let defaultInstructions = ""
+    /// 0 means "use the model's built-in default steps" (e.g. 40 for v5, 4-8 for MF).
+    static let defaultSteps = 0
+
+    let voiceCaption: String
+    let instructions: String
+    let steps: Int
+    let useReferenceVoice: Bool
+
+    static func load(from defaults: UserDefaults = .standard) -> IrodoriSynthesisConfig {
+        let caption = defaults.string(forKey: voiceCaptionKey) ?? defaultVoiceCaption
+        let instructions = defaults.string(forKey: instructionsKey) ?? defaultInstructions
+        let steps = defaults.object(forKey: stepsKey) as? Int ?? defaultSteps
+        let useRef = defaults.object(forKey: useReferenceVoiceKey) as? Bool ?? false
+        return IrodoriSynthesisConfig(
+            voiceCaption: caption,
+            instructions: instructions,
+            steps: max(0, min(64, steps)),
+            useReferenceVoice: useRef
+        )
+    }
+}
+
+extension SpeechEmotion {
+    /// Native acting instruction passed directly to Irodori-TTS v5's Style Caption Encoder.
+    var irodoriInstruction: String? {
+        switch self {
+        case .neutral: return nil
+        case .happy: return "明るく嬉しそうに、軽やかなトーンで"
+        case .excited: return "とても元気よく、弾むように明るく"
+        case .sad: return "少し寂しそうに、落ち着いた低めの声でゆっくりと"
+        case .angry: return "少し強めの口調で、はっきりと"
+        case .surprised: return "驚いたように、少し高めの声で"
+        case .gentle: return "優しく穏やかに、柔らかく"
+        }
+    }
+}
+
+private final class AudioCollectorBox {
+    var samples: [Float] = []
+    var cancelled = false
+}
+
+/// On-device Irodori-TTS v5 engine powered by `speech.cpp v0.15.0` (GGML + Metal).
+actor IrodoriSpeechEngine {
+    static let directory = URL.applicationSupportDirectory.appending(path: "IrodoriModels")
+    static let activeModelKey = "irodori.activeGGUF"
+    static let referenceVoiceURL = directory.appending(path: "custom_irodori.voice.gguf")
+    static let referenceWavURL = directory.appending(path: "custom_irodori_ref.wav")
+
+    private var model: OpaquePointer?
+    private var loadedModelID: String?
+    private var sampleRate: Int = 48_000
+    private var supportedOptions: Set<UInt32> = []
+    private var loadedCustomVoice = false
+
+    static var activeModelURL: URL? {
+        guard let name = UserDefaults.standard.string(forKey: activeModelKey), !name.isEmpty else {
+            return registeredModels().first?.url
+        }
+        let candidate = directory.appending(path: (name as NSString).lastPathComponent)
+        if FileManager.default.fileExists(atPath: candidate.path) {
+            return candidate
+        }
+        return registeredModels().first?.url
+    }
+
+    static var hasReferenceVoice: Bool {
+        FileManager.default.fileExists(atPath: referenceVoiceURL.path)
+            || FileManager.default.fileExists(atPath: referenceWavURL.path)
+    }
+
+    static func registeredModels() -> [InstalledIrodoriModel] {
+        let keys: [URLResourceKey] = [.fileSizeKey, .isRegularFileKey, .creationDateKey, .contentModificationDateKey]
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        return files.compactMap { url -> InstalledIrodoriModel? in
+            let name = url.lastPathComponent.lowercased()
+            guard name.hasSuffix(".gguf"), !name.hasSuffix(".voice.gguf"),
+                  let values = try? url.resourceValues(forKeys: Set(keys)),
+                  values.isRegularFile == true, let size = values.fileSize else { return nil }
+            let added = values.creationDate ?? values.contentModificationDate ?? .distantPast
+            return InstalledIrodoriModel(url: url, size: Int64(size), addedAt: added)
+        }.sorted { $0.addedAt > $1.addedAt }
+    }
+
+    static func install(_ source: URL, name: String? = nil, move: Bool = false) throws -> InstalledIrodoriModel {
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        let basename = ((name ?? source.lastPathComponent) as NSString).lastPathComponent
+        guard (basename as NSString).pathExtension.lowercased() == "gguf", !basename.hasPrefix(".") else {
+            throw ConversationError.message("Irodori-TTS用のGGUFファイルを選んでください")
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var destination = directory.appending(path: basename)
+        if FileManager.default.fileExists(atPath: destination.path) {
+            let stem = (basename as NSString).deletingPathExtension
+            destination = directory.appending(path: stem + "-" + UUID().uuidString.prefix(6) + ".gguf")
+        }
+        let staging = directory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        if move {
+            try FileManager.default.moveItem(at: source, to: staging)
+        } else {
+            try FileManager.default.copyItem(at: source, to: staging)
+        }
+        let header = try FileHandle(forReadingFrom: staging)
+        defer { try? header.close() }
+        guard try header.read(upToCount: 4) == Data("GGUF".utf8) else {
+            throw ConversationError.message("有効なGGUFファイルではありません")
+        }
+        try FileManager.default.moveItem(at: staging, to: destination)
+        let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        UserDefaults.standard.set(destination.lastPathComponent, forKey: activeModelKey)
+        return InstalledIrodoriModel(url: destination, size: size, addedAt: Date())
+    }
+
+    static func delete(_ model: InstalledIrodoriModel) throws {
+        if FileManager.default.fileExists(atPath: model.url.path) {
+            try FileManager.default.removeItem(at: model.url)
+        }
+        if UserDefaults.standard.string(forKey: activeModelKey) == model.id {
+            UserDefaults.standard.removeObject(forKey: activeModelKey)
+        }
+    }
+
+    func loadedModelIdentifier() -> String? {
+        loadedModelID
+    }
+
+    func unload() {
+        if let model {
+            speech_model_free(model)
+        }
+        model = nil
+        loadedModelID = nil
+        supportedOptions.removeAll()
+        loadedCustomVoice = false
+    }
+
+    private static func performanceCoreCount() -> Int {
+        var count: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nil, 0) == 0, count > 0 {
+            return Int(count)
+        }
+        return max(2, ProcessInfo.processInfo.activeProcessorCount / 2)
+    }
+
+    func load(modelURL: URL) throws {
+        if loadedModelID == modelURL.lastPathComponent, model != nil {
+            return
+        }
+        unload()
+        guard FileManager.default.fileExists(atPath: modelURL.path) else {
+            throw ConversationError.message("Irodori-TTS の GGUF モデルが見つかりません")
+        }
+
+        // Query actual Apple Silicon P-core count to avoid E-core synchronization stalls with Metal.
+        let pCoreThreads = Int32(max(2, min(4, Self.performanceCoreCount())))
+        var params: OpaquePointer?
+        if speech_load_params_new(&params) == SPEECH_OK, let params {
+            _ = speech_load_params_set_threads(params, pCoreThreads)
+            #if !targetEnvironment(simulator)
+            _ = "MTL0".withCString { speech_load_params_set_device(params, $0) }
+            #endif
+        }
+        defer { if let params { speech_load_params_free(params) } }
+
+        var loaded: OpaquePointer?
+        var status = modelURL.path.withCString { pathPtr in
+            speech_model_load(pathPtr, params, &loaded)
+        }
+        if status != SPEECH_OK || loaded == nil {
+            // Fallback to library default device selection if MTL0 was unavailable.
+            status = modelURL.path.withCString { pathPtr in
+                speech_model_load(pathPtr, nil, &loaded)
+            }
+        }
+        guard status == SPEECH_OK, let loaded else {
+            let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
+            throw ConversationError.message("Irodori-TTS モデルをロードできません: \(reason)")
+        }
+
+        var info: OpaquePointer?
+        var detectedRate = 48_000
+        var options: Set<UInt32> = []
+        if speech_model_get_info(loaded, &info) == SPEECH_OK, let info {
+            let sr = Int(speech_model_info_sample_rate(info))
+            if sr >= 8_000 { detectedRate = sr }
+            let count = speech_model_info_option_count(info)
+            for idx in 0..<count {
+                let opt = speech_model_info_option(info, idx)
+                options.insert(opt.rawValue)
+            }
+            speech_model_info_free(info)
+        }
+
+        self.model = loaded
+        self.loadedModelID = modelURL.lastPathComponent
+        self.sampleRate = detectedRate
+        self.supportedOptions = options
+        self.loadedCustomVoice = false
+
+        // Attach pre-built custom reference voice if present.
+        attachCustomVoiceIfAvailable()
+    }
+
+    private func attachCustomVoiceIfAvailable() {
+        guard let model, !loadedCustomVoice else { return }
+        if FileManager.default.fileExists(atPath: Self.referenceVoiceURL.path) {
+            let status = "custom".withCString { namePtr in
+                Self.referenceVoiceURL.path.withCString { pathPtr in
+                    speech_voice_add(model, namePtr, pathPtr)
+                }
+            }
+            if status == SPEECH_OK {
+                loadedCustomVoice = true
+            }
+        }
+    }
+
+    /// Converts an arbitrary user audio file (WAV/M4A/MP3) into a 48kHz mono WAV and builds a
+    /// `speech.cpp` `.voice.gguf` speaker embedding for zero-shot Japanese voice cloning.
+    func registerReferenceVoice(from sourceURL: URL, modelURL: URL) throws {
+        let scoped = sourceURL.startAccessingSecurityScopedResource()
+        defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+        try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
+
+        // Normalize input audio to 48kHz mono 16-bit PCM WAV (clamped to 15 seconds max).
+        let inputFile = try AVAudioFile(forReading: sourceURL)
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 1,
+            interleaved: false
+        ) else {
+            throw ConversationError.message("参照音声フォーマットを初期化できません")
+        }
+        guard let converter = AVAudioConverter(from: inputFile.processingFormat, to: targetFormat) else {
+            throw ConversationError.message("参照音声の変換器を初期化できません")
+        }
+        let maxInputFrames = min(AVAudioFrameCount(inputFile.length), AVAudioFrameCount(inputFile.processingFormat.sampleRate * 15.0))
+        guard maxInputFrames > 0,
+              let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFile.processingFormat, frameCapacity: maxInputFrames) else {
+            throw ConversationError.message("参照音声が空です")
+        }
+        try inputFile.read(into: inputBuffer, frameCount: maxInputFrames)
+
+        let ratio = targetFormat.sampleRate / inputFile.processingFormat.sampleRate
+        let outCapacity = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 1024
+        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
+            throw ConversationError.message("参照音声バッファを確保できません")
+        }
+        var consumed = false
+        var convError: NSError?
+        converter.convert(to: outputBuffer, error: &convError) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return inputBuffer
+        }
+        if let convError { throw convError }
+        guard let chData = outputBuffer.floatChannelData?[0], outputBuffer.frameLength > 0 else {
+            throw ConversationError.message("参照音声の変換に失敗しました")
+        }
+        let samples = Array(UnsafeBufferPointer(start: chData, count: Int(outputBuffer.frameLength)))
+        let wavData = Self.encodeWAV(samples: samples, sampleRate: 48_000)
+        try wavData.write(to: Self.referenceWavURL, options: .atomic)
+
+        // Build `.voice.gguf` via speech_voice_make
+        let status = modelURL.path.withCString { mPtr in
+            Self.referenceWavURL.path.withCString { refPtr in
+                Self.referenceVoiceURL.path.withCString { outPtr in
+                    speech_voice_make(mPtr, refPtr, outPtr, nil)
+                }
+            }
+        }
+        guard status == SPEECH_OK else {
+            let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
+            throw ConversationError.message("参照音声の解析に失敗しました: \(reason)")
+        }
+
+        loadedCustomVoice = false
+        attachCustomVoiceIfAvailable()
+        UserDefaults.standard.set(true, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+    }
+
+    func clearReferenceVoice() {
+        try? FileManager.default.removeItem(at: Self.referenceVoiceURL)
+        try? FileManager.default.removeItem(at: Self.referenceWavURL)
+        loadedCustomVoice = false
+        UserDefaults.standard.set(false, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+    }
+
+    func synthesize(text: String, emotion: SpeechEmotion = .neutral) throws -> Data {
+        guard let modelURL = Self.activeModelURL else {
+            throw ConversationError.message("「モデル」タブ → TTS から Irodori-TTS v5 の GGUF モデルを取得してください")
+        }
+        try load(modelURL: modelURL)
+        guard let model else {
+            throw ConversationError.message("Irodori-TTS モデルがロードされていません")
+        }
+        attachCustomVoiceIfAvailable()
+
+        let config = IrodoriSynthesisConfig.load()
+        var request: OpaquePointer?
+        guard speech_request_new(model, &request) == SPEECH_OK, let request else {
+            let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
+            throw ConversationError.message("Irodori-TTS リクエストを初期化できません: \(reason)")
+        }
+        defer { speech_request_free(request) }
+
+        let setTextStatus = text.withCString { speech_request_set_text(request, $0) }
+        guard setTextStatus == SPEECH_OK else {
+            let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
+            throw ConversationError.message("読み上げテキストの設定に失敗しました: \(reason)")
+        }
+
+        // Voice selection: zero-shot reference voice OR voice_caption text design
+        if config.useReferenceVoice && loadedCustomVoice {
+            if supportedOptions.contains(SPEECH_OPT_VOICE.rawValue) {
+                _ = "custom".withCString { speech_request_set_string(request, SPEECH_OPT_VOICE, $0) }
+            }
+        } else {
+            if supportedOptions.contains(SPEECH_OPT_VOICE.rawValue) {
+                _ = "none".withCString { speech_request_set_string(request, SPEECH_OPT_VOICE, $0) }
+            }
+            let caption = config.voiceCaption.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !caption.isEmpty && supportedOptions.contains(SPEECH_OPT_VOICE_CAPTION.rawValue) {
+                _ = caption.withCString { speech_request_set_string(request, SPEECH_OPT_VOICE_CAPTION, $0) }
+            }
+        }
+
+        // Acting instructions: combine user instructions + native emotion cue when emotion prosody is enabled
+        var instructionParts: [String] = []
+        let baseInstruction = config.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !baseInstruction.isEmpty { instructionParts.append(baseInstruction) }
+        if SpeechEmotion.isProsodyEnabled, let emotionCue = emotion.irodoriInstruction {
+            instructionParts.append(emotionCue)
+        }
+        let mergedInstructions = instructionParts.joined(separator: "。")
+        if !mergedInstructions.isEmpty && supportedOptions.contains(SPEECH_OPT_INSTRUCTIONS.rawValue) {
+            _ = mergedInstructions.withCString { speech_request_set_string(request, SPEECH_OPT_INSTRUCTIONS, $0) }
+        }
+
+        // Diffusion steps override (0 = model default)
+        if config.steps > 0 && supportedOptions.contains(SPEECH_OPT_STEPS.rawValue) {
+            _ = speech_request_set_int(request, SPEECH_OPT_STEPS, Int64(config.steps))
+        }
+
+        let collector = AudioCollectorBox()
+        let userData = Unmanaged.passUnretained(collector).toOpaque()
+        let callback: speech_audio_callback = { samples, count, ptr in
+            guard let ptr, let samples, count > 0 else { return 0 }
+            let box = Unmanaged<AudioCollectorBox>.fromOpaque(ptr).takeUnretainedValue()
+            if Task.isCancelled {
+                box.cancelled = true
+                return 1
+            }
+            box.samples.append(contentsOf: UnsafeBufferPointer(start: samples, count: count))
+            return 0
+        }
+
+        let synthStatus = speech_synthesize(request, callback, userData)
+        if collector.cancelled || synthStatus == SPEECH_CANCELLED {
+            throw CancellationError()
+        }
+        guard synthStatus == SPEECH_OK, !collector.samples.isEmpty else {
+            let reason = speech_last_error().map { String(cString: $0) } ?? "音声が空です"
+            throw ConversationError.message("Irodori-TTS 合成に失敗しました: \(reason)")
+        }
+        return Self.encodeWAV(samples: collector.samples, sampleRate: sampleRate)
+    }
+
+    static func encodeWAV(samples: [Float], sampleRate: Int) -> Data {
+        let dataBytes = samples.count * 2
+        var wav = Data(capacity: 44 + dataBytes)
+        func appendLE16(_ v: UInt16) {
+            var le = v.littleEndian
+            wav.append(Data(bytes: &le, count: 2))
+        }
+        func appendLE32(_ v: UInt32) {
+            var le = v.littleEndian
+            wav.append(Data(bytes: &le, count: 4))
+        }
+        wav.append(contentsOf: "RIFF".utf8)
+        appendLE32(UInt32(36 + dataBytes))
+        wav.append(contentsOf: "WAVE".utf8)
+        wav.append(contentsOf: "fmt ".utf8)
+        appendLE32(16)
+        appendLE16(1) // PCM
+        appendLE16(1) // mono
+        appendLE32(UInt32(sampleRate))
+        appendLE32(UInt32(sampleRate * 2))
+        appendLE16(2)
+        appendLE16(16)
+        wav.append(contentsOf: "data".utf8)
+        appendLE32(UInt32(dataBytes))
+
+        var pcm16 = [Int16](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let clamped = max(-1.0, min(1.0, samples[i]))
+            pcm16[i] = Int16((clamped * 32767.0).rounded()).littleEndian
+        }
+        pcm16.withUnsafeBufferPointer { buf in
+            wav.append(UnsafeBufferPointer(start: UnsafeRawPointer(buf.baseAddress!).assumingMemoryBound(to: UInt8.self), count: dataBytes))
+        }
+        return wav
+    }
+}

@@ -1,0 +1,422 @@
+import SwiftUI
+
+struct IrodoriCuratedRepo: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let badge: String
+}
+
+private let curatedIrodoriRepos: [IrodoriCuratedRepo] = [
+    IrodoriCuratedRepo(
+        id: "sakasegawa/Irodori-TTS-v5-Small-GGUF",
+        title: "Irodori-TTS-v5-Small (GGUF)",
+        subtitle: "公式 Aratako/Irodori-TTS-v5-Small の GGUF 変換版。Q4_K (約1.1GB) が iPhone におすすめ。",
+        badge: "標準おすすめ"
+    ),
+    IrodoriCuratedRepo(
+        id: "p1atdev/Irodori-TTS-v5-Small-Sref-GGUF",
+        title: "Irodori-TTS-v5-Small-Sref (GGUF)",
+        subtitle: "参照音声（ゼロショット複製）強化版の GGUF。声クローン用途に好適。",
+        badge: "声クローン向け"
+    ),
+]
+
+struct IrodoriModelBrowser: View {
+    @ObservedObject var speechModels: SpeechModelStore
+    @State private var query = "Irodori-TTS"
+    @State private var sortOrder: HubSortOrder = .downloads
+    @State private var repositories: [HubRepository] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    private let quickTags = ["Irodori-TTS-v5", "Irodori-TTS-v5-Small-MF", "Irodori-TTS"]
+
+    var body: some View {
+        List {
+            Section {
+                Text("iOS では speech.cpp (Metal) 用の GGUF 形式モデルを動作させます。公式・有志ファインチューニング版（MeanFlow 等）の GGUF 変換済みリポジトリを検索して取得できます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("おすすめ Irodori-TTS v5 リポジトリ") {
+                ForEach(curatedIrodoriRepos) { repo in
+                    NavigationLink {
+                        IrodoriRepositoryDetailView(repositoryID: repo.id, speechModels: speechModels)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(repo.title)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(repo.badge)
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.15), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            Text(repo.id)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                            Text(repo.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            Section("Hugging Face で Irodori GGUF を検索") {
+                HStack(spacing: 8) {
+                    TextField("例: Irodori-TTS-v5, MF", text: $query)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .onSubmit { Task { await search() } }
+                    Button("検索") {
+                        Task { await search() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quickTags, id: \.self) { tag in
+                            Button(tag) {
+                                query = tag
+                                Task { await search() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                Picker("並び替え", selection: $sortOrder) {
+                    ForEach(HubSortOrder.allCases) { order in
+                        Text(order.label).tag(order)
+                    }
+                }
+                .pickerStyle(.menu)
+                .onChange(of: sortOrder) { _, _ in
+                    Task { await search() }
+                }
+            }
+
+            Section("検索結果（GGUF）") {
+                if isLoading {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Hugging Face を検索中...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else if repositories.isEmpty {
+                    Text("該当する GGUF リポジトリが見つかりませんでした。検索ワードを変えてお試しください。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(repositories) { repo in
+                        NavigationLink {
+                            IrodoriRepositoryDetailView(repositoryID: repo.id, speechModels: speechModels)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(repo.id)
+                                    .font(.subheadline.weight(.medium))
+                                HStack(spacing: 12) {
+                                    Label(HuggingFaceCatalog.compactCount(repo.downloads), systemImage: "arrow.down.circle")
+                                    Label(HuggingFaceCatalog.compactCount(repo.likes), systemImage: "heart")
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Irodori-TTS v5 取得")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if repositories.isEmpty {
+                await search()
+            }
+        }
+    }
+
+    private func search() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            repositories = try await HuggingFaceCatalog.irodoriRepositories(query, sort: sortOrder)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+struct IrodoriRepositoryDetailView: View {
+    let repositoryID: String
+    @ObservedObject var speechModels: SpeechModelStore
+    @State private var files: [HubModelFile] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        List {
+            if let progress = speechModels.downloadProgress {
+                Section("ダウンロード進捗") {
+                    DownloadStatusView(progress: progress)
+                    Button(role: .destructive) {
+                        speechModels.cancelIrodoriDownload()
+                    } label: {
+                        Label("ダウンロードを中止", systemImage: "xmark.circle")
+                    }
+                    .font(.caption)
+                }
+            }
+
+            Section {
+                HStack {
+                    Text(repositoryID)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let webURL = HuggingFaceCatalog.webURL(for: repositoryID) {
+                        Link("HFで開く", destination: webURL)
+                            .font(.caption)
+                    }
+                }
+                Text("iPhone では Q4_K（約1.1GB）または Q5_K（約1.2GB）が速度・音質・メモリのバランスに優れています。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("GGUF ファイル一覧") {
+                if isLoading {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("ファイル一覧を取得中...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else if files.isEmpty {
+                    Text("このリポジトリには単体で読み込める GGUF ファイルが見つかりませんでした。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(files) { file in
+                        irodoriFileRow(file)
+                    }
+                }
+            }
+        }
+        .navigationTitle(repositoryID.split(separator: "/").last.map(String.init) ?? repositoryID)
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await loadFiles()
+        }
+    }
+
+    @ViewBuilder
+    private func irodoriFileRow(_ file: HubModelFile) -> some View {
+        let installed = speechModels.installedIrodoriModels.contains { $0.id == file.name }
+        let quant = HubModelFile.extractQuantTag(from: file.name)
+        let isRecommended = (quant == "Q4_K" || quant == "Q4_K_M" || quant == "Q5_K")
+        let fit = ModelMemoryFit.estimate(sizeBytes: file.size)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(file.name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if installed {
+                    Text("保存済み")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.green)
+                } else if isRecommended {
+                    Text("おすすめ")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.15), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Text(modelBytes(file.size))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if let quant {
+                    Text(quant)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color(.tertiarySystemFill), in: Capsule())
+                }
+                Text(fit.label)
+                    .font(.caption2)
+                    .foregroundStyle(fit.color)
+            }
+
+            HStack {
+                Spacer()
+                if installed {
+                    Button("ロードして使用") {
+                        if let model = speechModels.installedIrodoriModels.first(where: { $0.id == file.name }) {
+                            Task { await speechModels.selectIrodoriModel(model) }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(speechModels.isPreparing)
+                } else {
+                    Button("ダウンロード") {
+                        Task { await speechModels.downloadIrodoriModel(file) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(speechModels.isPreparing)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func loadFiles() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let fetched = try await HuggingFaceCatalog.files(in: repositoryID)
+            files = fetched.filter { !$0.name.lowercased().hasSuffix(".voice.gguf") }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+struct IrodoriTTSSettingsView: View {
+    @ObservedObject var speechModels: SpeechModelStore
+    let onImportReferenceVoice: () -> Void
+
+    @AppStorage(IrodoriSynthesisConfig.voiceCaptionKey)
+    private var voiceCaption = IrodoriSynthesisConfig.defaultVoiceCaption
+    @AppStorage(IrodoriSynthesisConfig.instructionsKey)
+    private var instructions = IrodoriSynthesisConfig.defaultInstructions
+    @AppStorage(IrodoriSynthesisConfig.stepsKey)
+    private var steps = IrodoriSynthesisConfig.defaultSteps
+    @AppStorage(IrodoriSynthesisConfig.useReferenceVoiceKey)
+    private var useReferenceVoice = false
+
+    private let voicePresets: [(label: String, caption: String)] = [
+        ("明るい女性", "明るくクリアな若い女性の声"),
+        ("落ち着いた女性", "落ち着いて優しい大人の女性の声"),
+        ("優しい男性", "柔らかく丁寧な若い男性の声"),
+        ("アナウンサー", "ハキハキとした明瞭なアナウンサー風の声")
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("ゼロショット参照音声を使う（日本語声クローン）", isOn: $useReferenceVoice)
+                .font(.subheadline)
+                .disabled(!speechModels.hasIrodoriReferenceVoice)
+
+            HStack(spacing: 8) {
+                Button {
+                    onImportReferenceVoice()
+                } label: {
+                    Label(
+                        speechModels.hasIrodoriReferenceVoice ? "参照音声を変更" : "参照音声を登録（WAV/M4A）",
+                        systemImage: "waveform.badge.plus"
+                    )
+                    .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(speechModels.isPreparing || speechModels.installedIrodoriModels.isEmpty)
+
+                if speechModels.hasIrodoriReferenceVoice {
+                    Button(role: .destructive) {
+                        Task { await speechModels.clearIrodoriReferenceVoice() }
+                    } label: {
+                        Label("削除", systemImage: "trash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(speechModels.isPreparing)
+                }
+            }
+
+            if !useReferenceVoice || !speechModels.hasIrodoriReferenceVoice {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("声質指定（Voice Caption）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("例: 明るくクリアな若い女性の声", text: $voiceCaption, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .lineLimit(1...3)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(voicePresets, id: \.label) { item in
+                                Button(item.label) {
+                                    voiceCaption = item.caption
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("演技・話し方指定（Instructions・任意）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("例: ゆっくり優しく親しみやすく", text: $instructions, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .lineLimit(1...2)
+                Text("TTS感情連動が ON の場合、LLM の顔文字や感情表現も自動で演技指示に反映されます。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Stepper(value: $steps, in: 0...48, step: 2) {
+                HStack {
+                    Text("生成ステップ数")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Text(steps == 0 ? "モデル標準" : "\(steps) ステップ")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("0 はモデル標準（v5: 40、MeanFlow版: 4〜8）。数値を下げると高速化しますが音質とのトレードオフになります。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
+}

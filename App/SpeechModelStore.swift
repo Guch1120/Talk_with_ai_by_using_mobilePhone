@@ -41,11 +41,12 @@ struct InstalledWhisperModel: Identifiable, Sendable, Equatable {
     }
 }
 
-enum SynthesisEngine: String, CaseIterable, Identifiable {
+enum SynthesisEngine: String, CaseIterable, Identifiable, Codable {
     case apple = "iPhone標準"
     case kokoroJapanese = "Kokoro 日本語"
     case kokoroEnglish = "Kokoro 英語"
     case pocketClone = "PocketTTS 複製音声（英語）"
+    case irodoriV5 = "Irodori-TTS v5"
 
     var id: String { rawValue }
 
@@ -55,6 +56,7 @@ enum SynthesisEngine: String, CaseIterable, Identifiable {
         case .kokoroJapanese: return "高品質な日本語ニューラル音声（Core ML）"
         case .kokoroEnglish: return "高品質な英語ニューラル音声（Core ML）"
         case .pocketClone: return "参照音声から複製した声で英語合成"
+        case .irodoriV5: return "高品質日本語ニューラル音声・声質指定＆ゼロショット複製対応（speech.cpp / Metal）"
         }
     }
 
@@ -75,7 +77,11 @@ final class SpeechModelStore: ObservableObject {
     @Published private(set) var isASRLoaded = false
     @Published private(set) var isTTSLoaded = false
     @Published private(set) var installedWhisperModels: [InstalledWhisperModel] = []
+    @Published private(set) var installedIrodoriModels: [InstalledIrodoriModel] = []
+    @Published private(set) var activeIrodoriModelID: String?
     @Published private(set) var hasClonedVoice = false
+    @Published private(set) var hasIrodoriReferenceVoice = false
+    @Published private(set) var isIrodoriLoaded = false
 
     private static let root = URL.applicationSupportDirectory.appending(path: "SpeechModels")
     private static let installedWhisperKey = "asr.installedMap"
@@ -85,6 +91,8 @@ final class SpeechModelStore: ObservableObject {
     private var kokoro: KokoroAneManager?
     private var pocket: PocketTtsManager?
     private var clonedVoice: PocketTtsVoiceData?
+    private let irodoriEngine = IrodoriSpeechEngine()
+    private var activeIrodoriDownloader: ResumableFileDownloader?
 
     init() {
         refreshInstalled()
@@ -96,7 +104,12 @@ final class SpeechModelStore: ObservableObject {
     }
 
     var activeTTSDisplayName: String {
-        synthesisEngine.rawValue
+        if synthesisEngine == .irodoriV5,
+           let activeID = activeIrodoriModelID,
+           let model = installedIrodoriModels.first(where: { $0.id == activeID }) {
+            return "Irodori v5 (\(model.name))"
+        }
+        return synthesisEngine.rawValue
     }
 
     var isActiveASREnglishOnly: Bool {
@@ -158,6 +171,9 @@ final class SpeechModelStore: ObservableObject {
 
     func refreshInstalled() {
         hasClonedVoice = FileManager.default.fileExists(atPath: Self.voiceFile.path)
+        installedIrodoriModels = IrodoriSpeechEngine.registeredModels()
+        activeIrodoriModelID = IrodoriSpeechEngine.activeModelURL?.lastPathComponent
+        hasIrodoriReferenceVoice = IrodoriSpeechEngine.hasReferenceVoice
 
         var map = (UserDefaults.standard.dictionary(forKey: Self.installedWhisperKey) as? [String: String]) ?? [:]
         if let activeLabel = UserDefaults.standard.string(forKey: "asr.label") {
@@ -202,8 +218,187 @@ final class SpeechModelStore: ObservableObject {
     func unloadTTS() {
         kokoro = nil
         pocket = nil
+        isIrodoriLoaded = false
         isTTSLoaded = false
+        Task { await irodoriEngine.unload() }
         status = "TTSモデルをメモリから解放しました"
+    }
+
+    func cancelIrodoriDownload() {
+        activeIrodoriDownloader?.cancelAndDelete()
+        activeIrodoriDownloader = nil
+        isPreparing = false
+        downloadProgress = nil
+        status = "Irodori-TTS モデルのダウンロードを中止しました"
+    }
+
+    func downloadIrodoriModel(_ file: HubModelFile) async {
+        guard !isPreparing else { return }
+        isPreparing = true
+        status = "\(file.name) をダウンロード中"
+        downloadProgress = ModelDownloadProgress(
+            title: file.name,
+            phase: "Hugging Faceからダウンロード中",
+            received: 0,
+            total: file.size,
+            fractionOverride: nil,
+            bytesPerSecond: nil
+        )
+        let downloadedURL: URL? = await withCheckedContinuation { continuation in
+            let downloader = ResumableFileDownloader(
+                file: file,
+                onProgress: { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.isPreparing else { return }
+                        self.downloadProgress = progress
+                    }
+                },
+                onComplete: { result in
+                    switch result {
+                    case .success(let url):
+                        continuation.resume(returning: url)
+                    case .failure(let error):
+                        Task { @MainActor [weak self] in
+                            self?.status = error.localizedDescription
+                        }
+                        continuation.resume(returning: nil)
+                    }
+                }
+            )
+            self.activeIrodoriDownloader = downloader
+            downloader.start()
+        }
+        activeIrodoriDownloader = nil
+        guard let tempURL = downloadedURL else {
+            isPreparing = false
+            downloadProgress = nil
+            return
+        }
+        defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
+            isPreparing = false
+            downloadProgress = nil
+            refreshInstalled()
+        }
+        do {
+            let installed = try IrodoriSpeechEngine.install(tempURL, name: file.name, move: true)
+            refreshInstalled()
+            try await loadIrodoriModelInternal(installed)
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            status = error.localizedDescription
+        }
+    }
+
+    func importIrodoriModel(_ result: Result<URL, Error>) async {
+        guard !isPreparing else { return }
+        isPreparing = true
+        defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
+            isPreparing = false
+            downloadProgress = nil
+            refreshInstalled()
+        }
+        do {
+            let source = try result.get()
+            let installed = try IrodoriSpeechEngine.install(source, move: false)
+            refreshInstalled()
+            try await loadIrodoriModelInternal(installed)
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func selectIrodoriModel(_ model: InstalledIrodoriModel) async {
+        guard !isPreparing else { return }
+        isPreparing = true
+        defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
+            isPreparing = false
+            downloadProgress = nil
+            refreshInstalled()
+        }
+        do {
+            try await loadIrodoriModelInternal(model)
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func deleteIrodoriModel(_ model: InstalledIrodoriModel) async {
+        if activeIrodoriModelID == model.id {
+            await irodoriEngine.unload()
+            isIrodoriLoaded = false
+            if synthesisEngine == .irodoriV5 {
+                isTTSLoaded = false
+            }
+        }
+        try? FileManager.default.removeItem(at: model.url)
+        refreshInstalled()
+        if synthesisEngine == .irodoriV5 && installedIrodoriModels.isEmpty {
+            synthesisEngine = .apple
+            UserDefaults.standard.set(SynthesisEngine.apple.rawValue, forKey: "tts.engine")
+        }
+        status = "\(model.name) を削除しました"
+    }
+
+    func importIrodoriReferenceVoice(_ result: Result<URL, Error>) async {
+        guard !isPreparing else { return }
+        guard let modelURL = IrodoriSpeechEngine.activeModelURL else {
+            status = "先に Irodori-TTS v5 の GGUF モデルをインストールしてください"
+            return
+        }
+        isPreparing = true
+        loadingOverlayTitle = "参照音声を解析中"
+        loadingOverlayDetail = "Irodori-TTS v5 ゼロショット声質抽出"
+        status = "参照音声から声質を抽出中"
+        defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
+            isPreparing = false
+            refreshInstalled()
+        }
+        do {
+            let source = try result.get()
+            try await irodoriEngine.registerReferenceVoice(from: source, modelURL: modelURL)
+            UserDefaults.standard.set(true, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+            status = "Irodori-TTS 参照音声を登録しました"
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func clearIrodoriReferenceVoice() async {
+        await irodoriEngine.clearReferenceVoice()
+        UserDefaults.standard.set(false, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+        refreshInstalled()
+        status = "Irodori-TTS 参照音声を削除しました"
+    }
+
+    private func loadIrodoriModelInternal(_ model: InstalledIrodoriModel) async throws {
+        loadingOverlayTitle = "Irodori-TTS v5 をロード中"
+        loadingOverlayDetail = model.name
+        status = "\(model.name) を Metal GPU にロード中"
+        downloadProgress = ModelDownloadProgress(
+            title: model.name,
+            phase: "Irodori-TTS v5 をメモリにロード中",
+            received: model.size,
+            total: model.size > 0 ? model.size : nil,
+            fractionOverride: 1.0,
+            bytesPerSecond: nil
+        )
+        kokoro = nil
+        pocket = nil
+        try await irodoriEngine.load(modelURL: model.url)
+        UserDefaults.standard.set(model.id, forKey: IrodoriSpeechEngine.activeModelKey)
+        activeIrodoriModelID = model.id
+        isIrodoriLoaded = true
+        isTTSLoaded = true
+        setSynthesis(.irodoriV5)
+        status = "\(model.name) をロードしました"
     }
 
     func loadActiveASR() async {
@@ -371,10 +566,21 @@ final class SpeechModelStore: ObservableObject {
         if engine == .apple {
             kokoro = nil
             pocket = nil
+            isIrodoriLoaded = false
             isTTSLoaded = false
+            Task { await irodoriEngine.unload() }
             synthesisEngine = engine
             UserDefaults.standard.set(engine.rawValue, forKey: "tts.engine")
             status = "iPhone標準の音声合成に切り替えました"
+            return
+        }
+        if engine == .irodoriV5 {
+            guard let modelURL = IrodoriSpeechEngine.activeModelURL,
+                  let model = installedIrodoriModels.first(where: { $0.url == modelURL }) ?? installedIrodoriModels.first else {
+                status = "Irodori-TTS v5 の GGUF モデルが未インストールです。TTSタブからダウンロードしてください。"
+                return
+            }
+            await selectIrodoriModel(model)
             return
         }
         isPreparing = true
@@ -422,6 +628,8 @@ final class SpeechModelStore: ObservableObject {
                 pocket = manager
                 clonedVoice = voice
                 kokoro = nil
+                isIrodoriLoaded = false
+                Task { await irodoriEngine.unload() }
                 isTTSLoaded = true
                 setSynthesis(engine)
                 return
@@ -443,6 +651,8 @@ final class SpeechModelStore: ObservableObject {
             _ = try await manager.synthesize(text: sample)
             kokoro = manager
             pocket = nil
+            isIrodoriLoaded = false
+            Task { await irodoriEngine.unload() }
             isTTSLoaded = true
             setSynthesis(engine)
         } catch {
@@ -566,8 +776,19 @@ final class SpeechModelStore: ObservableObject {
         return text
     }
 
-    func synthesize(_ text: String) async throws -> Data? {
+    func synthesize(_ text: String, emotion: SpeechEmotion = .neutral) async throws -> Data? {
         guard synthesisEngine != .apple else { return nil }
+        if synthesisEngine == .irodoriV5 {
+            if !isIrodoriLoaded {
+                guard let url = IrodoriSpeechEngine.activeModelURL else {
+                    throw ConversationError.message("Irodori-TTS v5 の GGUF モデルをTTSタブからインストールしてください")
+                }
+                try await irodoriEngine.load(modelURL: url)
+                isIrodoriLoaded = true
+                isTTSLoaded = true
+            }
+            return try await irodoriEngine.synthesize(text: text, emotion: emotion)
+        }
         if synthesisEngine == .pocketClone {
             if pocket == nil {
                 let manager = newPocket()

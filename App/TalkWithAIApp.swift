@@ -4,7 +4,7 @@ import Network
 import Speech
 import SwiftUI
 
-enum MemoryManagementMode: String, CaseIterable, Identifiable {
+enum MemoryManagementMode: String, CaseIterable, Identifiable, Codable {
     case fastResponse
     case highIntelligence
 
@@ -206,8 +206,8 @@ final class AudioProbe: ObservableObject {
     func applyPreset(_ preset: RecommendedPreset) async {
         guard !isPreparingModel, !speechModels.isPreparing, !fullDuplex.isDownloading else { return }
         switch preset.kind {
-        case let .fullDuplex(engine):
-            fullDuplex.selectedEngine = engine
+        case .fullDuplex:
+            fullDuplex.selectedEngine = preset.kind.haruEngine ?? .mlx
             UserDefaults.standard.set("Full-Duplex (Haru)", forKey: "conversation.mode")
             if !fullDuplex.isModelInstalled {
                 fullDuplex.startDownload()
@@ -216,13 +216,13 @@ final class AudioProbe: ObservableObject {
                 modelStatus = "プリセット「\(preset.title)」を適用しました。会話タブから開始できます。"
             }
 
-        case let .pipeline(llmRepository, preferredQuant, whisperVariant, ttsEngine, recommendedMode):
+        case let .pipeline(spec):
             UserDefaults.standard.set("ASR+LLM+TTS", forKey: "conversation.mode")
-            UserDefaults.standard.set(recommendedMode.rawValue, forKey: "memory.managementMode")
+            UserDefaults.standard.set(spec.recommendedMode.rawValue, forKey: "memory.managementMode")
             modelStatus = "プリセット「\(preset.title)」: モデル情報を取得中..."
 
             // 1. ASR
-            if let variant = whisperVariant {
+            if let variant = spec.whisperVariant {
                 if let installed = speechModels.installedWhisperModels.first(where: { $0.id == variant.id }) {
                     await speechModels.selectInstalledWhisper(installed)
                 } else {
@@ -233,11 +233,39 @@ final class AudioProbe: ObservableObject {
             }
 
             // 2. TTS
-            if speechModels.synthesisEngine != ttsEngine || (!ttsEngine.isBuiltIn && !speechModels.isTTSLoaded) {
-                await speechModels.prepareSynthesis(ttsEngine)
+            if spec.ttsEngine == .irodoriV5 {
+                if let installed = speechModels.installedIrodoriModels.first {
+                    await speechModels.selectIrodoriModel(installed)
+                } else {
+                    let repo = spec.irodoriRepository?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let targetRepo = (repo?.isEmpty == false) ? repo! : "sakasegawa/Irodori-TTS-v5-Small-GGUF"
+                    let preferredQ = (spec.irodoriPreferredQuant ?? "q4_k").lowercased()
+                    do {
+                        let files = try await HuggingFaceCatalog.files(in: targetRepo)
+                            .filter { !$0.name.lowercased().hasSuffix(".voice.gguf") }
+                        let chosen = files.first(where: { $0.name.lowercased().contains(preferredQ) })
+                            ?? files.first(where: { $0.name.lowercased().contains("q4_k") })
+                            ?? files.first
+                        if let chosen {
+                            await speechModels.downloadIrodoriModel(chosen)
+                        } else {
+                            modelStatus = "Irodori-TTS の GGUF が見つかりませんでした（\(targetRepo)）"
+                        }
+                    } catch {
+                        modelStatus = "Irodori-TTS 取得エラー: \(error.localizedDescription)"
+                    }
+                }
+            } else if speechModels.synthesisEngine != spec.ttsEngine || (!spec.ttsEngine.isBuiltIn && !speechModels.isTTSLoaded) {
+                await speechModels.prepareSynthesis(spec.ttsEngine)
             }
 
             // 3. LLM (download preferred quant if not already installed)
+            let llmRepository = spec.llmRepository.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !llmRepository.isEmpty else {
+                modelStatus = "プリセット「\(preset.title)」を適用しました"
+                return
+            }
+            let preferredQuant = spec.llmPreferredQuant.lowercased()
             do {
                 let files = try await HuggingFaceCatalog.files(in: llmRepository).filter { !$0.isProjector }
                 let chosen = files.first(where: { $0.name.lowercased().contains(preferredQuant) })
@@ -900,15 +928,17 @@ final class AudioProbe: ObservableObject {
             try Task.checkCancellation()
             await speech.waitForDirectSpeechFinished()
         } else {
-            // 3-way pipeline for Kokoro / PocketTTS:
+            // 3-way pipeline for Kokoro / PocketTTS / Irodori-TTS v5:
             // LLM streams phrases -> synthesis task converts each phrase -> playback task plays with emotion prosody.
+            // Irodori-TTS v5 applies emotion natively via SPEECH_OPT_INSTRUCTIONS, so skip post pitch-shift to keep 48kHz quality.
+            let skipPostProsody = (speechModels.synthesisEngine == .irodoriV5)
             let playbackTask = Task { @MainActor in
                 for await item in waveStream {
                     try Task.checkCancellation()
                     if !item.isFiller {
                         recordFirstAudio()
                     }
-                    try await standaloneAudio.playChunk(item.wav, emotion: item.emotion)
+                    try await standaloneAudio.playChunk(item.wav, emotion: skipPostProsody ? .neutral : item.emotion)
                 }
             }
             defer { playbackTask.cancel() }
@@ -1434,7 +1464,7 @@ final class AudioProbe: ObservableObject {
         let prepared = SpeechTextPreprocessor.prepareWithEmotion(response, language: language)
         let target = prepared.spokenText.isEmpty ? response : prepared.spokenText
         let effectiveEmotion = emotion ?? prepared.emotion
-        if let generated = try await speechModels.synthesize(target) {
+        if let generated = try await speechModels.synthesize(target, emotion: effectiveEmotion) {
             return generated
         } else {
             return try await speech.synthesize(target, emotion: effectiveEmotion)
@@ -1544,14 +1574,15 @@ final class AudioProbe: ObservableObject {
         let target = prepared.spokenText.isEmpty ? trimmed : prepared.spokenText
         let started = ProcessInfo.processInfo.systemUptime
         let wave: Data
-        if let generated = try await speechModels.synthesize(target) {
+        if let generated = try await speechModels.synthesize(target, emotion: prepared.emotion) {
             wave = generated
         } else {
             wave = try await speech.synthesize(target, emotion: prepared.emotion)
         }
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
         if playAudio {
-            try await standaloneAudio.play(wave, emotion: prepared.emotion)
+            let playEmotion: SpeechEmotion = (speechModels.synthesisEngine == .irodoriV5) ? .neutral : prepared.emotion
+            try await standaloneAudio.play(wave, emotion: playEmotion)
         }
         return (target, wave.count, elapsedMs)
     }

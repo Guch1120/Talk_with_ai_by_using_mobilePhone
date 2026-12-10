@@ -439,7 +439,10 @@ struct ComponentBenchmarkView: View {
                     Button(engine.rawValue) {
                         Task { await speechModels.prepareSynthesis(engine) }
                     }
-                    .disabled(engine == .pocketClone && !speechModels.hasClonedVoice)
+                    .disabled(
+                        (engine == .pocketClone && !speechModels.hasClonedVoice)
+                        || (engine == .irodoriV5 && speechModels.installedIrodoriModels.isEmpty)
+                    )
                 }
             } label: {
                 Label("TTSモデルを切り替え", systemImage: "speaker.wave.2")
