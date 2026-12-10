@@ -318,8 +318,12 @@ struct IrodoriTTSSettingsView: View {
     @ObservedObject var speechModels: SpeechModelStore
     let onImportReferenceVoice: () -> Void
 
+    @AppStorage(IrodoriSynthesisConfig.voicePresetIDKey)
+    private var voicePresetID = IrodoriSynthesisConfig.defaultVoicePresetID
     @AppStorage(IrodoriSynthesisConfig.voiceCaptionKey)
     private var voiceCaption = IrodoriSynthesisConfig.defaultVoiceCaption
+    @AppStorage(IrodoriSynthesisConfig.voiceSeedKey)
+    private var voiceSeed = IrodoriSynthesisConfig.defaultVoiceSeed
     @AppStorage(IrodoriSynthesisConfig.instructionsKey)
     private var instructions = IrodoriSynthesisConfig.defaultInstructions
     @AppStorage(IrodoriSynthesisConfig.stepsKey)
@@ -327,15 +331,15 @@ struct IrodoriTTSSettingsView: View {
     @AppStorage(IrodoriSynthesisConfig.useReferenceVoiceKey)
     private var useReferenceVoice = false
 
-    private let voicePresets: [(label: String, caption: String)] = [
-        ("明るい女性", "明るくクリアな若い女性の声"),
-        ("落ち着いた女性", "落ち着いて優しい大人の女性の声"),
-        ("優しい男性", "柔らかく丁寧な若い男性の声"),
-        ("アナウンサー", "ハキハキとした明瞭なアナウンサー風の声")
-    ]
+    private var stepsBadgeText: String {
+        if steps == 0 { return "モデル標準（v5: 40 / MF: 4〜8）" }
+        if steps <= 8 { return "\(steps) ステップ（超高速）" }
+        if steps <= 18 { return "\(steps) ステップ（バランス推奨）" }
+        return "\(steps) ステップ（高品質・低速）"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Toggle("ゼロショット参照音声を使う（日本語声クローン）", isOn: $useReferenceVoice)
                 .font(.subheadline)
                 .disabled(!speechModels.hasIrodoriReferenceVoice)
@@ -368,7 +372,22 @@ struct IrodoriTTSSettingsView: View {
             }
 
             if !useReferenceVoice || !speechModels.hasIrodoriReferenceVoice {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("ボイス選択", selection: $voicePresetID) {
+                        ForEach(IrodoriVoicePreset.all) { preset in
+                            Text(preset.name).tag(preset.id)
+                        }
+                        Text("カスタム（自由記述）").tag("custom")
+                    }
+                    .pickerStyle(.menu)
+                    .font(.subheadline)
+                    .onChange(of: voicePresetID) { _, newValue in
+                        if let preset = IrodoriVoicePreset.all.first(where: { $0.id == newValue }) {
+                            voiceCaption = preset.caption
+                            voiceSeed = preset.defaultSeed
+                        }
+                    }
+
                     Text("声質指定（Voice Caption）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -376,17 +395,40 @@ struct IrodoriTTSSettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.caption)
                         .lineLimit(1...3)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(voicePresets, id: \.label) { item in
-                                Button(item.label) {
-                                    voiceCaption = item.caption
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                        .onChange(of: voiceCaption) { _, newValue in
+                            if let matched = IrodoriVoicePreset.all.first(where: { $0.caption == newValue }) {
+                                if voicePresetID != matched.id { voicePresetID = matched.id }
+                            } else if voicePresetID != "custom" {
+                                voicePresetID = "custom"
                             }
                         }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label("声シード固定", systemImage: "lock.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("#\(voiceSeed)")
+                            .font(.caption.monospacedDigit().weight(.semibold))
                     }
+                    HStack(spacing: 8) {
+                        Button {
+                            voiceSeed = Int.random(in: 1...9999)
+                        } label: {
+                            Label("別の声を探す（🎲）", systemImage: "dice")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Stepper("", value: $voiceSeed, in: 1...999_999, step: 1)
+                            .labelsHidden()
+                    }
+                    Text("シード値を固定することで、フレーズやターンが変わっても同じ話者音声を維持します。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -403,19 +445,30 @@ struct IrodoriTTSSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Stepper(value: $steps, in: 0...48, step: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("生成ステップ数")
                         .font(.caption.weight(.semibold))
                     Spacer()
-                    Text(steps == 0 ? "モデル標準" : "\(steps) ステップ")
+                    Text(stepsBadgeText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+                Slider(
+                    value: Binding(
+                        get: { Double(steps) },
+                        set: { newValue in
+                            let rounded = Int(newValue.rounded())
+                            steps = (rounded <= 2) ? 0 : rounded
+                        }
+                    ),
+                    in: 0...40,
+                    step: 2
+                )
+                Text("左端 (0) はモデル標準。数値を下げると高速化（12〜16 ステップで約 2 秒前後）し、上げると高音質になります。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
-            Text("0 はモデル標準（v5: 40、MeanFlow版: 4〜8）。数値を下げると高速化しますが音質とのトレードオフになります。")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
         }
         .padding(.vertical, 4)
     }

@@ -278,6 +278,20 @@ enum ToolCallDialect: String, Sendable, Equatable {
         formatter.dateFormat = "yyyy年M月d日(E) HH:mm"
         return formatter.string(from: Date())
     }
+
+    /// Lightweight heuristic for queries that unmistakably require live/real-time web facts,
+    /// helping small 1B-3B models avoid skipping web search in `.auto` mode without hijacking
+    /// general knowledge or casual conversation.
+    static func requiresFreshWebSearch(for text: String) -> Bool {
+        let normalized = text.lowercased()
+        let liveTriggers = [
+            "天気", "気温", "降水確率", "天気予報", "台風", "雨降", "雪降", "weather", "forecast",
+            "最新ニュース", "今日のニュース", "速報", "試合結果", "今日の試合",
+            "株価", "為替", "ドル円", "ビットコイン", "仮想通貨", "発売日", "今いくら", "現在の価格",
+            "検索して", "調べて", "ググって", "最新情報"
+        ]
+        return liveTriggers.contains { normalized.contains($0) }
+    }
 }
 
 struct WebSearchHit: Identifiable, Sendable, Equatable {
@@ -285,6 +299,7 @@ struct WebSearchHit: Identifiable, Sendable, Equatable {
     let title: String
     let url: String
     let snippet: String
+    var pageExcerpt: String? = nil
 
     var resolvedURL: URL? {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -410,21 +425,77 @@ actor DuckDuckGoSearchClient {
                 return .failed("DuckDuckGo 検索エラー (HTTP \(http.statusCode))")
             }
 
-            let hits = Self.parseHTML(html, maxResults: maxResults)
+            var hits = Self.parseHTML(html, maxResults: maxResults)
+            // Enrich top hit with a short on-device page excerpt (2.5s timeout, <= 450 chars)
+            // so weather/news sites whose search snippet is only a generic meta description
+            // still provide actual live numbers and facts without bloating the prompt.
+            if let first = hits.first, let pageURL = first.resolvedURL {
+                if let excerpt = await Self.fetchPageExcerpt(from: pageURL) {
+                    hits[0].pageExcerpt = excerpt
+                }
+            }
             return .success(hits)
         } catch {
             return .failed("インターネット検索に接続できませんでした: \(error.localizedDescription)")
         }
     }
 
+    private static func fetchPageExcerpt(from url: URL) async -> String? {
+        var request = URLRequest(url: url, timeoutInterval: 2.5)
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("ja-JP,ja;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  data.count <= 1_500_000 else {
+                return nil
+            }
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if !contentType.isEmpty && !contentType.contains("text/") && !contentType.contains("html") {
+                return nil
+            }
+            let rawHTML = String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .shiftJIS)
+                ?? String(decoding: data, as: UTF8.self)
+            var cleaned = rawHTML
+            for tag in ["script", "style", "noscript", "svg", "nav", "header", "footer", "aside"] {
+                cleaned = cleaned.replacingOccurrences(
+                    of: "<\(tag)\\b[^>]*>[\\s\\S]*?</\(tag)>",
+                    with: " ",
+                    options: [.regularExpression, .caseInsensitive]
+                )
+            }
+            // Prefer <main> or <article> when available to avoid boilerplate menus.
+            if let mainRange = cleaned.range(of: "<(?:main|article)\\b[^>]*>([\\s\\S]*?)</(?:main|article)>", options: [.regularExpression, .caseInsensitive]) {
+                cleaned = String(cleaned[mainRange])
+            }
+            let text = cleanHTML(cleaned)
+            guard text.count >= 20 else { return nil }
+            return String(text.prefix(450))
+        } catch {
+            return nil
+        }
+    }
+
     static func formatContextBlock(query: String, hits: [WebSearchHit]) -> String {
         guard !hits.isEmpty else { return "" }
         let lines = hits.enumerated().map { index, hit in
-            let compactSnippet = String(hit.snippet.prefix(140))
-            return "[\(index + 1)] \(hit.title): \(compactSnippet)"
+            let compactSnippet = String(hit.snippet.prefix(200))
+            var block = "[\(index + 1)] \(hit.title): \(compactSnippet)"
+            if let excerpt = hit.pageExcerpt, !excerpt.isEmpty {
+                block += "\n    本文抜粋: \(excerpt)"
+            }
+            return block
         }.joined(separator: "\n")
         return """
-        以下は「\(query)」に関する最新のインターネット検索結果（DuckDuckGo）です。この情報を根拠として自然に回答してください。
+        以下は「\(query)」の最新インターネット検索結果（DuckDuckGo）です。
+        - 天気・気温・ニュース・価格・結果などの最新事実は、必ずこの検索結果の記載を優先してください。
+        - 検索結果に書かれていない具体的な数値や最新事実は推測・創作せず、「検索結果からは確認できませんでした」と正直に伝えてください。
+        - 一般的な補足説明はあなたの知識を使って自然に話してかまいません。
         \(lines)
         """
     }

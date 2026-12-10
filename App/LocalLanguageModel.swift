@@ -467,6 +467,32 @@ actor LocalLanguageModel {
             )
         }
 
+        // 1.5. Auto mode live-fact guard: unmistakably real-time queries (weather, breaking news, prices)
+        // go directly to query generation + search so small 1B-3B models don't hallucinate without searching.
+        if effectiveMode == .auto, ToolCallDialect.requiresFreshWebSearch(for: text) {
+            onStatus?("検索クエリを作成中...")
+            let decision = try? runtime.decideSearchWithRouter(
+                user: text,
+                history: history,
+                currentDate: currentDateText,
+                forceQuery: true
+            )
+            let query = decision?.query ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return try await executeSearchAndAnswer(
+                runtime: runtime,
+                text: datedUserText,
+                baseSystem: system,
+                history: history,
+                query: query,
+                mode: .auto,
+                strategyLabel: "自動（最新情報検出）",
+                maxResults: searchSettings.maxResults,
+                onStatus: onStatus,
+                onPartialText: onPartialText,
+                onPhrase: onPhrase
+            )
+        }
+
         // 2. Auto mode: Native Tool Calling with Lazy GBNF when supported and preferred
         if searchSettings.strategy == .nativeToolFirst,
            runtime.toolDialect.supportsNativeLazyGrammar,

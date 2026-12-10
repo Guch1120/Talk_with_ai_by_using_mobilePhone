@@ -19,31 +19,59 @@ struct InstalledIrodoriModel: Identifiable, Sendable, Equatable {
     var fit: ModelMemoryFit { ModelMemoryFit.estimate(sizeBytes: size) }
 }
 
+struct IrodoriVoicePreset: Identifiable, Sendable, Equatable {
+    let id: String
+    let name: String
+    let caption: String
+    let defaultSeed: Int
+
+    static let all: [IrodoriVoicePreset] = [
+        IrodoriVoicePreset(id: "bright_female", name: "明るい女性", caption: "明るくクリアな若い女性の声", defaultSeed: 101),
+        IrodoriVoicePreset(id: "calm_female", name: "落ち着いた女性", caption: "落ち着いて優しい大人の女性の声", defaultSeed: 202),
+        IrodoriVoicePreset(id: "energetic_girl", name: "元気な女の子", caption: "元気で可愛らしいアニメ風の若い女性の声", defaultSeed: 303),
+        IrodoriVoicePreset(id: "gentle_male", name: "優しい男性", caption: "柔らかく丁寧な若い男性の声", defaultSeed: 404),
+        IrodoriVoicePreset(id: "deep_narrator", name: "低音ナレーター", caption: "深みのある落ち着いた低音の男性ナレーターの声", defaultSeed: 505),
+        IrodoriVoicePreset(id: "announcer", name: "アナウンサー", caption: "ハキハキとした明瞭なアナウンサー風の声", defaultSeed: 606),
+        IrodoriVoicePreset(id: "whisper_soft", name: "ささやき風", caption: "少し息混じりで優しくささやくような女性の声", defaultSeed: 707),
+    ]
+}
+
 struct IrodoriSynthesisConfig: Sendable, Equatable {
+    static let voicePresetIDKey = "irodori.voicePresetID"
     static let voiceCaptionKey = "irodori.voiceCaption"
+    static let voiceSeedKey = "irodori.voiceSeed"
     static let instructionsKey = "irodori.instructions"
     static let stepsKey = "irodori.steps"
     static let useReferenceVoiceKey = "irodori.useReferenceVoice"
 
+    static let defaultVoicePresetID = "bright_female"
     static let defaultVoiceCaption = "明るくクリアな若い女性の声"
+    static let defaultVoiceSeed = 101
     static let defaultInstructions = ""
+    /// Default 16 steps gives ~2.5x faster generation on iPhone Metal while preserving natural v5 quality.
     /// 0 means "use the model's built-in default steps" (e.g. 40 for v5, 4-8 for MF).
-    static let defaultSteps = 0
+    static let defaultSteps = 16
 
+    let voicePresetID: String
     let voiceCaption: String
+    let voiceSeed: Int
     let instructions: String
     let steps: Int
     let useReferenceVoice: Bool
 
     static func load(from defaults: UserDefaults = .standard) -> IrodoriSynthesisConfig {
+        let presetID = defaults.string(forKey: voicePresetIDKey) ?? defaultVoicePresetID
         let caption = defaults.string(forKey: voiceCaptionKey) ?? defaultVoiceCaption
+        let seed = defaults.object(forKey: voiceSeedKey) as? Int ?? defaultVoiceSeed
         let instructions = defaults.string(forKey: instructionsKey) ?? defaultInstructions
         let steps = defaults.object(forKey: stepsKey) as? Int ?? defaultSteps
         let useRef = defaults.object(forKey: useReferenceVoiceKey) as? Bool ?? false
         return IrodoriSynthesisConfig(
+            voicePresetID: presetID,
             voiceCaption: caption,
+            voiceSeed: max(1, min(999_999, seed)),
             instructions: instructions,
-            steps: max(0, min(64, steps)),
+            steps: max(0, min(48, steps)),
             useReferenceVoice: useRef
         )
     }
@@ -378,9 +406,23 @@ actor IrodoriSpeechEngine {
             _ = mergedInstructions.withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_INSTRUCTIONS, $0) }
         }
 
-        // Diffusion steps override (0 = model default)
-        if config.steps > 0 && supportedOptions.contains(IRODORI_SPEECH_OPT_STEPS.rawValue) {
-            _ = speech_request_set_int(request, IRODORI_SPEECH_OPT_STEPS, Int64(config.steps))
+        // Pin RNG seed so speaker timbre stays consistent across phrases and turns.
+        if supportedOptions.contains(IRODORI_SPEECH_OPT_SEED.rawValue) {
+            _ = speech_request_set_int(request, IRODORI_SPEECH_OPT_SEED, Int64(config.voiceSeed))
+        }
+
+        // Diffusion steps override (0 = model default).
+        // For MeanFlow (-MF) models, avoid overriding with the 16-step non-MF default so MF stays at its fast 4-8 steps.
+        let loadedLower = (loadedModelID ?? "").lowercased()
+        let isMeanFlowModel = loadedLower.contains("-mf") || loadedLower.contains("_mf") || loadedLower.contains("meanflow")
+        let effectiveSteps: Int
+        if isMeanFlowModel && config.steps == IrodoriSynthesisConfig.defaultSteps {
+            effectiveSteps = 0
+        } else {
+            effectiveSteps = config.steps
+        }
+        if effectiveSteps > 0 && supportedOptions.contains(IRODORI_SPEECH_OPT_STEPS.rawValue) {
+            _ = speech_request_set_int(request, IRODORI_SPEECH_OPT_STEPS, Int64(effectiveSteps))
         }
 
         let collector = AudioCollectorBox()

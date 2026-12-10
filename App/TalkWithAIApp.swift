@@ -929,21 +929,27 @@ final class AudioProbe: ObservableObject {
             await speech.waitForDirectSpeechFinished()
         } else {
             // 3-way pipeline for Kokoro / PocketTTS / Irodori-TTS v5:
-            // LLM streams phrases -> synthesis task converts each phrase -> playback task plays with emotion prosody.
-            // Irodori-TTS v5 applies emotion natively via SPEECH_OPT_INSTRUCTIONS, so skip post pitch-shift to keep 48kHz quality.
-            let skipPostProsody = (speechModels.synthesisEngine == .irodoriV5)
+            // LLM streams phrases -> synthesis task converts each chunk -> playback task plays.
+            // Irodori-TTS v5 applies emotion natively via IRODORI_SPEECH_OPT_INSTRUCTIONS, so skip post pitch-shift.
+            // Because diffusion TTS has fixed per-call latency (~2s), coalesce fine-grained phrases into
+            // larger chunks (first complete sentence, then ~80+ chars or remainder) to eliminate inter-phrase gaps.
+            let isIrodori = (speechModels.synthesisEngine == .irodoriV5)
             let playbackTask = Task { @MainActor in
                 for await item in waveStream {
                     try Task.checkCancellation()
                     if !item.isFiller {
                         recordFirstAudio()
                     }
-                    try await standaloneAudio.playChunk(item.wav, emotion: skipPostProsody ? .neutral : item.emotion)
+                    try await standaloneAudio.playChunk(item.wav, emotion: isIrodori ? .neutral : item.emotion)
                 }
             }
             defer { playbackTask.cancel() }
 
             var activeEmotion: SpeechEmotion = .neutral
+            var pendingIrodoriText = ""
+            var emittedFirstIrodoriChunk = false
+            let sentenceEndings: Set<Character> = ["。", "！", "？", "!", "?", "\n"]
+
             for await phrase in phraseStream {
                 try Task.checkCancellation()
                 let prepared = SpeechTextPreprocessor.prepareWithEmotion(phrase, language: language)
@@ -952,7 +958,33 @@ final class AudioProbe: ObservableObject {
                     lastDetectedEmotion = activeEmotion
                 }
                 guard !prepared.spokenText.isEmpty else { continue }
-                let wav = try await synthesizeTurn(prepared.spokenText, emotion: activeEmotion)
+
+                if isIrodori {
+                    pendingIrodoriText += prepared.spokenText
+                    let endsSentence = pendingIrodoriText.last.map { sentenceEndings.contains($0) } ?? false
+                    let shouldFlush: Bool
+                    if !emittedFirstIrodoriChunk {
+                        shouldFlush = (endsSentence && pendingIrodoriText.count >= 12) || pendingIrodoriText.count >= 36
+                    } else {
+                        shouldFlush = (endsSentence && pendingIrodoriText.count >= 75) || pendingIrodoriText.count >= 110
+                    }
+                    if shouldFlush {
+                        let chunk = pendingIrodoriText
+                        pendingIrodoriText = ""
+                        emittedFirstIrodoriChunk = true
+                        let wav = try await synthesizeTurn(chunk, emotion: activeEmotion)
+                        try Task.checkCancellation()
+                        waveContinuation.yield((wav: wav, emotion: activeEmotion, isFiller: false))
+                    }
+                } else {
+                    let wav = try await synthesizeTurn(prepared.spokenText, emotion: activeEmotion)
+                    try Task.checkCancellation()
+                    waveContinuation.yield((wav: wav, emotion: activeEmotion, isFiller: false))
+                }
+            }
+            if isIrodori, !pendingIrodoriText.isEmpty {
+                try Task.checkCancellation()
+                let wav = try await synthesizeTurn(pendingIrodoriText, emotion: activeEmotion)
                 try Task.checkCancellation()
                 waveContinuation.yield((wav: wav, emotion: activeEmotion, isFiller: false))
             }
