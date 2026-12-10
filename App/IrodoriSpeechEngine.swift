@@ -103,12 +103,18 @@ actor IrodoriSpeechEngine {
     static let activeModelKey = "irodori.activeGGUF"
     static let referenceVoiceURL = directory.appending(path: "custom_irodori.voice.gguf")
     static let referenceWavURL = directory.appending(path: "custom_irodori_ref.wav")
+    static let autoLockedWavURL = directory.appending(path: "auto_locked_voice.wav")
+    static let autoLockedSignatureKey = "irodori.autoLockedSignature"
 
     private var model: OpaquePointer?
     private var loadedModelID: String?
     private var sampleRate: Int = 48_000
     private var supportedOptions: Set<UInt32> = []
+    private var supportsVoiceRecordings = false
     private var loadedCustomVoice = false
+    private var lockedVoiceName: String?
+    private var lockedVoiceSignature: String?
+    private var nextVoiceSequence = 1
 
     static var activeModelURL: URL? {
         guard let name = UserDefaults.standard.string(forKey: activeModelKey), !name.isEmpty else {
@@ -194,7 +200,11 @@ actor IrodoriSpeechEngine {
         model = nil
         loadedModelID = nil
         supportedOptions.removeAll()
+        supportsVoiceRecordings = false
         loadedCustomVoice = false
+        lockedVoiceName = nil
+        lockedVoiceSignature = nil
+        nextVoiceSequence = 1
     }
 
     private static func performanceCoreCount() -> Int {
@@ -244,9 +254,11 @@ actor IrodoriSpeechEngine {
         var info: OpaquePointer?
         var detectedRate = 48_000
         var options: Set<UInt32> = []
+        var canUseWavVoices = false
         if speech_model_get_info(loaded, &info) == IRODORI_SPEECH_OK, let info {
             let sr = Int(speech_model_info_sample_rate(info))
             if sr >= 8_000 { detectedRate = sr }
+            canUseWavVoices = (speech_model_info_voice_recordings(info) != 0)
             let count = speech_model_info_option_count(info)
             for idx in 0..<count {
                 let opt = speech_model_info_option(info, idx)
@@ -259,10 +271,63 @@ actor IrodoriSpeechEngine {
         self.loadedModelID = modelURL.lastPathComponent
         self.sampleRate = detectedRate
         self.supportedOptions = options
+        self.supportsVoiceRecordings = canUseWavVoices
         self.loadedCustomVoice = false
+        self.lockedVoiceName = nil
+        self.lockedVoiceSignature = nil
+        self.nextVoiceSequence = 1
 
-        // Attach pre-built custom reference voice if present.
+        // Attach pre-built custom reference voice if present, and restore auto-locked voice if matching.
         attachCustomVoiceIfAvailable()
+        restoreAutoLockedVoiceIfMatching()
+    }
+
+    private static func voiceSignature(for config: IrodoriSynthesisConfig) -> String {
+        let caption = config.voiceCaption.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(caption)|\(config.voiceSeed)"
+    }
+
+    private func restoreAutoLockedVoiceIfMatching() {
+        guard let model, supportsVoiceRecordings else { return }
+        let config = IrodoriSynthesisConfig.load()
+        let expectedSig = Self.voiceSignature(for: config)
+        guard UserDefaults.standard.string(forKey: Self.autoLockedSignatureKey) == expectedSig,
+              FileManager.default.fileExists(atPath: Self.autoLockedWavURL.path) else {
+            return
+        }
+        let name = "auto_\(nextVoiceSequence)"
+        let status = name.withCString { namePtr in
+            Self.autoLockedWavURL.path.withCString { pathPtr in
+                speech_voice_add(model, namePtr, pathPtr)
+            }
+        }
+        if status == IRODORI_SPEECH_OK {
+            nextVoiceSequence += 1
+            lockedVoiceName = name
+            lockedVoiceSignature = expectedSig
+        }
+    }
+
+    private func lockGeneratedVoice(wavData: Data, signature: String) {
+        guard let model, supportsVoiceRecordings else { return }
+        do {
+            try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
+            try wavData.write(to: Self.autoLockedWavURL, options: .atomic)
+            let name = "auto_\(nextVoiceSequence)"
+            let status = name.withCString { namePtr in
+                Self.autoLockedWavURL.path.withCString { pathPtr in
+                    speech_voice_add(model, namePtr, pathPtr)
+                }
+            }
+            if status == IRODORI_SPEECH_OK {
+                nextVoiceSequence += 1
+                lockedVoiceName = name
+                lockedVoiceSignature = signature
+                UserDefaults.standard.set(signature, forKey: Self.autoLockedSignatureKey)
+            }
+        } catch {
+            // Non-fatal: continue with voice_caption fallback if disk write fails.
+        }
     }
 
     private func attachCustomVoiceIfAvailable() {
@@ -379,12 +444,28 @@ actor IrodoriSpeechEngine {
             throw ConversationError.message("読み上げテキストの設定に失敗しました: \(reason)")
         }
 
-        // Voice selection: zero-shot reference voice OR voice_caption text design
+        // Voice selection priority:
+        // 1. User-imported zero-shot reference voice ("custom")
+        // 2. Auto-locked speaker voice from the first generation of this (caption, seed) pair
+        //    -> guarantees 100% consistent speaker timbre across all phrases, text lengths, and turns.
+        // 3. Initial generation via voice_caption + fixed seed (then auto-locked for subsequent calls)
+        let signature = Self.voiceSignature(for: config)
+        var shouldAutoLockAfterGeneration = false
+
         if config.useReferenceVoice && loadedCustomVoice {
             if supportedOptions.contains(IRODORI_SPEECH_OPT_VOICE.rawValue) {
                 _ = "custom".withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_VOICE, $0) }
             }
+        } else if supportsVoiceRecordings, lockedVoiceSignature == signature, let voiceName = lockedVoiceName {
+            if supportedOptions.contains(IRODORI_SPEECH_OPT_VOICE.rawValue) {
+                _ = voiceName.withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_VOICE, $0) }
+            }
         } else {
+            // Clear stale lock if user changed caption or seed.
+            if lockedVoiceSignature != signature {
+                lockedVoiceName = nil
+                lockedVoiceSignature = nil
+            }
             if supportedOptions.contains(IRODORI_SPEECH_OPT_VOICE.rawValue) {
                 _ = "none".withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_VOICE, $0) }
             }
@@ -392,6 +473,7 @@ actor IrodoriSpeechEngine {
             if !caption.isEmpty && supportedOptions.contains(IRODORI_SPEECH_OPT_VOICE_CAPTION.rawValue) {
                 _ = caption.withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_VOICE_CAPTION, $0) }
             }
+            shouldAutoLockAfterGeneration = supportsVoiceRecordings
         }
 
         // Acting instructions: combine user instructions + native emotion cue when emotion prosody is enabled
@@ -446,7 +528,13 @@ actor IrodoriSpeechEngine {
             let reason = speech_last_error().map { String(cString: $0) } ?? "音声が空です"
             throw ConversationError.message("Irodori-TTS 合成に失敗しました: \(reason)")
         }
-        return Self.encodeWAV(samples: collector.samples, sampleRate: sampleRate)
+        let wavData = Self.encodeWAV(samples: collector.samples, sampleRate: sampleRate)
+        // Auto-lock the generated voice as an in-memory speaker reference when >= 0.5s of audio
+        // so subsequent phrases and turns keep the exact same speaker voice regardless of text length.
+        if shouldAutoLockAfterGeneration, collector.samples.count >= sampleRate / 2 {
+            lockGeneratedVoice(wavData: wavData, signature: signature)
+        }
+        return wavData
     }
 
     static func encodeWAV(samples: [Float], sampleRate: Int) -> Data {
