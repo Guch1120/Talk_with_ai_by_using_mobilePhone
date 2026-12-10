@@ -9,10 +9,16 @@ struct IrodoriCuratedRepo: Identifiable {
 
 private let curatedIrodoriRepos: [IrodoriCuratedRepo] = [
     IrodoriCuratedRepo(
+        id: "sakasegawa/Irodori-TTS-v5-Small-MF-GGUF",
+        title: "Irodori-TTS-v5-Small-MF (MeanFlow 爆速版)",
+        subtitle: "4〜8ステップで超高速生成できる MeanFlow 版の GGUF（speech.cpp v0.16+対応）。会話用途に最優先おすすめ。",
+        badge: "爆速おすすめ"
+    ),
+    IrodoriCuratedRepo(
         id: "sakasegawa/Irodori-TTS-v5-Small-GGUF",
-        title: "Irodori-TTS-v5-Small (GGUF)",
+        title: "Irodori-TTS-v5-Small (通常版 GGUF)",
         subtitle: "公式 Aratako/Irodori-TTS-v5-Small の GGUF 変換版。Q4_K (約1.1GB) が iPhone におすすめ。",
-        badge: "標準おすすめ"
+        badge: "標準品質"
     ),
     IrodoriCuratedRepo(
         id: "p1atdev/Irodori-TTS-v5-Small-Sref-GGUF",

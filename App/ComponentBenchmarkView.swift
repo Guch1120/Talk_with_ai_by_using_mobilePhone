@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ComponentBenchmarkView: View {
     enum Target: String, CaseIterable, Identifiable {
@@ -48,6 +49,7 @@ struct ComponentBenchmarkView: View {
     @State private var ttsElapsedMs: Double?
     @State private var ttsWavBytes: Int?
     @State private var ttsError: String?
+    @State private var importingIrodoriRefVoice = false
 
     private let quickLLMPrompts: [(label: String, prompt: String)] = [
         ("今日の天気", "今日の東京の天気を教えて。"),
@@ -105,6 +107,9 @@ struct ComponentBenchmarkView: View {
             }
         }
         .onAppear { probe.refreshStorage() }
+        .fileImporter(isPresented: $importingIrodoriRefVoice, allowedContentTypes: [.audio, .data]) { result in
+            Task { await speechModels.importIrodoriReferenceVoice(result) }
+        }
     }
 
     private var isAnyBusy: Bool {
@@ -449,6 +454,25 @@ struct ComponentBenchmarkView: View {
             }
             .disabled(isAnyBusy)
 
+            if speechModels.synthesisEngine == .irodoriV5, !speechModels.installedIrodoriModels.isEmpty {
+                Menu {
+                    ForEach(speechModels.installedIrodoriModels) { model in
+                        Button {
+                            Task { await speechModels.selectIrodoriModel(model) }
+                        } label: {
+                            if speechModels.activeIrodoriModelID == model.id {
+                                Label(model.name, systemImage: "checkmark")
+                            } else {
+                                Text(model.name)
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Irodori GGUFモデルを切り替え", systemImage: "cpu")
+                }
+                .disabled(isAnyBusy)
+            }
+
             if speechModels.isTTSLoaded {
                 Button(role: .destructive) {
                     speechModels.unloadTTS()
@@ -456,6 +480,14 @@ struct ComponentBenchmarkView: View {
                     Label("TTSをメモリから解放", systemImage: "eject")
                 }
                 .disabled(isAnyBusy)
+            }
+        }
+
+        if speechModels.synthesisEngine == .irodoriV5 {
+            Section("Irodori-TTS v5 ボイス・速度設定（ここで試聴調整）") {
+                IrodoriTTSSettingsView(speechModels: speechModels) {
+                    importingIrodoriRefVoice = true
+                }
             }
         }
 

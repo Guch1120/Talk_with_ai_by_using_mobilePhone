@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds nyosegawa/speech.cpp (v0.15.0) as an iOS dynamic XCFramework for Irodori-TTS v5.
+# Builds nyosegawa/speech.cpp (v0.16.0) as an iOS dynamic XCFramework for Irodori-TTS v5 & v5-MF.
 # Exports only `_speech_*` symbols (hiding internal ggml) so it coexists cleanly with
 # LlamaFramework and HaruSpeechCpp.
 set -euo pipefail
 
-SPEECH_CPP_TAG="${SPEECH_CPP_TAG:-v0.15.0}"
+SPEECH_CPP_TAG="${SPEECH_CPP_TAG:-v0.16.0}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_XCFRAMEWORK="$ROOT/Packages/IrodoriSpeechCpp/IrodoriSpeechCpp.xcframework"
 
