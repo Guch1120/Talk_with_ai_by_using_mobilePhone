@@ -1192,7 +1192,7 @@ private struct ModelsTab: View {
                 badge: "カスタム",
                 subtitle: "現在選択中の Full-Duplex 構成を保存したプリセットです。",
                 estimatedMemoryBytes: ModelMemoryEstimator.haruMemoryBytes(),
-                kind: .fullDuplex(engineRawValue: fullDuplex.selectedEngine == .gguf ? "gguf" : "mlx")
+                kind: .fullDuplex(engineRawValue: fullDuplex.selectedEngine == .speechCpp ? "speechcpp" : "mlx")
             )
         }
         let currentWhisper = speechModels.installedWhisperModels.first(where: { $0.id == speechModels.transcriptionModel })
@@ -1200,7 +1200,7 @@ private struct ModelsTab: View {
         let totalMem = probe.estimatedASRBytes + probe.estimatedLLMBytes + probe.estimatedTTSBytes
         return RecommendedPreset(
             id: "custom-" + UUID().uuidString,
-            title: "現在の構成（\(probe.activeModelDisplayName)）",
+            title: "現在の構成（\(probe.activeLLMDisplayName)）",
             badge: "カスタム",
             subtitle: "現在選択中の ASR / LLM / TTS の組み合わせです。",
             estimatedMemoryBytes: max(800 * 1_048_576, totalMem),

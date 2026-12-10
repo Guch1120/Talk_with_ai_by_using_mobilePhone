@@ -93,7 +93,7 @@ struct PresetEditorSheet: View {
                     Section("Full-Duplex 設定") {
                         Picker("Haru エンジン", selection: $haruEngineRaw) {
                             Text("MLX").tag("mlx")
-                            Text("GGUF").tag("gguf")
+                            Text("speech.cpp").tag("speechcpp")
                         }
                         .pickerStyle(.segmented)
                     }

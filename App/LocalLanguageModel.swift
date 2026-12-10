@@ -746,8 +746,6 @@ private final class GGUFSession: @unchecked Sendable {
         _ = Self.backend
         LlamaLogCapture.reset()
         var parameters = llama_model_default_params()
-        parameters.use_mmap = true
-        parameters.use_mlock = false
         #if targetEnvironment(simulator)
         parameters.n_gpu_layers = 0
         #else
@@ -763,7 +761,7 @@ private final class GGUFSession: @unchecked Sendable {
         // so token decode stays on P-cores without E-core Metal sync stalls.
         let pCoreCount = Self.performanceCoreCount()
         let decodeThreads = Int32(max(2, min(4, pCoreCount)))
-        let batchThreads = Int32(max(decodeThreads, min(4, ProcessInfo.processInfo.activeProcessorCount / 2)))
+        let batchThreads = Int32(max(Int(decodeThreads), min(4, ProcessInfo.processInfo.activeProcessorCount / 2)))
         let preferQ8KV = UserDefaults.standard.object(forKey: "llm.kvCacheQuantized") as? Bool ?? true
         let clampedRequested = min(8192, max(1024, contextSize))
         let bSize = UInt32(512)

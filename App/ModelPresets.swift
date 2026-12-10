@@ -28,7 +28,7 @@ struct RecommendedPreset: Identifiable, Codable, Equatable, Sendable {
         var haruEngine: HaruEngine? {
             guard case let .fullDuplex(raw) = self else { return nil }
             switch raw.lowercased() {
-            case "gguf": return .gguf
+            case "speechcpp", "gguf": return .speechCpp
             default: return .mlx
             }
         }

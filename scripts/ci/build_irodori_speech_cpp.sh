@@ -54,10 +54,32 @@ fi
 
 cp -pL "$DYLIB_PATH" "$FRAMEWORK/IrodoriSpeechCpp"
 install_name_tool -id '@rpath/IrodoriSpeechCpp.framework/IrodoriSpeechCpp' "$FRAMEWORK/IrodoriSpeechCpp"
-cp "$SRC/include/speech.h" "$FRAMEWORK/Headers/speech.h"
+
+# Namespace all C types, enums, and SPEECH_* macros with irodori_/IRODORI_ so the
+# Clang module never collides with HaruSpeechCpp's older speech.h, while keeping
+# exported C function symbol names (`speech_*`) intact.
+python3 - "$SRC/include/speech.h" "$FRAMEWORK/Headers/irodori_speech.h" <<'PY'
+import re, sys
+src, dst = sys.argv[1], sys.argv[2]
+text = open(src, "r", encoding="utf-8").read()
+types = [
+    "speech_status", "speech_log_level", "speech_log_callback",
+    "speech_device_kind", "speech_option", "speech_type",
+    "speech_load_params", "speech_task", "speech_model_info",
+    "speech_model", "speech_voice_params", "speech_request",
+    "speech_progress_callback", "speech_audio_callback",
+    "speech_detection", "speech_diarization", "speech_enhancement",
+    "speech_dialogue", "speech_dialogue_callback", "speech_stop",
+    "speech_result",
+]
+for t in types:
+    text = re.sub(rf"\b{t}\b", f"irodori_{t}", text)
+text = re.sub(r"\bSPEECH_([A-Z0-9_]+)\b", r"IRODORI_SPEECH_\1", text)
+open(dst, "w", encoding="utf-8").write(text)
+PY
 
 cat >"$FRAMEWORK/Headers/IrodoriSpeechCpp.h" <<'HEADER'
-#include "speech.h"
+#include "irodori_speech.h"
 HEADER
 
 cat >"$FRAMEWORK/Modules/module.modulemap" <<'MODULE'

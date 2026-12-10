@@ -1,4 +1,4 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import Darwin
 import Foundation
 import IrodoriSpeechCpp
@@ -190,7 +190,7 @@ actor IrodoriSpeechEngine {
         // Query actual Apple Silicon P-core count to avoid E-core synchronization stalls with Metal.
         let pCoreThreads = Int32(max(2, min(4, Self.performanceCoreCount())))
         var params: OpaquePointer?
-        if speech_load_params_new(&params) == SPEECH_OK, let params {
+        if speech_load_params_new(&params) == IRODORI_SPEECH_OK, let params {
             _ = speech_load_params_set_threads(params, pCoreThreads)
             #if !targetEnvironment(simulator)
             _ = "MTL0".withCString { speech_load_params_set_device(params, $0) }
@@ -202,13 +202,13 @@ actor IrodoriSpeechEngine {
         var status = modelURL.path.withCString { pathPtr in
             speech_model_load(pathPtr, params, &loaded)
         }
-        if status != SPEECH_OK || loaded == nil {
+        if status != IRODORI_SPEECH_OK || loaded == nil {
             // Fallback to library default device selection if MTL0 was unavailable.
             status = modelURL.path.withCString { pathPtr in
                 speech_model_load(pathPtr, nil, &loaded)
             }
         }
-        guard status == SPEECH_OK, let loaded else {
+        guard status == IRODORI_SPEECH_OK, let loaded else {
             let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
             throw ConversationError.message("Irodori-TTS モデルをロードできません: \(reason)")
         }
@@ -216,7 +216,7 @@ actor IrodoriSpeechEngine {
         var info: OpaquePointer?
         var detectedRate = 48_000
         var options: Set<UInt32> = []
-        if speech_model_get_info(loaded, &info) == SPEECH_OK, let info {
+        if speech_model_get_info(loaded, &info) == IRODORI_SPEECH_OK, let info {
             let sr = Int(speech_model_info_sample_rate(info))
             if sr >= 8_000 { detectedRate = sr }
             let count = speech_model_info_option_count(info)
@@ -245,7 +245,7 @@ actor IrodoriSpeechEngine {
                     speech_voice_add(model, namePtr, pathPtr)
                 }
             }
-            if status == SPEECH_OK {
+            if status == IRODORI_SPEECH_OK {
                 loadedCustomVoice = true
             }
         }
@@ -310,7 +310,7 @@ actor IrodoriSpeechEngine {
                 }
             }
         }
-        guard status == SPEECH_OK else {
+        guard status == IRODORI_SPEECH_OK else {
             let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
             throw ConversationError.message("参照音声の解析に失敗しました: \(reason)")
         }
@@ -339,30 +339,30 @@ actor IrodoriSpeechEngine {
 
         let config = IrodoriSynthesisConfig.load()
         var request: OpaquePointer?
-        guard speech_request_new(model, &request) == SPEECH_OK, let request else {
+        guard speech_request_new(model, &request) == IRODORI_SPEECH_OK, let request else {
             let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
             throw ConversationError.message("Irodori-TTS リクエストを初期化できません: \(reason)")
         }
         defer { speech_request_free(request) }
 
         let setTextStatus = text.withCString { speech_request_set_text(request, $0) }
-        guard setTextStatus == SPEECH_OK else {
+        guard setTextStatus == IRODORI_SPEECH_OK else {
             let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
             throw ConversationError.message("読み上げテキストの設定に失敗しました: \(reason)")
         }
 
         // Voice selection: zero-shot reference voice OR voice_caption text design
         if config.useReferenceVoice && loadedCustomVoice {
-            if supportedOptions.contains(SPEECH_OPT_VOICE.rawValue) {
-                _ = "custom".withCString { speech_request_set_string(request, SPEECH_OPT_VOICE, $0) }
+            if supportedOptions.contains(IRODORI_SPEECH_OPT_VOICE.rawValue) {
+                _ = "custom".withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_VOICE, $0) }
             }
         } else {
-            if supportedOptions.contains(SPEECH_OPT_VOICE.rawValue) {
-                _ = "none".withCString { speech_request_set_string(request, SPEECH_OPT_VOICE, $0) }
+            if supportedOptions.contains(IRODORI_SPEECH_OPT_VOICE.rawValue) {
+                _ = "none".withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_VOICE, $0) }
             }
             let caption = config.voiceCaption.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !caption.isEmpty && supportedOptions.contains(SPEECH_OPT_VOICE_CAPTION.rawValue) {
-                _ = caption.withCString { speech_request_set_string(request, SPEECH_OPT_VOICE_CAPTION, $0) }
+            if !caption.isEmpty && supportedOptions.contains(IRODORI_SPEECH_OPT_VOICE_CAPTION.rawValue) {
+                _ = caption.withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_VOICE_CAPTION, $0) }
             }
         }
 
@@ -374,18 +374,18 @@ actor IrodoriSpeechEngine {
             instructionParts.append(emotionCue)
         }
         let mergedInstructions = instructionParts.joined(separator: "。")
-        if !mergedInstructions.isEmpty && supportedOptions.contains(SPEECH_OPT_INSTRUCTIONS.rawValue) {
-            _ = mergedInstructions.withCString { speech_request_set_string(request, SPEECH_OPT_INSTRUCTIONS, $0) }
+        if !mergedInstructions.isEmpty && supportedOptions.contains(IRODORI_SPEECH_OPT_INSTRUCTIONS.rawValue) {
+            _ = mergedInstructions.withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_INSTRUCTIONS, $0) }
         }
 
         // Diffusion steps override (0 = model default)
-        if config.steps > 0 && supportedOptions.contains(SPEECH_OPT_STEPS.rawValue) {
-            _ = speech_request_set_int(request, SPEECH_OPT_STEPS, Int64(config.steps))
+        if config.steps > 0 && supportedOptions.contains(IRODORI_SPEECH_OPT_STEPS.rawValue) {
+            _ = speech_request_set_int(request, IRODORI_SPEECH_OPT_STEPS, Int64(config.steps))
         }
 
         let collector = AudioCollectorBox()
         let userData = Unmanaged.passUnretained(collector).toOpaque()
-        let callback: speech_audio_callback = { samples, count, ptr in
+        let callback: irodori_speech_audio_callback = { samples, count, ptr in
             guard let ptr, let samples, count > 0 else { return 0 }
             let box = Unmanaged<AudioCollectorBox>.fromOpaque(ptr).takeUnretainedValue()
             if Task.isCancelled {
@@ -397,10 +397,10 @@ actor IrodoriSpeechEngine {
         }
 
         let synthStatus = speech_synthesize(request, callback, userData)
-        if collector.cancelled || synthStatus == SPEECH_CANCELLED {
+        if collector.cancelled || synthStatus == IRODORI_SPEECH_CANCELLED {
             throw CancellationError()
         }
-        guard synthStatus == SPEECH_OK, !collector.samples.isEmpty else {
+        guard synthStatus == IRODORI_SPEECH_OK, !collector.samples.isEmpty else {
             let reason = speech_last_error().map { String(cString: $0) } ?? "音声が空です"
             throw ConversationError.message("Irodori-TTS 合成に失敗しました: \(reason)")
         }
