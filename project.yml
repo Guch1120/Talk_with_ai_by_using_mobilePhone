@@ -13,6 +13,9 @@ packages:
   HaruKit:
     url: https://github.com/Guch1120/haru-4b-iphone.git
     branch: main
+  IrodoriTTS:
+    url: https://github.com/Corvelis/irodori-tts-coreml.git
+    exactVersion: 0.5.0
 targets:
   TalkWithAI:
     type: application
@@ -35,6 +38,8 @@ targets:
         product: FluidAudio
       - package: HaruKit
         product: HaruKit
+      - package: IrodoriTTS
+        product: IrodoriTTSV5
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.example.talkwithai

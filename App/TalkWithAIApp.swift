@@ -934,13 +934,14 @@ final class AudioProbe: ObservableObject {
             // Because diffusion TTS has fixed per-call latency (~2s), coalesce fine-grained phrases into
             // larger chunks (first complete sentence, then ~80+ chars or remainder) to eliminate inter-phrase gaps.
             let isIrodori = (speechModels.synthesisEngine == .irodoriV5)
+            let isIrodoriNativeEmotion = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
             let playbackTask = Task { @MainActor in
                 for await item in waveStream {
                     try Task.checkCancellation()
                     if !item.isFiller {
                         recordFirstAudio()
                     }
-                    try await standaloneAudio.playChunk(item.wav, emotion: isIrodori ? .neutral : item.emotion)
+                    try await standaloneAudio.playChunk(item.wav, emotion: isIrodoriNativeEmotion ? .neutral : item.emotion)
                 }
             }
             defer { playbackTask.cancel() }
@@ -1613,7 +1614,8 @@ final class AudioProbe: ObservableObject {
         }
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
         if playAudio {
-            let playEmotion: SpeechEmotion = (speechModels.synthesisEngine == .irodoriV5) ? .neutral : prepared.emotion
+            let isIrodoriNativeEmotion = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
+            let playEmotion: SpeechEmotion = isIrodoriNativeEmotion ? .neutral : prepared.emotion
             try await standaloneAudio.play(wave, emotion: playEmotion)
         }
         return (target, wave.count, elapsedMs)

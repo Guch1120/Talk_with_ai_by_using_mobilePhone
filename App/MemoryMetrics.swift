@@ -96,6 +96,9 @@ enum ModelMemoryEstimator {
                 return Int64(Double(size) * 1.35)
             }
             return 1_550 * 1_048_576
+        case .irodoriCoreML:
+            // PDD2 + Fast Decoder (24 kHz ANE) peaks around ~440 MiB; standard 48 kHz peaks around ~760 MiB.
+            return IrodoriCoreMLEngine.preferredUseFastDecoder ? 480 * 1_048_576 : 800 * 1_048_576
         }
     }
 

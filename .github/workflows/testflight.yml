@@ -27,12 +27,12 @@ jobs:
           : "${APPSTORE_ISSUER_ID:?Set the APPSTORE_ISSUER_ID secret}"
           : "${APPSTORE_API_KEY_ID:?Set the APPSTORE_API_KEY_ID secret}"
           : "${APPSTORE_API_PRIVATE_KEY:?Set the APPSTORE_API_PRIVATE_KEY secret}"
-      - name: Cache IrodoriSpeechCpp (speech.cpp v0.16.0)
+      - name: Cache IrodoriSpeechCpp (speech.cpp v0.20.0)
         id: cache-irodori
         uses: actions/cache@v4
         with:
           path: Packages/IrodoriSpeechCpp/IrodoriSpeechCpp.xcframework
-          key: irodori-speech-cpp-v0.16.0-${{ hashFiles('scripts/ci/build_irodori_speech_cpp.sh') }}
+          key: irodori-speech-cpp-v0.20.0-${{ hashFiles('scripts/ci/build_irodori_speech_cpp.sh') }}
       - name: Build IrodoriSpeechCpp XCFramework
         if: steps.cache-irodori.outputs.cache-hit != 'true'
         run: |

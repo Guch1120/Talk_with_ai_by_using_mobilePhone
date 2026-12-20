@@ -1,3 +1,4 @@
+import IrodoriTTSV5
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -107,7 +108,7 @@ struct ComponentBenchmarkView: View {
             }
         }
         .onAppear { probe.refreshStorage() }
-        .fileImporter(isPresented: $importingIrodoriRefVoice, allowedContentTypes: [.audio, .data]) { result in
+        .fileImporter(isPresented: $importingIrodoriRefVoice, allowedContentTypes: [.audio, .movie, .mpeg4Movie, .data]) { result in
             Task { await speechModels.importIrodoriReferenceVoice(result) }
         }
     }
@@ -447,12 +448,32 @@ struct ComponentBenchmarkView: View {
                     .disabled(
                         (engine == .pocketClone && !speechModels.hasClonedVoice)
                         || (engine == .irodoriV5 && speechModels.installedIrodoriModels.isEmpty)
+                        || (engine == .irodoriCoreML && speechModels.installedCoreMLModels.isEmpty)
                     )
                 }
             } label: {
                 Label("TTSモデルを切り替え", systemImage: "speaker.wave.2")
             }
             .disabled(isAnyBusy)
+
+            if speechModels.synthesisEngine == .irodoriCoreML, !speechModels.installedCoreMLModels.isEmpty {
+                Menu {
+                    ForEach(speechModels.installedCoreMLModels, id: \.rawValue) { kind in
+                        Button {
+                            Task { await speechModels.selectCoreMLModel(kind) }
+                        } label: {
+                            if speechModels.activeCoreMLModel == kind {
+                                Label(IrodoriCoreMLEngine.displayName(for: kind), systemImage: "checkmark")
+                            } else {
+                                Text(IrodoriCoreMLEngine.displayName(for: kind))
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Irodori Core ML モデルを切り替え", systemImage: "bolt.circle")
+                }
+                .disabled(isAnyBusy)
+            }
 
             if speechModels.synthesisEngine == .irodoriV5, !speechModels.installedIrodoriModels.isEmpty {
                 Menu {
@@ -483,8 +504,10 @@ struct ComponentBenchmarkView: View {
             }
         }
 
-        if speechModels.synthesisEngine == .irodoriV5 {
-            Section("Irodori-TTS v5 ボイス・速度設定（ここで試聴調整）") {
+        if speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML {
+            Section(speechModels.synthesisEngine == .irodoriCoreML
+                    ? "Irodori-TTS Core ML ボイス・高速設定（ここで試聴調整）"
+                    : "Irodori-TTS v5 ボイス・速度設定（ここで試聴調整）") {
                 IrodoriTTSSettingsView(speechModels: speechModels) {
                     importingIrodoriRefVoice = true
                 }

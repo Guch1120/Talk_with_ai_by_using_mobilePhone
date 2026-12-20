@@ -1,6 +1,7 @@
 import Combine
 import FluidAudio
 import Foundation
+import IrodoriTTSV5
 import WhisperKit
 
 func isWhisperModelEnglishOnly(_ name: String) -> Bool {
@@ -47,6 +48,7 @@ enum SynthesisEngine: String, CaseIterable, Identifiable, Codable {
     case kokoroEnglish = "Kokoro 英語"
     case pocketClone = "PocketTTS 複製音声（英語）"
     case irodoriV5 = "Irodori-TTS v5"
+    case irodoriCoreML = "Irodori-TTS CoreML"
 
     var id: String { rawValue }
 
@@ -57,6 +59,7 @@ enum SynthesisEngine: String, CaseIterable, Identifiable, Codable {
         case .kokoroEnglish: return "高品質な英語ニューラル音声（Core ML）"
         case .pocketClone: return "参照音声から複製した声で英語合成"
         case .irodoriV5: return "高品質日本語ニューラル音声・声質指定＆ゼロショット複製対応（speech.cpp / Metal）"
+        case .irodoriCoreML: return "超高速・省メモリ日本語音声（DeNA PDD2 + ANE / Fast Decoder 24kHz 対応）"
         }
     }
 
@@ -79,9 +82,15 @@ final class SpeechModelStore: ObservableObject {
     @Published private(set) var installedWhisperModels: [InstalledWhisperModel] = []
     @Published private(set) var installedIrodoriModels: [InstalledIrodoriModel] = []
     @Published private(set) var activeIrodoriModelID: String?
+    @Published private(set) var installedCoreMLModels: [IrodoriV5ModelKind] = []
+    @Published private(set) var activeCoreMLModel: IrodoriV5ModelKind = IrodoriCoreMLEngine.preferredKind
+    @Published private(set) var isCoreMLFastDecoderInstalled = false
+    @Published private(set) var useCoreMLFastDecoder: Bool = IrodoriCoreMLEngine.preferredUseFastDecoder
     @Published private(set) var hasClonedVoice = false
     @Published private(set) var hasIrodoriReferenceVoice = false
     @Published private(set) var isIrodoriLoaded = false
+    @Published private(set) var isIrodoriCoreMLLoaded = false
+    @Published private(set) var lastCoreMLMetricsSummary: String?
 
     private static let root = URL.applicationSupportDirectory.appending(path: "SpeechModels")
     private static let installedWhisperKey = "asr.installedMap"
@@ -92,6 +101,7 @@ final class SpeechModelStore: ObservableObject {
     private var pocket: PocketTtsManager?
     private var clonedVoice: PocketTtsVoiceData?
     private let irodoriEngine = IrodoriSpeechEngine()
+    private let irodoriCoreMLEngine = IrodoriCoreMLEngine()
     private var activeIrodoriDownloader: ResumableFileDownloader?
 
     init() {
@@ -104,6 +114,10 @@ final class SpeechModelStore: ObservableObject {
     }
 
     var activeTTSDisplayName: String {
+        if synthesisEngine == .irodoriCoreML {
+            let dec = (useCoreMLFastDecoder && isCoreMLFastDecoderInstalled) ? "Fast 24kHz" : "48kHz"
+            return "Irodori CoreML (\(activeCoreMLModel.label) · \(dec))"
+        }
         if synthesisEngine == .irodoriV5,
            let activeID = activeIrodoriModelID,
            let model = installedIrodoriModels.first(where: { $0.id == activeID }) {
@@ -173,6 +187,13 @@ final class SpeechModelStore: ObservableObject {
         hasClonedVoice = FileManager.default.fileExists(atPath: Self.voiceFile.path)
         installedIrodoriModels = IrodoriSpeechEngine.registeredModels()
         activeIrodoriModelID = IrodoriSpeechEngine.activeModelURL?.lastPathComponent
+        installedCoreMLModels = irodoriCoreMLEngine.installedModels()
+        let preferredCoreML = IrodoriCoreMLEngine.preferredKind
+        activeCoreMLModel = installedCoreMLModels.contains(preferredCoreML)
+            ? preferredCoreML
+            : (installedCoreMLModels.first ?? preferredCoreML)
+        isCoreMLFastDecoderInstalled = irodoriCoreMLEngine.isFastDecoderInstalled()
+        useCoreMLFastDecoder = IrodoriCoreMLEngine.preferredUseFastDecoder
         hasIrodoriReferenceVoice = IrodoriSpeechEngine.hasReferenceVoice
 
         var map = (UserDefaults.standard.dictionary(forKey: Self.installedWhisperKey) as? [String: String]) ?? [:]
@@ -219,8 +240,12 @@ final class SpeechModelStore: ObservableObject {
         kokoro = nil
         pocket = nil
         isIrodoriLoaded = false
+        isIrodoriCoreMLLoaded = false
         isTTSLoaded = false
-        Task { await irodoriEngine.unload() }
+        Task {
+            await irodoriEngine.unload()
+            await irodoriCoreMLEngine.unload()
+        }
         status = "TTSモデルをメモリから解放しました"
     }
 
@@ -332,7 +357,16 @@ final class SpeechModelStore: ObservableObject {
         if activeIrodoriModelID == model.id {
             await irodoriEngine.unload()
             isIrodoriLoaded = false
-            if synthesisEngine == .irodoriV5 {
+            if synthesisEngine == .irodoriCoreML {
+            let wav = try await irodoriCoreMLEngine.synthesize(text: text, emotion: emotion)
+            isIrodoriCoreMLLoaded = true
+            isTTSLoaded = true
+            if let summary = await irodoriCoreMLEngine.latestMetrics() {
+                lastCoreMLMetricsSummary = summary.formatted
+            }
+            return wav
+        }
+        if synthesisEngine == .irodoriV5 {
                 isTTSLoaded = false
             }
         }
@@ -346,15 +380,34 @@ final class SpeechModelStore: ObservableObject {
     }
 
     func importIrodoriReferenceVoice(_ result: Result<URL, Error>) async {
+        do {
+            let source = try result.get()
+            await registerIrodoriReferenceVoice(from: source, deleteSourceAfter: false)
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func importIrodoriRecordedVoice(_ tempURL: URL) async {
+        await registerIrodoriReferenceVoice(from: tempURL, deleteSourceAfter: true)
+    }
+
+    private func registerIrodoriReferenceVoice(from source: URL, deleteSourceAfter: Bool) async {
+        defer {
+            if deleteSourceAfter {
+                try? FileManager.default.removeItem(at: source)
+            }
+        }
         guard !isPreparing else { return }
-        guard let modelURL = IrodoriSpeechEngine.activeModelURL else {
-            status = "先に Irodori-TTS v5 の GGUF モデルをインストールしてください"
+        let ggufURL = IrodoriSpeechEngine.activeModelURL
+        guard ggufURL != nil || !installedCoreMLModels.isEmpty else {
+            status = "先に Irodori-TTS（Core ML または GGUF）モデルをインストールしてください"
             return
         }
         isPreparing = true
         loadingOverlayTitle = "参照音声を解析中"
-        loadingOverlayDetail = "Irodori-TTS v5 ゼロショット声質抽出"
-        status = "参照音声から声質を抽出中"
+        loadingOverlayDetail = ggufURL != nil ? "48kHz正規化＆声質埋め込み抽出" : "48kHzモノラルWAVへ変換中"
+        status = "参照音声を登録中"
         defer {
             loadingOverlayTitle = nil
             loadingOverlayDetail = nil
@@ -362,10 +415,166 @@ final class SpeechModelStore: ObservableObject {
             refreshInstalled()
         }
         do {
-            let source = try result.get()
-            try await irodoriEngine.registerReferenceVoice(from: source, modelURL: modelURL)
-            UserDefaults.standard.set(true, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+            if let ggufURL {
+                try await irodoriEngine.registerReferenceVoice(from: source, modelURL: ggufURL)
+            } else {
+                try await IrodoriSpeechEngine.saveReferenceWAV(from: source)
+                UserDefaults.standard.set(true, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+            }
             status = "Irodori-TTS 参照音声を登録しました"
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    // MARK: - Irodori Core ML (Corvelis/irodori-tts-coreml / IrodoriTTSV5)
+
+    func downloadCoreMLModel(_ kind: IrodoriV5ModelKind) async {
+        guard !isPreparing else { return }
+        isPreparing = true
+        let title = IrodoriCoreMLEngine.displayName(for: kind)
+        status = "\(title) をダウンロード中"
+        downloadProgress = ModelDownloadProgress(
+            title: title,
+            phase: "Core ML モデルをダウンロード中",
+            received: 0,
+            total: nil,
+            fractionOverride: nil,
+            bytesPerSecond: nil
+        )
+        defer {
+            isPreparing = false
+            downloadProgress = nil
+            refreshInstalled()
+        }
+        do {
+            try await irodoriCoreMLEngine.downloadModel(kind) { [weak self] progress in
+                Task { @MainActor in
+                    guard let self, self.isPreparing else { return }
+                    self.downloadProgress = ModelDownloadProgress(
+                        title: title,
+                        phase: "取得中: \(progress.file)",
+                        received: Int64(progress.receivedBytes),
+                        total: progress.totalBytes > 0 ? Int64(progress.totalBytes) : nil,
+                        fractionOverride: progress.totalBytes > 0 ? progress.fraction : nil,
+                        bytesPerSecond: nil
+                    )
+                }
+            }
+            refreshInstalled()
+            status = "\(title) を取得しました"
+        } catch {
+            status = "Core ML モデルの取得に失敗: \(error.localizedDescription)"
+        }
+    }
+
+    func downloadCoreMLFastDecoder() async {
+        guard !isPreparing else { return }
+        isPreparing = true
+        let title = "Fast Decoder (24 kHz ANE)"
+        status = "\(title) をダウンロード中"
+        downloadProgress = ModelDownloadProgress(
+            title: title,
+            phase: "約 38 MB をダウンロード中",
+            received: 0,
+            total: nil,
+            fractionOverride: nil,
+            bytesPerSecond: nil
+        )
+        defer {
+            isPreparing = false
+            downloadProgress = nil
+            refreshInstalled()
+        }
+        do {
+            try await irodoriCoreMLEngine.downloadFastDecoder { [weak self] progress in
+                Task { @MainActor in
+                    guard let self, self.isPreparing else { return }
+                    self.downloadProgress = ModelDownloadProgress(
+                        title: title,
+                        phase: "取得中: \(progress.file)",
+                        received: Int64(progress.receivedBytes),
+                        total: progress.totalBytes > 0 ? Int64(progress.totalBytes) : nil,
+                        fractionOverride: progress.totalBytes > 0 ? progress.fraction : nil,
+                        bytesPerSecond: nil
+                    )
+                }
+            }
+            refreshInstalled()
+            status = "Fast Decoder (24 kHz ANE) を取得しました"
+        } catch {
+            status = "Fast Decoder の取得に失敗: \(error.localizedDescription)"
+        }
+    }
+
+    func selectCoreMLModel(_ kind: IrodoriV5ModelKind) async {
+        guard !isPreparing else { return }
+        isPreparing = true
+        let title = IrodoriCoreMLEngine.displayName(for: kind)
+        loadingOverlayTitle = "Irodori Core ML を事前ロード中"
+        loadingOverlayDetail = "\(title)（ANE ウォームアップ）"
+        status = "\(title) をロード中"
+        defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
+            isPreparing = false
+            refreshInstalled()
+        }
+        do {
+            kokoro = nil
+            pocket = nil
+            isIrodoriLoaded = false
+            await irodoriEngine.unload()
+            UserDefaults.standard.set(kind.rawValue, forKey: IrodoriCoreMLEngine.activeModelKindKey)
+            let wantFast = useCoreMLFastDecoder && isCoreMLFastDecoderInstalled
+            try await irodoriCoreMLEngine.loadAndWarmup(kind: kind, useFastDecoder: wantFast)
+            isIrodoriCoreMLLoaded = true
+            isTTSLoaded = true
+            activeCoreMLModel = kind
+            setSynthesis(.irodoriCoreML)
+            status = "\(title) を事前ロードしました（\(wantFast ? "Fast 24kHz" : "標準 48kHz")）"
+        } catch {
+            isIrodoriCoreMLLoaded = false
+            isTTSLoaded = false
+            status = error.localizedDescription
+        }
+    }
+
+    func setUseCoreMLFastDecoder(_ enabled: Bool) {
+        useCoreMLFastDecoder = enabled
+        UserDefaults.standard.set(enabled, forKey: IrodoriCoreMLEngine.useFastDecoderKey)
+        if synthesisEngine == .irodoriCoreML, isIrodoriCoreMLLoaded {
+            Task { await selectCoreMLModel(activeCoreMLModel) }
+        }
+    }
+
+    func deleteCoreMLModel(_ kind: IrodoriV5ModelKind) async {
+        guard !isPreparing else { return }
+        do {
+            if synthesisEngine == .irodoriCoreML && activeCoreMLModel == kind {
+                isIrodoriCoreMLLoaded = false
+                isTTSLoaded = false
+            }
+            try await irodoriCoreMLEngine.removeModel(kind)
+            refreshInstalled()
+            if synthesisEngine == .irodoriCoreML && installedCoreMLModels.isEmpty {
+                synthesisEngine = .apple
+                UserDefaults.standard.set(SynthesisEngine.apple.rawValue, forKey: "tts.engine")
+            }
+            status = "\(IrodoriCoreMLEngine.displayName(for: kind)) を削除しました"
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func deleteCoreMLFastDecoder() async {
+        guard !isPreparing else { return }
+        do {
+            try await irodoriCoreMLEngine.removeFastDecoder()
+            useCoreMLFastDecoder = false
+            UserDefaults.standard.set(false, forKey: IrodoriCoreMLEngine.useFastDecoderKey)
+            refreshInstalled()
+            status = "Fast Decoder を削除しました"
         } catch {
             status = error.localizedDescription
         }
@@ -392,6 +601,8 @@ final class SpeechModelStore: ObservableObject {
         )
         kokoro = nil
         pocket = nil
+        isIrodoriCoreMLLoaded = false
+        await irodoriCoreMLEngine.unload()
         try await irodoriEngine.load(modelURL: model.url)
         UserDefaults.standard.set(model.id, forKey: IrodoriSpeechEngine.activeModelKey)
         activeIrodoriModelID = model.id
@@ -567,11 +778,23 @@ final class SpeechModelStore: ObservableObject {
             kokoro = nil
             pocket = nil
             isIrodoriLoaded = false
+            isIrodoriCoreMLLoaded = false
             isTTSLoaded = false
-            Task { await irodoriEngine.unload() }
+            Task {
+                await irodoriEngine.unload()
+                await irodoriCoreMLEngine.unload()
+            }
             synthesisEngine = engine
             UserDefaults.standard.set(engine.rawValue, forKey: "tts.engine")
             status = "iPhone標準の音声合成に切り替えました"
+            return
+        }
+        if engine == .irodoriCoreML {
+            guard let kind = installedCoreMLModels.contains(activeCoreMLModel) ? activeCoreMLModel : installedCoreMLModels.first else {
+                status = "Irodori-TTS Core ML モデルが未インストールです。下の「Irodori-TTS Core ML」セクションから PDD2 をダウンロードしてください。"
+                return
+            }
+            await selectCoreMLModel(kind)
             return
         }
         if engine == .irodoriV5 {
@@ -778,6 +1001,15 @@ final class SpeechModelStore: ObservableObject {
 
     func synthesize(_ text: String, emotion: SpeechEmotion = .neutral) async throws -> Data? {
         guard synthesisEngine != .apple else { return nil }
+        if synthesisEngine == .irodoriCoreML {
+            let wav = try await irodoriCoreMLEngine.synthesize(text: text, emotion: emotion)
+            isIrodoriCoreMLLoaded = true
+            isTTSLoaded = true
+            if let summary = await irodoriCoreMLEngine.latestMetrics() {
+                lastCoreMLMetricsSummary = summary.formatted
+            }
+            return wav
+        }
         if synthesisEngine == .irodoriV5 {
             if !isIrodoriLoaded {
                 guard let url = IrodoriSpeechEngine.activeModelURL else {

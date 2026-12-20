@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import CoreMedia
 import Darwin
 import Foundation
 import IrodoriSpeechCpp
@@ -15,6 +16,11 @@ struct InstalledIrodoriModel: Identifiable, Sendable, Equatable {
         let lower = name.lowercased()
         return lower.contains("-mf") || lower.contains("_mf") || lower.contains("meanflow")
     }
+    var isPDD: Bool {
+        let lower = name.lowercased()
+        return lower.contains("pdd") || lower.contains("2step") || lower.contains("4step")
+    }
+    var isFastDistilled: Bool { isMeanFlow || isPDD }
     var isSref: Bool { name.lowercased().contains("sref") }
     var fit: ModelMemoryFit { ModelMemoryFit.estimate(sizeBytes: size) }
 }
@@ -97,7 +103,7 @@ private final class AudioCollectorBox {
     var cancelled = false
 }
 
-/// On-device Irodori-TTS v5 engine powered by `speech.cpp v0.15.0` (GGML + Metal).
+/// On-device Irodori-TTS v5 engine powered by `speech.cpp v0.20.0` (GGML + Metal).
 actor IrodoriSpeechEngine {
     static let directory = URL.applicationSupportDirectory.appending(path: "IrodoriModels")
     static let activeModelKey = "irodori.activeGGUF"
@@ -344,18 +350,58 @@ actor IrodoriSpeechEngine {
         }
     }
 
-    /// Converts an arbitrary user audio file (WAV/M4A/MP3) into a 48kHz mono WAV and builds a
-    /// `speech.cpp` `.voice.gguf` speaker embedding for zero-shot Japanese voice cloning.
-    func registerReferenceVoice(from sourceURL: URL, modelURL: URL) throws {
+    /// Converts an arbitrary user audio or video file (WAV/M4A/MP3/MP4/MOV) into a 48kHz mono WAV
+    /// stored at `referenceWavURL`. Used directly by Core ML (`IrodoriTTSV5`) and as input to `speech_voice_make`.
+    static func saveReferenceWAV(from sourceURL: URL) async throws {
         let scoped = sourceURL.startAccessingSecurityScopedResource()
         defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
-        try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        // Normalize input audio to 48kHz mono 16-bit PCM WAV (clamped to 15 seconds max).
+        let samples: [Float]
+        do {
+            samples = try extractAudioSamplesViaAudioFile(from: sourceURL, targetSampleRate: 48_000, maxSeconds: 15.0)
+        } catch {
+            samples = try await extractAudioSamplesViaAssetReader(from: sourceURL, targetSampleRate: 48_000, maxSeconds: 15.0)
+        }
+        guard !samples.isEmpty else {
+            throw ConversationError.message("参照音声が空です")
+        }
+        let wavData = encodeWAV(samples: samples, sampleRate: 48_000)
+        try wavData.write(to: referenceWavURL, options: .atomic)
+    }
+
+    /// Converts an arbitrary user audio or video file (WAV/M4A/MP3/MP4/MOV) into a 48kHz mono WAV and builds a
+    /// `speech.cpp` `.voice.gguf` speaker embedding for zero-shot Japanese voice cloning.
+    func registerReferenceVoice(from sourceURL: URL, modelURL: URL) async throws {
+        try await Self.saveReferenceWAV(from: sourceURL)
+
+        // Build `.voice.gguf` via speech_voice_make
+        let status = modelURL.path.withCString { mPtr in
+            Self.referenceWavURL.path.withCString { refPtr in
+                Self.referenceVoiceURL.path.withCString { outPtr in
+                    speech_voice_make(mPtr, refPtr, outPtr, nil)
+                }
+            }
+        }
+        guard status == IRODORI_SPEECH_OK else {
+            let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
+            throw ConversationError.message("参照音声の解析に失敗しました: \(reason)")
+        }
+
+        loadedCustomVoice = false
+        attachCustomVoiceIfAvailable()
+        UserDefaults.standard.set(true, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+    }
+
+    private static func extractAudioSamplesViaAudioFile(
+        from sourceURL: URL,
+        targetSampleRate: Double,
+        maxSeconds: Double
+    ) throws -> [Float] {
         let inputFile = try AVAudioFile(forReading: sourceURL)
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
-            sampleRate: 48_000,
+            sampleRate: targetSampleRate,
             channels: 1,
             interleaved: false
         ) else {
@@ -364,7 +410,10 @@ actor IrodoriSpeechEngine {
         guard let converter = AVAudioConverter(from: inputFile.processingFormat, to: targetFormat) else {
             throw ConversationError.message("参照音声の変換器を初期化できません")
         }
-        let maxInputFrames = min(AVAudioFrameCount(inputFile.length), AVAudioFrameCount(inputFile.processingFormat.sampleRate * 15.0))
+        let maxInputFrames = min(
+            AVAudioFrameCount(inputFile.length),
+            AVAudioFrameCount(inputFile.processingFormat.sampleRate * maxSeconds)
+        )
         guard maxInputFrames > 0,
               let inputBuffer = AVAudioPCMBuffer(pcmFormat: inputFile.processingFormat, frameCapacity: maxInputFrames) else {
             throw ConversationError.message("参照音声が空です")
@@ -391,26 +440,76 @@ actor IrodoriSpeechEngine {
         guard let chData = outputBuffer.floatChannelData?[0], outputBuffer.frameLength > 0 else {
             throw ConversationError.message("参照音声の変換に失敗しました")
         }
-        let samples = Array(UnsafeBufferPointer(start: chData, count: Int(outputBuffer.frameLength)))
-        let wavData = Self.encodeWAV(samples: samples, sampleRate: 48_000)
-        try wavData.write(to: Self.referenceWavURL, options: .atomic)
+        return Array(UnsafeBufferPointer(start: chData, count: Int(outputBuffer.frameLength)))
+    }
 
-        // Build `.voice.gguf` via speech_voice_make
-        let status = modelURL.path.withCString { mPtr in
-            Self.referenceWavURL.path.withCString { refPtr in
-                Self.referenceVoiceURL.path.withCString { outPtr in
-                    speech_voice_make(mPtr, refPtr, outPtr, nil)
-                }
+    private static func extractAudioSamplesViaAssetReader(
+        from sourceURL: URL,
+        targetSampleRate: Double,
+        maxSeconds: Double
+    ) async throws -> [Float] {
+        let asset = AVURLAsset(url: sourceURL)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let track = audioTracks.first else {
+            throw ConversationError.message("このファイルには音声トラックが見つかりません")
+        }
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(
+            start: .zero,
+            duration: CMTime(seconds: maxSeconds, preferredTimescale: 48_000)
+        )
+        let outputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: targetSampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else {
+            throw ConversationError.message("動画/音声ファイルの読み込みを開始できません")
+        }
+        reader.add(output)
+        guard reader.startReading() else {
+            let reason = reader.error?.localizedDescription ?? "unknown error"
+            throw ConversationError.message("参照音声の読み込みに失敗しました: \(reason)")
+        }
+
+        let maxSamples = Int(targetSampleRate * maxSeconds)
+        var samples: [Float] = []
+        samples.reserveCapacity(min(maxSamples, Int(targetSampleRate * 5)))
+
+        while reader.status == .reading && samples.count < maxSamples {
+            guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
+            defer { CMSampleBufferInvalidate(sampleBuffer) }
+            guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+            var length = 0
+            var dataPointer: UnsafeMutablePointer<CChar>?
+            let status = CMBlockBufferGetDataPointer(
+                blockBuffer,
+                atOffset: 0,
+                lengthAtOffsetOut: nil,
+                totalLengthOut: &length,
+                dataPointerOut: &dataPointer
+            )
+            guard status == kCMBlockBufferNoErr, let dataPointer, length >= MemoryLayout<Float>.size else {
+                continue
             }
-        }
-        guard status == IRODORI_SPEECH_OK else {
-            let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
-            throw ConversationError.message("参照音声の解析に失敗しました: \(reason)")
+            let floatCount = length / MemoryLayout<Float>.size
+            let remaining = maxSamples - samples.count
+            let copyCount = min(floatCount, remaining)
+            let rawPtr = UnsafeRawPointer(dataPointer).assumingMemoryBound(to: Float.self)
+            samples.append(contentsOf: UnsafeBufferPointer(start: rawPtr, count: copyCount))
         }
 
-        loadedCustomVoice = false
-        attachCustomVoiceIfAvailable()
-        UserDefaults.standard.set(true, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+        if reader.status == .failed {
+            let reason = reader.error?.localizedDescription ?? "unknown error"
+            throw ConversationError.message("参照音声の抽出に失敗しました: \(reason)")
+        }
+        return samples
     }
 
     func clearReferenceVoice() {
@@ -494,11 +593,17 @@ actor IrodoriSpeechEngine {
         }
 
         // Diffusion steps override (0 = model default).
-        // For MeanFlow (-MF) models, avoid overriding with the 16-step non-MF default so MF stays at its fast 4-8 steps.
+        // For MeanFlow (-MF) and DeNA PDD (2step/4step) distilled models, avoid overriding with the
+        // 16-step non-distilled default so they stay at their fast built-in step counts (2-8 steps).
         let loadedLower = (loadedModelID ?? "").lowercased()
-        let isMeanFlowModel = loadedLower.contains("-mf") || loadedLower.contains("_mf") || loadedLower.contains("meanflow")
+        let isFastDistilledModel = loadedLower.contains("-mf")
+            || loadedLower.contains("_mf")
+            || loadedLower.contains("meanflow")
+            || loadedLower.contains("pdd")
+            || loadedLower.contains("2step")
+            || loadedLower.contains("4step")
         let effectiveSteps: Int
-        if isMeanFlowModel && config.steps == IrodoriSynthesisConfig.defaultSteps {
+        if isFastDistilledModel && config.steps == IrodoriSynthesisConfig.defaultSteps {
             effectiveSteps = 0
         } else {
             effectiveSteps = config.steps

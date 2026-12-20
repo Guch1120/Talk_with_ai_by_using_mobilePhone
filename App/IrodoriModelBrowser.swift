@@ -1,3 +1,5 @@
+import AVFoundation
+import IrodoriTTSV5
 import SwiftUI
 
 struct IrodoriCuratedRepo: Identifiable {
@@ -9,10 +11,22 @@ struct IrodoriCuratedRepo: Identifiable {
 
 private let curatedIrodoriRepos: [IrodoriCuratedRepo] = [
     IrodoriCuratedRepo(
+        id: "sakasegawa/Irodori-TTS-v5-Small-PDD-2step-GGUF",
+        title: "Irodori-TTS-v5-Small-PDD-2step (最速蒸留版)",
+        subtitle: "DeNA AI の PDD 2ステップ蒸留版 GGUF（speech.cpp v0.19+対応）。応答速度最優先の会話用途におすすめ。",
+        badge: "最速おすすめ"
+    ),
+    IrodoriCuratedRepo(
+        id: "sakasegawa/Irodori-TTS-v5-Small-PDD-4step-GGUF",
+        title: "Irodori-TTS-v5-Small-PDD-4step (高速・高音質)",
+        subtitle: "DeNA AI の PDD 4ステップ蒸留版 GGUF（speech.cpp v0.19+対応）。速度と読み精度・自然さの両立におすすめ。",
+        badge: "バランス推奨"
+    ),
+    IrodoriCuratedRepo(
         id: "sakasegawa/Irodori-TTS-v5-Small-MF-GGUF",
-        title: "Irodori-TTS-v5-Small-MF (MeanFlow 爆速版)",
-        subtitle: "4〜8ステップで超高速生成できる MeanFlow 版の GGUF（speech.cpp v0.16+対応）。会話用途に最優先おすすめ。",
-        badge: "爆速おすすめ"
+        title: "Irodori-TTS-v5-Small-MF (MeanFlow 版)",
+        subtitle: "4〜8ステップで高速生成できる公式 MeanFlow 版の GGUF（speech.cpp v0.16+対応）。",
+        badge: "高速"
     ),
     IrodoriCuratedRepo(
         id: "sakasegawa/Irodori-TTS-v5-Small-GGUF",
@@ -36,7 +50,7 @@ struct IrodoriModelBrowser: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
 
-    private let quickTags = ["Irodori-TTS-v5", "Irodori-TTS-v5-Small-MF", "Irodori-TTS"]
+    private let quickTags = ["Irodori-TTS-v5-Small-PDD", "Irodori-TTS-v5-Small-MF", "Irodori-TTS-v5", "Irodori-TTS"]
 
     var body: some View {
         List {
@@ -320,9 +334,133 @@ struct IrodoriRepositoryDetailView: View {
     }
 }
 
+@MainActor
+private final class IrodoriReferenceVoiceIO: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    @Published var isRecording = false
+    @Published var isPlaying = false
+    @Published var elapsedSeconds: TimeInterval = 0
+    @Published var errorMessage: String?
+
+    static let maxDuration: TimeInterval = 15.0
+
+    private var recorder: AVAudioRecorder?
+    private var recordingURL: URL?
+    private var timer: Timer?
+    private var player: AVAudioPlayer?
+
+    func startRecording(onAutoStop: @escaping (URL) -> Void) async {
+        errorMessage = nil
+        stopPlayback()
+        let granted = await AVAudioApplication.requestRecordPermission()
+        guard granted else {
+            errorMessage = "マイクの使用が許可されていません。「設定」アプリからマイクを許可してください。"
+            return
+        }
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("irodori-ref-\(UUID().uuidString).wav")
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setActive(true)
+            let newRecorder = try AVAudioRecorder(url: tempURL, settings: settings)
+            guard newRecorder.record() else {
+                errorMessage = "録音を開始できませんでした。"
+                return
+            }
+            recorder = newRecorder
+            recordingURL = tempURL
+            elapsedSeconds = 0
+            isRecording = true
+
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRecording, let rec = self.recorder else { return }
+                    self.elapsedSeconds = rec.currentTime
+                    if rec.currentTime >= Self.maxDuration {
+                        if let url = self.stopRecording() {
+                            onAutoStop(url)
+                        }
+                    }
+                }
+            }
+        } catch {
+            errorMessage = "録音開始に失敗しました: \(error.localizedDescription)"
+            cleanupRecording()
+        }
+    }
+
+    func stopRecording() -> URL? {
+        timer?.invalidate()
+        timer = nil
+        recorder?.stop()
+        let url = recordingURL
+        recorder = nil
+        recordingURL = nil
+        isRecording = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        return url
+    }
+
+    func cleanupRecording() {
+        if let url = stopRecording() {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func togglePlayback() {
+        if isPlaying {
+            stopPlayback()
+            return
+        }
+        errorMessage = nil
+        let refURL = IrodoriSpeechEngine.referenceWavURL
+        guard FileManager.default.fileExists(atPath: refURL.path) else {
+            errorMessage = "試聴できる参照音声 WAV が見つかりません。"
+            return
+        }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+            let newPlayer = try AVAudioPlayer(contentsOf: refURL)
+            newPlayer.delegate = self
+            newPlayer.play()
+            player = newPlayer
+            isPlaying = true
+        } catch {
+            errorMessage = "参照音声を再生できませんでした: \(error.localizedDescription)"
+            stopPlayback()
+        }
+    }
+
+    func stopPlayback() {
+        player?.stop()
+        player = nil
+        isPlaying = false
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            self?.isPlaying = false
+            self?.player = nil
+        }
+    }
+}
+
 struct IrodoriTTSSettingsView: View {
     @ObservedObject var speechModels: SpeechModelStore
     let onImportReferenceVoice: () -> Void
+
+    @StateObject private var refIO = IrodoriReferenceVoiceIO()
 
     @AppStorage(IrodoriSynthesisConfig.voicePresetIDKey)
     private var voicePresetID = IrodoriSynthesisConfig.defaultVoicePresetID
@@ -338,7 +476,7 @@ struct IrodoriTTSSettingsView: View {
     private var useReferenceVoice = false
 
     private var stepsBadgeText: String {
-        if steps == 0 { return "モデル標準（v5: 40 / MF: 4〜8）" }
+        if steps == 0 { return "モデル標準（v5: 40 / PDD: 2〜4 / MF: 4〜8）" }
         if steps <= 8 { return "\(steps) ステップ（超高速）" }
         if steps <= 18 { return "\(steps) ステップ（バランス推奨）" }
         return "\(steps) ステップ（高品質・低速）"
@@ -350,30 +488,96 @@ struct IrodoriTTSSettingsView: View {
                 .font(.subheadline)
                 .disabled(!speechModels.hasIrodoriReferenceVoice)
 
-            HStack(spacing: 8) {
-                Button {
-                    onImportReferenceVoice()
-                } label: {
-                    Label(
-                        speechModels.hasIrodoriReferenceVoice ? "参照音声を変更" : "参照音声を登録（WAV/M4A）",
-                        systemImage: "waveform.badge.plus"
-                    )
-                    .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(speechModels.isPreparing || speechModels.installedIrodoriModels.isEmpty)
-
-                if speechModels.hasIrodoriReferenceVoice {
-                    Button(role: .destructive) {
-                        Task { await speechModels.clearIrodoriReferenceVoice() }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        onImportReferenceVoice()
                     } label: {
-                        Label("削除", systemImage: "trash")
-                            .font(.caption)
+                        Label(
+                            speechModels.hasIrodoriReferenceVoice ? "ファイル変更" : "ファイル登録（WAV/M4A/MP4）",
+                            systemImage: "waveform.badge.plus"
+                        )
+                        .font(.caption.weight(.medium))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(speechModels.isPreparing)
+                    .disabled(speechModels.isPreparing || (speechModels.installedIrodoriModels.isEmpty && speechModels.installedCoreMLModels.isEmpty) || refIO.isRecording)
+
+                    Button(role: refIO.isRecording ? .destructive : nil) {
+                        if refIO.isRecording {
+                            if let url = refIO.stopRecording() {
+                                Task { await speechModels.importIrodoriRecordedVoice(url) }
+                            }
+                        } else {
+                            Task {
+                                await refIO.startRecording { url in
+                                    Task { await speechModels.importIrodoriRecordedVoice(url) }
+                                }
+                            }
+                        }
+                    } label: {
+                        if refIO.isRecording {
+                            Label(
+                                String(format: "停止 (%.1fs)", refIO.elapsedSeconds),
+                                systemImage: "stop.circle.fill"
+                            )
+                            .font(.caption.weight(.semibold))
+                        } else {
+                            Label("マイクで録音", systemImage: "mic.fill")
+                                .font(.caption.weight(.medium))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(refIO.isRecording ? .red : .accentColor)
+                    .controlSize(.small)
+                    .disabled(speechModels.isPreparing || (speechModels.installedIrodoriModels.isEmpty && speechModels.installedCoreMLModels.isEmpty))
+                }
+
+                if speechModels.hasIrodoriReferenceVoice {
+                    HStack(spacing: 8) {
+                        Button {
+                            refIO.togglePlayback()
+                        } label: {
+                            Label(refIO.isPlaying ? "停止" : "登録音声を試聴", systemImage: refIO.isPlaying ? "stop.fill" : "play.fill")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(speechModels.isPreparing || refIO.isRecording || !FileManager.default.fileExists(atPath: IrodoriSpeechEngine.referenceWavURL.path))
+
+                        Button(role: .destructive) {
+                            refIO.stopPlayback()
+                            Task { await speechModels.clearIrodoriReferenceVoice() }
+                        } label: {
+                            Label("削除", systemImage: "trash")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(speechModels.isPreparing || refIO.isRecording)
+                    }
+                }
+
+                if refIO.isRecording {
+                    Text("最大 15 秒まで録音できます（自動停止）。静かな環境で 5〜10 秒ほど自然に話してください。")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                } else {
+                    Text("WAV / M4A / MP3 のほか、MP4 / MOV 動画からも音声トラックを自動抽出して登録できます（先頭15秒）。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let errorMessage = refIO.errorMessage {
+                    Text(errorMessage)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
+            }
+            .onDisappear {
+                refIO.stopPlayback()
+                if refIO.isRecording {
+                    refIO.cleanupRecording()
                 }
             }
 
@@ -451,31 +655,225 @@ struct IrodoriTTSSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("生成ステップ数")
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    Text(stepsBadgeText)
-                        .font(.caption.monospacedDigit())
+            if speechModels.synthesisEngine == .irodoriCoreML {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(
+                        "Fast Decoder (24 kHz ANE) を使用（超高速・省メモリ）",
+                        isOn: Binding(
+                            get: { speechModels.useCoreMLFastDecoder && speechModels.isCoreMLFastDecoderInstalled },
+                            set: { speechModels.setUseCoreMLFastDecoder($0) }
+                        )
+                    )
+                    .font(.subheadline)
+                    .disabled(speechModels.isPreparing || !speechModels.isCoreMLFastDecoderInstalled)
+
+                    if !speechModels.isCoreMLFastDecoderInstalled {
+                        Text("モデル管理セクションから Fast Decoder（約 38 MB）を取得すると、合成時間 60〜100ms 級・省メモリ（約 440 MiB）で動作します。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if let metrics = speechModels.lastCoreMLMetricsSummary {
+                        Text("直近の実測: \(metrics)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.green)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("生成ステップ数")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Text(stepsBadgeText)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(steps) },
+                            set: { newValue in
+                                let rounded = Int(newValue.rounded())
+                                steps = (rounded <= 2) ? 0 : rounded
+                            }
+                        ),
+                        in: 0...40,
+                        step: 2
+                    )
+                    Text("左端 (0) はモデル標準。数値を下げると高速化（12〜16 ステップで約 2 秒前後）し、上げると高音質になります。")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-                Slider(
-                    value: Binding(
-                        get: { Double(steps) },
-                        set: { newValue in
-                            let rounded = Int(newValue.rounded())
-                            steps = (rounded <= 2) ? 0 : rounded
-                        }
-                    ),
-                    in: 0...40,
-                    step: 2
-                )
-                Text("左端 (0) はモデル標準。数値を下げると高速化（12〜16 ステップで約 2 秒前後）し、上げると高音質になります。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+struct IrodoriCoreMLManagementView: View {
+    @ObservedObject var speechModels: SpeechModelStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Corvelis/irodori-tts-coreml（ANE / Core ML 最適化）。DeNA PDD2 + Fast Decoder (24 kHz) で超高速（RTF < 0.01）・省メモリ（約 440 MiB）で日本語合成できます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            ForEach(IrodoriV5ModelKind.allCases, id: \.rawValue) { kind in
+                let isInstalled = speechModels.installedCoreMLModels.contains(kind)
+                let isActive = (speechModels.synthesisEngine == .irodoriCoreML && speechModels.activeCoreMLModel == kind)
+                let isLoaded = isActive && speechModels.isIrodoriCoreMLLoaded
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text(IrodoriCoreMLEngine.displayName(for: kind))
+                            .font(.subheadline.weight(.semibold))
+                        Spacer(minLength: 4)
+                        if isLoaded {
+                            Text("ロード済")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.15), in: Capsule())
+                                .foregroundStyle(.green)
+                        } else if isInstalled {
+                            Text("保存済")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.15), in: Capsule())
+                                .foregroundStyle(.blue)
+                        } else if kind == .pdd2 {
+                            Text("最速おすすめ")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.15), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+
+                    Text("初回取得量: \(IrodoriCoreMLEngine.approximateDownloadSize(for: kind))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 8) {
+                        if isLoaded {
+                            Button(role: .destructive) {
+                                speechModels.unloadTTS()
+                            } label: {
+                                Label("メモリ解放", systemImage: "eject")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(speechModels.isPreparing)
+                        } else if isInstalled {
+                            Button {
+                                Task { await speechModels.selectCoreMLModel(kind) }
+                            } label: {
+                                Label("事前ロードして使用", systemImage: "bolt.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(speechModels.isPreparing)
+                        } else {
+                            Button {
+                                Task { await speechModels.downloadCoreMLModel(kind) }
+                            } label: {
+                                Label("ダウンロード", systemImage: "arrow.down.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(speechModels.isPreparing)
+                        }
+
+                        Spacer()
+
+                        if isInstalled {
+                            Button(role: .destructive) {
+                                Task { await speechModels.deleteCoreMLModel(kind) }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(speechModels.isPreparing)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Fast Decoder（24 kHz ANE・約 38 MB）")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if speechModels.isCoreMLFastDecoderInstalled {
+                        Text("保存済")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("高速化推奨")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Text("PDD2 / Small MF の両方と組み合わせて、デコード時間とメモリを大幅に削減します。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    if speechModels.isCoreMLFastDecoderInstalled {
+                        Toggle(
+                            "有効にする",
+                            isOn: Binding(
+                                get: { speechModels.useCoreMLFastDecoder },
+                                set: { speechModels.setUseCoreMLFastDecoder($0) }
+                            )
+                        )
+                        .font(.caption)
+                        .disabled(speechModels.isPreparing)
+
+                        Button(role: .destructive) {
+                            Task { await speechModels.deleteCoreMLFastDecoder() }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(speechModels.isPreparing)
+                    } else {
+                        Button {
+                            Task { await speechModels.downloadCoreMLFastDecoder() }
+                        } label: {
+                            Label("Fast Decoder を取得 (38 MB)", systemImage: "arrow.down.circle.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .disabled(speechModels.isPreparing)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+
+            if let metrics = speechModels.lastCoreMLMetricsSummary {
+                Text("直近の実測: \(metrics)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.green)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }

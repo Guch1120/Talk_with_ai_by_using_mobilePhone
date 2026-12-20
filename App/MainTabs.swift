@@ -1158,8 +1158,10 @@ private struct ModelsTab: View {
             switch self {
             case .llm, .irodoriGGUF:
                 return [.data]
-            case .pocketVoice, .irodoriRefVoice:
+            case .pocketVoice:
                 return [.audio, .data]
+            case .irodoriRefVoice:
+                return [.audio, .movie, .mpeg4Movie, .data]
             }
         }
     }
@@ -1840,11 +1842,17 @@ private struct ModelsTab: View {
                                 speechModels.isPreparing
                                 || (engine == .pocketClone && !speechModels.hasClonedVoice)
                                 || (engine == .irodoriV5 && speechModels.installedIrodoriModels.isEmpty)
+                                || (engine == .irodoriCoreML && speechModels.installedCoreMLModels.isEmpty)
                             )
                         }
                     }
+                    if engine == .irodoriCoreML && speechModels.installedCoreMLModels.isEmpty {
+                        Text("下の「Irodori-TTS Core ML（超高速）」セクションから PDD2 等を取得すると選択できます。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                     if engine == .irodoriV5 && speechModels.installedIrodoriModels.isEmpty {
-                        Text("下の「Irodori-TTS v5」セクションから GGUF モデルを取得すると選択できます。")
+                        Text("下の「Irodori-TTS v5（GGUF）」セクションからモデルを取得すると選択できます。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1853,7 +1861,11 @@ private struct ModelsTab: View {
             }
         }
 
-        Section("Irodori-TTS v5（高品質日本語・声質自由）") {
+        Section("Irodori-TTS Core ML（超高速・ANE / DeNA PDD2）") {
+            IrodoriCoreMLManagementView(speechModels: speechModels)
+        }
+
+        Section("Irodori-TTS v5（GGUF / speech.cpp v0.20）") {
             NavigationLink {
                 IrodoriModelBrowser(speechModels: speechModels)
             } label: {
@@ -1897,7 +1909,9 @@ private struct ModelsTab: View {
                             if let quant = model.quantTag {
                                 StatusBadge(text: quant, color: .secondary)
                             }
-                            if model.isMeanFlow {
+                            if model.isPDD {
+                                StatusBadge(text: "PDD 蒸留", color: .orange)
+                            } else if model.isMeanFlow {
                                 StatusBadge(text: "MeanFlow 高速", color: .orange)
                             }
                             if model.isSref {
