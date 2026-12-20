@@ -24,6 +24,20 @@ struct DirectionTextEditor: UIViewRepresentable {
         tv.textContainerInset = UIEdgeInsets(top: 6, left: 2, bottom: 6, right: 2)
         tv.text = text
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        // Add a native keyboard accessory toolbar with a "完了" (Done) button so the keyboard can always be dismissed cleanly.
+        let toolbar = UIToolbar(frame: CGRect(x: 0, y: 0, width: 320, height: 44))
+        toolbar.sizeToFit()
+        let flex = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
+        let done = UIBarButtonItem(
+            title: "完了",
+            style: .done,
+            target: context.coordinator,
+            action: #selector(Coordinator.dismissKeyboard)
+        )
+        toolbar.items = [flex, done]
+        tv.inputAccessoryView = toolbar
+        context.coordinator.textView = tv
         return tv
     }
 
@@ -44,9 +58,14 @@ struct DirectionTextEditor: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: DirectionTextEditor
+        weak var textView: UITextView?
 
         init(_ parent: DirectionTextEditor) {
             self.parent = parent
+        }
+
+        @objc func dismissKeyboard() {
+            textView?.resignFirstResponder()
         }
 
         func textViewDidChange(_ textView: UITextView) {

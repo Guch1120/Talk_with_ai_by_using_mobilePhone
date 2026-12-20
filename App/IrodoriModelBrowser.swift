@@ -464,6 +464,7 @@ struct IrodoriTTSSettingsView: View {
     let onImportReferenceVoice: () -> Void
 
     @StateObject private var refIO = IrodoriReferenceVoiceIO()
+    @State private var pendingDeleteReference: IrodoriReferenceItem?
 
     @AppStorage(IrodoriSynthesisConfig.voicePresetIDKey)
     private var voicePresetID = IrodoriSynthesisConfig.defaultVoicePresetID
@@ -572,26 +573,34 @@ struct IrodoriTTSSettingsView: View {
                                 Button {
                                     refIO.togglePlayback(url: itemURL)
                                 } label: {
-                                    Image(systemName: isItemPlaying ? "stop.fill" : "play.fill")
-                                        .font(.caption)
+                                    Label(isItemPlaying ? "停止" : "試聴", systemImage: isItemPlaying ? "stop.fill" : "play.fill")
+                                        .font(.caption.weight(.medium))
                                 }
                                 .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                                .controlSize(.small)
                                 .disabled(speechModels.isPreparing || refIO.isRecording)
 
-                                Button(role: .destructive) {
-                                    if isItemPlaying { refIO.stopPlayback() }
-                                    Task { await speechModels.deleteIrodoriReference(item) }
+                                Menu {
+                                    Button {
+                                        Task { await speechModels.selectIrodoriReference(item) }
+                                    } label: {
+                                        Label("この音声を使う", systemImage: "checkmark.circle")
+                                    }
+                                    Button(role: .destructive) {
+                                        pendingDeleteReference = item
+                                    } label: {
+                                        Label("削除", systemImage: "trash")
+                                    }
                                 } label: {
-                                    Image(systemName: "trash")
-                                        .font(.caption)
+                                    Image(systemName: "ellipsis.circle")
+                                        .font(.title3)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 4)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
                                 .disabled(speechModels.isPreparing || refIO.isRecording)
                             }
-                            .padding(.vertical, 3)
-                            .padding(.horizontal, 6)
+                            .padding(.vertical, 5)
+                            .padding(.horizontal, 8)
                             .background(
                                 isActive ? Color.accentColor.opacity(0.08) : Color(.tertiarySystemFill).opacity(0.45),
                                 in: RoundedRectangle(cornerRadius: 8)
@@ -599,6 +608,28 @@ struct IrodoriTTSSettingsView: View {
                         }
                     }
                     .padding(.top, 2)
+                    .confirmationDialog(
+                        "参照音声を削除しますか？",
+                        isPresented: Binding(
+                            get: { pendingDeleteReference != nil },
+                            set: { if !$0 { pendingDeleteReference = nil } }
+                        ),
+                        titleVisibility: .visible
+                    ) {
+                        if let target = pendingDeleteReference {
+                            Button("「\(target.name)」を削除", role: .destructive) {
+                                let targetURL = IrodoriSpeechEngine.url(for: target)
+                                if refIO.playingURL == targetURL { refIO.stopPlayback() }
+                                pendingDeleteReference = nil
+                                Task { await speechModels.deleteIrodoriReference(target) }
+                            }
+                        }
+                        Button("キャンセル", role: .cancel) {
+                            pendingDeleteReference = nil
+                        }
+                    } message: {
+                        Text("削除した参照音声は元に戻せません。")
+                    }
                 }
 
                 if refIO.isRecording {

@@ -629,18 +629,18 @@ private struct ModelLoadingOverlay: View {
             let start = startedAt ?? fallbackStart
             let elapsed = max(0, context.date.timeIntervalSince(start))
             let est = max(1.0, estimatedSeconds ?? 8.0)
+            let smoothElapsedFraction = min(0.92, max(0.04, 1.0 - exp(-(elapsed / est) * 1.8)))
             let displayFraction: Double = {
                 if let progress {
-                    return max(0.02, min(0.99, progress))
+                    // Combine real stage milestones with gentle elapsed interpolation so the bar never stalls.
+                    let floorVal = max(0.02, min(0.98, progress))
+                    let ceilingVal = min(0.98, floorVal + 0.14)
+                    return min(ceilingVal, max(floorVal, smoothElapsedFraction))
                 }
-                // Smooth asymptotic estimate up to 92% when exact stage progress isn't reported.
-                let ratio = elapsed / est
-                return min(0.92, max(0.04, 1.0 - exp(-ratio * 1.8)))
+                return smoothElapsedFraction
             }()
+            // Keep remaining-time estimate monotonically non-increasing so the ETA never jumps upward mid-load.
             let remaining: Double? = {
-                if let progress, progress >= 0.12, elapsed >= 0.8 {
-                    return max(0, elapsed * (1.0 - progress) / progress)
-                }
                 let rem = est - elapsed
                 return rem > 0.5 ? rem : nil
             }()
