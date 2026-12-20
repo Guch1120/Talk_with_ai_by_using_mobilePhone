@@ -1242,6 +1242,24 @@ final class AudioProbe: ObservableObject {
                 await handleHTTPIrodoriReference(body: request.body, on: connection)
             }
 
+        case ("GET", "/api/tts_models"):
+            let installedKinds = speechModels.installedCoreMLModels.map(\.rawValue)
+            let payload: [String: Any] = [
+                "engine": speechModels.synthesisEngine.rawValue,
+                "active_coreml_model": speechModels.activeCoreMLModel.rawValue,
+                "installed_coreml_models": installedKinds,
+                "fast_decoder_installed": speechModels.isCoreMLFastDecoderInstalled,
+                "use_fast_decoder": speechModels.useCoreMLFastDecoder,
+                "cached_speakers": speechModels.cachedCoreMLSpeakerCount,
+                "max_cached_speakers": IrodoriCoreMLEngine.maxCachedSpeakers,
+                "references": speechModels.irodoriReferenceItems.map { ["name": $0.name, "duration_seconds": $0.durationSeconds] },
+            ]
+            let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                on: connection
+            )
+
         case ("POST", "/api/tts_bench"):
             Task {
                 await handleHTTPTTSBench(body: request.body, on: connection)
@@ -1394,6 +1412,9 @@ final class AudioProbe: ObservableObject {
         isStandaloneBusy = true
         defer { isStandaloneBusy = false }
 
+        if let modelKindRaw = json["model_kind"] as? String, !modelKindRaw.isEmpty {
+            UserDefaults.standard.set(modelKindRaw, forKey: IrodoriCoreMLEngine.activeModelKindKey)
+        }
         if let useRef = json["use_reference"] as? Bool {
             UserDefaults.standard.set(useRef, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
         }
