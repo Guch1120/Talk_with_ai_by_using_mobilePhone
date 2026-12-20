@@ -64,14 +64,28 @@ actor IrodoriCoreMLEngine {
 
     let store: IrodoriV5ModelStore
 
-    private var engine: IrodoriV5Engine?
+    /// LRU cache of `IrodoriV5Engine` instances keyed by reference voice path (`"default"` when none),
+    /// allowing instant `Ref = 0ms` alternating dialogue across multiple characters (e.g. Eula <-> Furina).
+    private var enginesByRefKey: [String: IrodoriV5Engine] = [:]
+    private var engineLRU: [String] = []
     private var loadedKind: IrodoriV5ModelKind?
     private var loadedCompactMemory: Bool?
     private var preloadedDecoder: IrodoriV5Decoder?
     private var lastMetrics: IrodoriCoreMLMetricsSummary?
 
+    static var maxCachedSpeakers: Int {
+        let mem = ProcessInfo.processInfo.physicalMemory
+        if mem >= 10_000_000_000 { return 3 }
+        if mem >= 7_000_000_000 { return 2 }
+        return 1
+    }
+
     init() {
         self.store = IrodoriV5ModelStore(directory: Self.rootDirectory)
+    }
+
+    func cachedSpeakerCount() -> Int {
+        enginesByRefKey.count
     }
 
     static var preferredCompactMemory: Bool {
@@ -146,18 +160,69 @@ actor IrodoriCoreMLEngine {
     }
 
     func unload() async {
-        if let engine {
+        for engine in enginesByRefKey.values {
             await engine.unload()
         }
-        engine = nil
+        enginesByRefKey.removeAll()
+        engineLRU.removeAll()
         loadedKind = nil
         loadedCompactMemory = nil
         preloadedDecoder = nil
     }
 
+    private func touchLRU(_ key: String) {
+        engineLRU.removeAll { $0 == key }
+        engineLRU.append(key)
+    }
+
+    private func engineKey(for refURL: URL?) -> String {
+        refURL?.standardizedFileURL.path ?? "default"
+    }
+
+    private func evictIfNeeded(keeping key: String) async {
+        let limit = Self.maxCachedSpeakers
+        while enginesByRefKey.count > limit {
+            guard let oldest = engineLRU.first(where: { $0 != key }) else { break }
+            engineLRU.removeAll { $0 == oldest }
+            if let victim = enginesByRefKey.removeValue(forKey: oldest) {
+                await victim.unload()
+            }
+        }
+    }
+
+    private func getOrCreateEngine(
+        pack: IrodoriV5InstalledPack,
+        kind: IrodoriV5ModelKind,
+        compact: Bool,
+        refKey: String
+    ) async -> IrodoriV5Engine {
+        if loadedKind != kind || loadedCompactMemory != compact {
+            await unload()
+            loadedKind = kind
+            loadedCompactMemory = compact
+        }
+        if let existing = enginesByRefKey[refKey] {
+            touchLRU(refKey)
+            return existing
+        }
+        let distillation: IrodoriV5Distillation? = (kind == .pdd2)
+            ? IrodoriV5Distillation.standalonePDD2(at: pack.directory, compactMemory: compact)
+            : nil
+        let created = IrodoriV5Engine(
+            modelDirectory: pack.directory,
+            distillation: distillation,
+            decoderStore: store
+        )
+        enginesByRefKey[refKey] = created
+        touchLRU(refKey)
+        await evictIfNeeded(keeping: refKey)
+        return created
+    }
+
     func loadAndWarmup(
         kind: IrodoriV5ModelKind,
         useFastDecoder: Bool,
+        referenceURLOverride: URL? = nil,
         onStage: (@Sendable (IrodoriV5PreloadStage) -> Void)? = nil
     ) async throws {
         guard let pack = store.installed(kind) else {
@@ -167,49 +232,44 @@ actor IrodoriCoreMLEngine {
             ? .fastANE
             : .standard
         let compact = Self.preferredCompactMemory
+        let config = IrodoriSynthesisConfig.load()
+        let refURL = referenceURLOverride ?? Self.activeReferenceURL(for: config)
+        let refKey = engineKey(for: refURL)
 
-        if loadedKind == kind, engine != nil, preloadedDecoder == targetDecoder, loadedCompactMemory == compact {
+        if loadedKind == kind,
+           enginesByRefKey[refKey] != nil,
+           preloadedDecoder == targetDecoder,
+           loadedCompactMemory == compact {
+            touchLRU(refKey)
             return
         }
 
-        if loadedKind != kind || engine == nil || loadedCompactMemory != compact {
-            await unload()
-            let distillation: IrodoriV5Distillation? = (kind == .pdd2)
-                ? IrodoriV5Distillation.standalonePDD2(at: pack.directory, compactMemory: compact)
-                : nil
-            engine = IrodoriV5Engine(
-                modelDirectory: pack.directory,
-                distillation: distillation,
-                decoderStore: store
-            )
-            loadedKind = kind
-            loadedCompactMemory = compact
-        }
-        guard let engine else {
-            throw ConversationError.message("Irodori Core ML エンジンを初期化できませんでした")
-        }
+        let targetEngine = await getOrCreateEngine(pack: pack, kind: kind, compact: compact, refKey: refKey)
 
-        // Warm up ANE / Core ML compiled graph on the first segment so first-turn TTS stays fast.
-        let config = IrodoriSynthesisConfig.load()
+        // Warm up ANE / Core ML compiled graph + this speaker's referenceCache so first-turn TTS stays fast.
         var warmupRequest = IrodoriV5Request(
             text: "こんにちは。",
-            style: Self.buildStyle(config: config, emotion: .neutral, hasReference: false),
+            style: Self.buildStyle(config: config, emotion: .neutral, hasReference: refURL != nil),
             seed: UInt32(max(1, config.voiceSeed)),
-            referenceURL: Self.activeReferenceURL(for: config)
+            referenceURL: refURL
         )
         warmupRequest.decoder = targetDecoder
-        try await engine.preloadFirstSegment(warmupRequest) { stage in
+        try await targetEngine.preloadFirstSegment(warmupRequest) { stage in
             onStage?(stage)
         }
         preloadedDecoder = targetDecoder
     }
 
-    /// Pre-encodes the currently active reference WAV into `IrodoriV5Engine`'s in-memory `referenceCache`
-    /// right after registration/selection so the very first utterance after switching voices hits `Ref = 0ms`.
-    func warmActiveReference() async {
-        guard let engine else { return }
+    /// Pre-encodes the currently active (or overridden) reference WAV into its dedicated speaker engine's
+    /// in-memory `referenceCache` so alternating between multiple characters hits `Ref = 0ms`.
+    func warmActiveReference(referenceURLOverride: URL? = nil) async {
         let config = IrodoriSynthesisConfig.load()
-        guard let refURL = Self.activeReferenceURL(for: config) else { return }
+        guard let refURL = referenceURLOverride ?? Self.activeReferenceURL(for: config) else { return }
+        let kind = loadedKind ?? Self.preferredKind
+        guard let pack = store.installed(kind) else { return }
+        let compact = loadedCompactMemory ?? Self.preferredCompactMemory
+        let refKey = engineKey(for: refURL)
+        let targetEngine = await getOrCreateEngine(pack: pack, kind: kind, compact: compact, refKey: refKey)
         var req = IrodoriV5Request(
             text: "はい。",
             style: Self.buildStyle(config: config, emotion: .neutral, hasReference: true),
@@ -217,10 +277,14 @@ actor IrodoriCoreMLEngine {
             referenceURL: refURL
         )
         req.decoder = preloadedDecoder ?? ((Self.preferredUseFastDecoder && isFastDecoderInstalled()) ? .fastANE : .standard)
-        _ = try? await engine.preloadFirstSegment(req) { _ in }
+        _ = try? await targetEngine.preloadFirstSegment(req) { _ in }
     }
 
-    func synthesize(text: String, emotion: SpeechEmotion = .neutral) async throws -> Data {
+    func synthesize(
+        text: String,
+        emotion: SpeechEmotion = .neutral,
+        referenceURLOverride: URL? = nil
+    ) async throws -> Data {
         let installed = installedModels()
         let kind: IrodoriV5ModelKind
         if installed.contains(Self.preferredKind) {
@@ -232,15 +296,16 @@ actor IrodoriCoreMLEngine {
         }
 
         let wantFast = Self.preferredUseFastDecoder && isFastDecoderInstalled()
-        try await loadAndWarmup(kind: kind, useFastDecoder: wantFast)
-        guard let engine else {
-            throw ConversationError.message("Irodori Core ML エンジンがロードされていません")
-        }
-
         let config = IrodoriSynthesisConfig.load()
         let signature = Self.voiceSignature(for: config)
-        let refURL = Self.activeReferenceURL(for: config)
+        let refURL = referenceURLOverride ?? Self.activeReferenceURL(for: config)
+        let refKey = engineKey(for: refURL)
         let shouldAutoLock = (refURL == nil)
+
+        try await loadAndWarmup(kind: kind, useFastDecoder: wantFast, referenceURLOverride: refURL)
+        guard let targetEngine = enginesByRefKey[refKey] else {
+            throw ConversationError.message("Irodori Core ML エンジンがロードされていません")
+        }
 
         let hasInlineMarkup = !IrodoriV5Markup.matches(in: text).isEmpty
         var request = IrodoriV5Request(
@@ -257,13 +322,16 @@ actor IrodoriCoreMLEngine {
 
         let result: IrodoriV5Result
         do {
-            result = try await engine.synthesize(request)
+            result = try await targetEngine.synthesize(request)
         } catch {
             // Core ML / ANE sessions can be invalidated after iOS background/lock transitions.
             // Reload once cleanly and retry before surfacing the error.
-            await unload()
-            try await loadAndWarmup(kind: kind, useFastDecoder: wantFast)
-            guard let reloadedEngine = self.engine else { throw error }
+            if let old = enginesByRefKey.removeValue(forKey: refKey) {
+                await old.unload()
+            }
+            engineLRU.removeAll { $0 == refKey }
+            try await loadAndWarmup(kind: kind, useFastDecoder: wantFast, referenceURLOverride: refURL)
+            guard let reloadedEngine = enginesByRefKey[refKey] else { throw error }
             result = try await reloadedEngine.synthesize(request)
         }
         lastMetrics = IrodoriCoreMLMetricsSummary(

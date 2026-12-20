@@ -540,9 +540,17 @@ struct IrodoriTTSSettingsView: View {
 
                 if !speechModels.irodoriReferenceItems.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("保存済みの参照音声（\(speechModels.irodoriReferenceItems.count)件）")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        HStack {
+                            Text("保存済みの参照音声（\(speechModels.irodoriReferenceItems.count)件）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if speechModels.synthesisEngine == .irodoriCoreML {
+                                Text("キャッシュ: \(speechModels.cachedCoreMLSpeakerCount)/\(IrodoriCoreMLEngine.maxCachedSpeakers)話者")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
 
                         ForEach(speechModels.irodoriReferenceItems) { item in
                             let isActive = (speechModels.activeIrodoriReferenceID == item.id)

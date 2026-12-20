@@ -96,6 +96,7 @@ final class SpeechModelStore: ObservableObject {
     @Published private(set) var activeIrodoriReferenceID: UUID?
     @Published private(set) var isIrodoriLoaded = false
     @Published private(set) var isIrodoriCoreMLLoaded = false
+    @Published private(set) var cachedCoreMLSpeakerCount = 0
     @Published private(set) var lastCoreMLMetricsSummary: String?
     @Published private(set) var lastCoreMLMetricsDetail: IrodoriCoreMLMetricsSummary?
 
@@ -251,6 +252,7 @@ final class SpeechModelStore: ObservableObject {
         pocket = nil
         isIrodoriLoaded = false
         isIrodoriCoreMLLoaded = false
+        cachedCoreMLSpeakerCount = 0
         isTTSLoaded = false
         Task {
             await irodoriEngine.unload()
@@ -452,6 +454,7 @@ final class SpeechModelStore: ObservableObject {
             try await irodoriEngine.selectReferenceItem(item, modelURL: ggufURL)
             if synthesisEngine == .irodoriCoreML {
                 await irodoriCoreMLEngine.warmActiveReference()
+                cachedCoreMLSpeakerCount = await irodoriCoreMLEngine.cachedSpeakerCount()
             }
             status = "参照音声を「\(item.name)」に切り替えました"
         } catch {
@@ -1131,12 +1134,31 @@ final class SpeechModelStore: ObservableObject {
         return text
     }
 
-    func synthesize(_ text: String, emotion: SpeechEmotion = .neutral) async throws -> Data? {
+    func referenceURL(named name: String) -> URL? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let item = irodoriReferenceItems.first(where: { $0.name == trimmed }) {
+            let url = IrodoriSpeechEngine.url(for: item)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
+    func synthesize(
+        _ text: String,
+        emotion: SpeechEmotion = .neutral,
+        referenceURLOverride: URL? = nil
+    ) async throws -> Data? {
         guard synthesisEngine != .apple else { return nil }
         if synthesisEngine == .irodoriCoreML {
-            let wav = try await irodoriCoreMLEngine.synthesize(text: text, emotion: emotion)
+            let wav = try await irodoriCoreMLEngine.synthesize(
+                text: text,
+                emotion: emotion,
+                referenceURLOverride: referenceURLOverride
+            )
             isIrodoriCoreMLLoaded = true
             isTTSLoaded = true
+            cachedCoreMLSpeakerCount = await irodoriCoreMLEngine.cachedSpeakerCount()
             if let summary = await irodoriCoreMLEngine.latestMetrics() {
                 lastCoreMLMetricsSummary = summary.formatted
                 lastCoreMLMetricsDetail = summary
