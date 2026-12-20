@@ -396,7 +396,7 @@ struct ComponentBenchmarkView: View {
                 .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(isAnyBusy || probe.isRunning || probe.isStandaloneBusy || llmPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(isAnyBusy || probe.isStandaloneBusy || llmPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
             if probe.loadedLLMSupportsAudio || probe.activeProjectorID != nil {
                 Button {
@@ -519,6 +519,63 @@ struct ComponentBenchmarkView: View {
                 .focused($isInputFocused)
                 .lineLimit(2...6)
 
+            if speechModels.synthesisEngine == .irodoriCoreML || speechModels.synthesisEngine == .irodoriV5 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("演技ディレクション（Irodori v5 タグ挿入）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 8) {
+                        Menu {
+                            ForEach(IrodoriV5Markup.tones, id: \.value) { tone in
+                                Button(tone.title) {
+                                    applyIrodoriTone(tone.value)
+                                }
+                            }
+                        } label: {
+                            Label("話し方を選ぶ", systemImage: "theatermasks")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Menu {
+                            ForEach(IrodoriV5Markup.events, id: \.value) { event in
+                                Button(event.title) {
+                                    appendIrodoriEvent(event.value)
+                                }
+                            }
+                        } label: {
+                            Label("息・笑い・間", systemImage: "wind")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button(role: .destructive) {
+                            ttsInput = SpeechTextPreprocessor.stripIrodoriMarkup(ttsInput)
+                        } label: {
+                            Label("クリア", systemImage: "xmark.circle")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            irodoriScopeChip("ささやき", scope: .whisper)
+                            irodoriScopeChip("優しく", scope: .soft)
+                            irodoriScopeChip("ゆっくり", scope: .slow)
+                            irodoriScopeChip("早口", scope: .fast)
+                            irodoriScopeChip("力強く", scope: .forceful)
+                            irodoriScopeChip("強調", scope: .emphasis)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
             Toggle("TTS 感情連動（声の高さ・速度調整）", isOn: $ttsEmotionProsodyEnabled)
             Text("顔文字や感情注釈は常に除去されます。ON/OFF を切り替えて聞き比べられます。")
                 .font(.caption)
@@ -536,7 +593,7 @@ struct ComponentBenchmarkView: View {
                 .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(isAnyBusy || probe.isRunning || probe.isStandaloneBusy)
+            .disabled(isAnyBusy || probe.isStandaloneBusy || ttsInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
             if isRunningTTS {
                 HStack(spacing: 10) {
@@ -715,6 +772,47 @@ struct ComponentBenchmarkView: View {
                 llmError = error.localizedDescription
             }
         }
+    }
+
+    private func irodoriScopeChip(_ title: String, scope: IrodoriV5Scope) -> some View {
+        let isWrapped = ttsInput.contains(scope.open) && ttsInput.contains(scope.close)
+        return Button {
+            toggleIrodoriScope(scope)
+        } label: {
+            Text(title)
+                .font(.caption2.weight(isWrapped ? .semibold : .regular))
+        }
+        .buttonStyle(.bordered)
+        .tint(isWrapped ? .accentColor : .secondary)
+        .controlSize(.mini)
+    }
+
+    private func toggleIrodoriScope(_ scope: IrodoriV5Scope) {
+        if ttsInput.contains(scope.open) && ttsInput.contains(scope.close) {
+            ttsInput = ttsInput
+                .replacingOccurrences(of: scope.open, with: "")
+                .replacingOccurrences(of: scope.close, with: "")
+        } else {
+            let trimmed = ttsInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            ttsInput = "\(scope.open)\(trimmed)\(scope.close)"
+        }
+    }
+
+    private func applyIrodoriTone(_ value: String) {
+        var text = ttsInput
+        for tone in IrodoriV5Markup.tones {
+            let prefix = "[\(tone.value)]"
+            if text.hasPrefix(prefix) {
+                text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        ttsInput = "[\(value)] \(text)"
+    }
+
+    private func appendIrodoriEvent(_ value: String) {
+        let trimmed = ttsInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        ttsInput = trimmed.isEmpty ? "[\(value)]" : "\(trimmed) [\(value)]"
     }
 
     private func runTTSTest() async {

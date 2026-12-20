@@ -953,7 +953,11 @@ final class AudioProbe: ObservableObject {
 
             for await phrase in phraseStream {
                 try Task.checkCancellation()
-                let prepared = SpeechTextPreprocessor.prepareWithEmotion(phrase, language: language)
+                let prepared = SpeechTextPreprocessor.prepareWithEmotion(
+                    phrase,
+                    language: language,
+                    preserveIrodoriMarkup: isIrodoriNativeEmotion
+                )
                 if prepared.emotion != .neutral {
                     activeEmotion = prepared.emotion
                     lastDetectedEmotion = activeEmotion
@@ -1608,9 +1612,14 @@ final class AudioProbe: ObservableObject {
         let instructionLanguage = language == "en"
             ? "Answer naturally and briefly in spoken English. Never use markdown symbols like **, ###, or bullet lists."
             : "日本語の話し言葉で短く自然に答えてください。音声読み上げ用なので、**太字**・###見出し・箇条書きなどのマークダウン記法は一切使わず、英単語は自然なカタカナで書いてください。"
+        let isIrodoriEngine = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
+        let directionRule = (language == "ja" && isIrodoriEngine && SpeechTextPreprocessor.isLLMDirectionPromptEnabled)
+            ? "\n" + SpeechTextPreprocessor.irodoriDirectionSystemPrompt
+            : ""
         return instructionLanguage
             + (name.isEmpty ? "" : "\n名前: " + name)
             + (instruction.isEmpty ? "" : "\n" + instruction)
+            + directionRule
             + (memory.isEmpty ? "" : "\n長期メモリ:\n" + memory)
 
     }
@@ -1630,7 +1639,8 @@ final class AudioProbe: ObservableObject {
 
     private func synthesizeTurn(_ response: String, emotion: SpeechEmotion? = nil) async throws -> Data {
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
-        let prepared = SpeechTextPreprocessor.prepareWithEmotion(response, language: language)
+        let isIrodori = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
+        let prepared = SpeechTextPreprocessor.prepareWithEmotion(response, language: language, preserveIrodoriMarkup: isIrodori)
         let target = prepared.spokenText.isEmpty ? response : prepared.spokenText
         let effectiveEmotion = emotion ?? prepared.emotion
         if let generated = try await speechModels.synthesize(target, emotion: effectiveEmotion) {
@@ -1739,7 +1749,8 @@ final class AudioProbe: ObservableObject {
             throw ConversationError.message("読み上げるテキストを入力してください")
         }
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
-        let prepared = SpeechTextPreprocessor.prepareWithEmotion(trimmed, language: language)
+        let isIrodori = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
+        let prepared = SpeechTextPreprocessor.prepareWithEmotion(trimmed, language: language, preserveIrodoriMarkup: isIrodori)
         let target = prepared.spokenText.isEmpty ? trimmed : prepared.spokenText
         let started = ProcessInfo.processInfo.systemUptime
         let wave: Data

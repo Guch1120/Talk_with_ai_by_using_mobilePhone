@@ -479,6 +479,8 @@ struct IrodoriTTSSettingsView: View {
     private var useReferenceVoice = false
     @AppStorage(StandaloneAudio.playbackRateKey)
     private var playbackRate = StandaloneAudio.defaultPlaybackRate
+    @AppStorage(SpeechTextPreprocessor.llmDirectionPromptEnabledKey)
+    private var llmDirectionPromptEnabled = true
 
     private var stepsBadgeText: String {
         if steps == 0 { return "モデル標準（v5: 40 / PDD: 2〜4 / MF: 4〜8）" }
@@ -691,7 +693,9 @@ struct IrodoriTTSSettingsView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
                     .lineLimit(1...2)
-                Text("TTS感情連動が ON の場合、LLM の顔文字や感情表現も自動で演技指示に反映されます。")
+                Toggle("LLM に演技タグ規則を自動指示", isOn: $llmDirectionPromptEnabled)
+                    .font(.caption)
+                Text("ON にすると、会話時のシステムプロンプトへ Irodori-TTS v5 の演技タグ（ささやき・笑い・口調など）の規則を自動追加します。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

@@ -75,18 +75,68 @@ struct SpeechPreparedSegment: Sendable, Equatable {
 /// and converts common English words/acronyms into natural Japanese katakana
 /// before passing text to Japanese TTS engines (such as Kokoro Japanese or Apple Speech).
 enum SpeechTextPreprocessor {
-    static func prepare(_ text: String, language: String) -> String {
-        prepareWithEmotion(text, language: language).spokenText
+    static let llmDirectionPromptEnabledKey = "irodori.llmDirectionPromptEnabled"
+
+    static var isLLMDirectionPromptEnabled: Bool {
+        UserDefaults.standard.object(forKey: llmDirectionPromptEnabledKey) as? Bool ?? true
+    }
+
+    static let irodoriDirectionSystemPrompt = """
+    音声合成（Irodori-TTS v5）の演技ディレクションとして、必要な場面だけ以下の英語タグを本文に自然に含められます（多用せず1〜2箇所まで、閉じタグは正確に）：
+    - 話し方（文頭に置く）: [warm, smiling tone]（にこやかに）, [cheerful, energetic]（元気に）, [gentle, reassuring]（優しく）, [playful, teasing]（からかうように）, [shy, hesitant]（照れながら）, [startled, breathy]（びっくりして）, [sad, subdued]（しょんぼり）, [calm, measured narration]（落ち着いた語り）
+    - 声質・強調（語句や文を囲む）: <whisper>…</whisper>（ささやき）, <soft>…</soft>（優しく小さめ）, <slow>…</slow>（ゆっくり）, <fast>…</fast>（早口）, <emphasis>…</emphasis>（強調）
+    - 息・笑い・間（途中に置く）: [soft breathy giggle]（小さく笑う）, [soft breathy chuckle]（くすっと笑う）, [soft breathy sigh]（ため息）, [brief pause]（短い間）
+    """
+
+    private static let irodoriMarkupPattern =
+        #"</?(?:whisper|soft|slow|fast|forceful|emphasis|stress)>|\[(?!n\])[a-zA-Z][a-zA-Z ,.'’!?-]*\]"#
+
+    static func stripIrodoriMarkup(_ text: String) -> String {
+        text.replacingOccurrences(of: irodoriMarkupPattern, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func prepare(_ text: String, language: String, preserveIrodoriMarkup: Bool = false) -> String {
+        prepareWithEmotion(text, language: language, preserveIrodoriMarkup: preserveIrodoriMarkup).spokenText
     }
 
     /// Extracts emotion from kaomoji/emoji/annotations and returns clean TTS-ready text.
-    static func prepareWithEmotion(_ text: String, language: String) -> SpeechPreparedSegment {
+    /// When `preserveIrodoriMarkup` is true, official Irodori-TTS v5 inline direction tags
+    /// (`<whisper>...</whisper>`, `[warm, smiling tone]`, `[soft breathy giggle]`, etc.) are preserved intact.
+    static func prepareWithEmotion(
+        _ text: String,
+        language: String,
+        preserveIrodoriMarkup: Bool = false
+    ) -> SpeechPreparedSegment {
         let emotion = detectEmotion(in: text)
-        var cleaned = stripMarkdown(text)
+
+        var working = text
+        var savedTags: [String] = []
+        if preserveIrodoriMarkup, let regex = try? NSRegularExpression(pattern: irodoriMarkupPattern) {
+            let ns = working as NSString
+            let matches = regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                let mutable = NSMutableString(string: working)
+                for (offset, match) in matches.reversed().enumerated() {
+                    let tag = ns.substring(with: match.range)
+                    let idx = matches.count - 1 - offset
+                    let token = "\u{E000}\(idx)\u{E001}"
+                    mutable.replaceCharacters(in: match.range, with: token)
+                    savedTags.insert(tag, at: 0)
+                }
+                working = mutable as String
+            }
+        }
+
+        var cleaned = stripMarkdown(working)
         cleaned = stripStageDirectionsAndKaomoji(cleaned)
         cleaned = stripEmojis(cleaned)
         if language == "ja" {
             cleaned = convertEnglishToKatakana(cleaned)
+        }
+        for (idx, tag) in savedTags.enumerated() {
+            cleaned = cleaned.replacingOccurrences(of: "\u{E000}\(idx)\u{E001}", with: tag)
         }
         cleaned = cleaned
             .replacingOccurrences(of: "。{2,}", with: "。", options: .regularExpression)
@@ -95,11 +145,12 @@ enum SpeechTextPreprocessor {
         return SpeechPreparedSegment(spokenText: cleaned, emotion: emotion)
     }
 
-    /// Cleans markdown noise for on-screen chat display while preserving kaomoji and emojis.
+    /// Cleans markdown noise and inline TTS tags for on-screen chat display while preserving kaomoji and emojis.
     static func cleanForDisplay(_ text: String) -> String {
         var result = text
         result = result.replacingOccurrences(of: "<think>[\\s\\S]*?</think>", with: "", options: .regularExpression)
         result = result.replacingOccurrences(of: "<\\|thought>[\\s\\S]*?<thought\\|>", with: "", options: .regularExpression)
+        result = stripIrodoriMarkup(result)
         result = result.replacingOccurrences(of: "\\[([^\\]]+)\\]\\([^\\)]+\\)", with: "$1", options: .regularExpression)
         result = result.replacingOccurrences(of: "(?m)^\\s{0,3}#{1,6}\\s*", with: "", options: .regularExpression)
         result = result.replacingOccurrences(of: "\\*\\*([^*]+)\\*\\*", with: "$1", options: .regularExpression)
