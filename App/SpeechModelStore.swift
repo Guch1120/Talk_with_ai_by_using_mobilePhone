@@ -357,16 +357,7 @@ final class SpeechModelStore: ObservableObject {
         if activeIrodoriModelID == model.id {
             await irodoriEngine.unload()
             isIrodoriLoaded = false
-            if synthesisEngine == .irodoriCoreML {
-            let wav = try await irodoriCoreMLEngine.synthesize(text: text, emotion: emotion)
-            isIrodoriCoreMLLoaded = true
-            isTTSLoaded = true
-            if let summary = await irodoriCoreMLEngine.latestMetrics() {
-                lastCoreMLMetricsSummary = summary.formatted
-            }
-            return wav
-        }
-        if synthesisEngine == .irodoriV5 {
+            if synthesisEngine == .irodoriV5 {
                 isTTSLoaded = false
             }
         }
