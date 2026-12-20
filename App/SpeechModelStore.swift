@@ -66,6 +66,18 @@ enum SynthesisEngine: String, CaseIterable, Identifiable, Codable {
     var isBuiltIn: Bool { self == .apple }
 }
 
+enum CoreMLDownloadItem: Equatable, Hashable, Sendable {
+    case model(IrodoriV5ModelKind)
+    case fastDecoder
+
+    var title: String {
+        switch self {
+        case .model(let kind): return IrodoriCoreMLEngine.displayName(for: kind)
+        case .fastDecoder: return "Fast Decoder (24 kHz ANE)"
+        }
+    }
+}
+
 @MainActor
 final class SpeechModelStore: ObservableObject {
     @Published private(set) var transcriptionModel: String? = UserDefaults.standard.string(forKey: "asr.label")
@@ -97,6 +109,8 @@ final class SpeechModelStore: ObservableObject {
     @Published private(set) var isIrodoriLoaded = false
     @Published private(set) var isIrodoriCoreMLLoaded = false
     @Published private(set) var cachedCoreMLSpeakerCount = 0
+    @Published private(set) var coreMLDownloadQueue: [CoreMLDownloadItem] = []
+    @Published private(set) var activeCoreMLDownloadItem: CoreMLDownloadItem?
     @Published private(set) var lastCoreMLMetricsSummary: String?
     @Published private(set) var lastCoreMLMetricsDetail: IrodoriCoreMLMetricsSummary?
 
@@ -525,7 +539,50 @@ final class SpeechModelStore: ObservableObject {
 
     // MARK: - Irodori Core ML (Corvelis/irodori-tts-coreml / IrodoriTTSV5)
 
+    func enqueueCoreMLDownload(_ item: CoreMLDownloadItem) {
+        if activeCoreMLDownloadItem == item || coreMLDownloadQueue.contains(item) {
+            return
+        }
+        if isPreparing {
+            coreMLDownloadQueue.append(item)
+            status = "「\(item.title)」をダウンロードキューに追加しました（待機 \(coreMLDownloadQueue.count) 件）"
+            return
+        }
+        Task { await processCoreMLDownloadQueue(startingWith: item) }
+    }
+
+    func removeFromCoreMLDownloadQueue(_ item: CoreMLDownloadItem) {
+        coreMLDownloadQueue.removeAll { $0 == item }
+    }
+
+    private func processCoreMLDownloadQueue(startingWith first: CoreMLDownloadItem) async {
+        var nextItem: CoreMLDownloadItem? = first
+        while let current = nextItem {
+            activeCoreMLDownloadItem = current
+            switch current {
+            case .model(let kind):
+                await downloadCoreMLModelInternal(kind)
+            case .fastDecoder:
+                await downloadCoreMLFastDecoderInternal()
+            }
+            activeCoreMLDownloadItem = nil
+            if !coreMLDownloadQueue.isEmpty {
+                nextItem = coreMLDownloadQueue.removeFirst()
+            } else {
+                nextItem = nil
+            }
+        }
+    }
+
     func downloadCoreMLModel(_ kind: IrodoriV5ModelKind) async {
+        enqueueCoreMLDownload(.model(kind))
+    }
+
+    func downloadCoreMLFastDecoder() async {
+        enqueueCoreMLDownload(.fastDecoder)
+    }
+
+    private func downloadCoreMLModelInternal(_ kind: IrodoriV5ModelKind) async {
         guard !isPreparing else { return }
         isPreparing = true
         let title = IrodoriCoreMLEngine.displayName(for: kind)
@@ -564,7 +621,7 @@ final class SpeechModelStore: ObservableObject {
         }
     }
 
-    func downloadCoreMLFastDecoder() async {
+    private func downloadCoreMLFastDecoderInternal() async {
         guard !isPreparing else { return }
         isPreparing = true
         let title = "Fast Decoder (24 kHz ANE)"
@@ -610,7 +667,7 @@ final class SpeechModelStore: ObservableObject {
         loadingOverlayTitle = "Irodori Core ML を事前ロード中"
         loadingOverlayDetail = "\(title)（ANE 初期化中…）"
         loadingOverlayProgress = 0.08
-        loadingOverlayEstimatedSeconds = 28.0
+        loadingOverlayEstimatedSeconds = (kind == .pdd2) ? 6.0 : 14.0
         loadingOverlayStartedAt = Date()
         status = "\(title) をロード中"
         defer {

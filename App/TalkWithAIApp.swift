@@ -1869,6 +1869,64 @@ final class AudioProbe: ObservableObject {
         return (generated, elapsedMs)
     }
 
+    func runTTSPreset(_ preset: TTSBenchmarkPreset) async throws -> String {
+        let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+        UserDefaults.standard.set(preset.modelKind, forKey: IrodoriCoreMLEngine.activeModelKindKey)
+        UserDefaults.standard.set(preset.useFastDecoder, forKey: IrodoriCoreMLEngine.useFastDecoderKey)
+        UserDefaults.standard.set(preset.useReferenceVoice, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+        speechModels.refreshInstalled()
+
+        if speechModels.synthesisEngine != .irodoriCoreML {
+            await speechModels.prepareSynthesis(.irodoriCoreML)
+        }
+
+        if preset.mode == .single {
+            let trimmed = preset.singleText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw ConversationError.message("プリセットのテキストが空です")
+            }
+            let prepared = SpeechTextPreprocessor.prepareWithEmotion(trimmed, language: language, preserveIrodoriMarkup: true)
+            let target = prepared.spokenText.isEmpty ? trimmed : prepared.spokenText
+            let refURL = preset.useReferenceVoice ? speechModels.referenceURL(named: preset.singleSpeakerName) : nil
+            let started = ProcessInfo.processInfo.systemUptime
+            guard let wave = try await speechModels.synthesize(target, emotion: prepared.emotion, referenceURLOverride: refURL) else {
+                throw ConversationError.message("Core ML 音声の合成に失敗しました")
+            }
+            let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+            try await standaloneAudio.play(wave, emotion: .neutral)
+            if let detail = speechModels.lastCoreMLMetricsDetail {
+                return detail.formatted
+            }
+            return String(format: "%.0f ms", elapsedMs)
+        } else {
+            let validLines = preset.dialogueLines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            guard !validLines.isEmpty else {
+                throw ConversationError.message("掛け合い台本にセリフを追加してください")
+            }
+            var waves: [Data] = []
+            var totalSynthMS = 0.0
+            var totalAudioSec = 0.0
+            for line in validLines {
+                let prepared = SpeechTextPreprocessor.prepareWithEmotion(line.text, language: language, preserveIrodoriMarkup: true)
+                let target = prepared.spokenText.isEmpty ? line.text : prepared.spokenText
+                let refURL = preset.useReferenceVoice ? speechModels.referenceURL(named: line.speakerName) : nil
+                guard let wave = try await speechModels.synthesize(target, emotion: prepared.emotion, referenceURLOverride: refURL) else {
+                    throw ConversationError.message("掛け合い音声の合成に失敗しました")
+                }
+                waves.append(wave)
+                if let detail = speechModels.lastCoreMLMetricsDetail {
+                    totalSynthMS += detail.synthesisMS
+                    totalAudioSec += detail.audioSeconds
+                }
+            }
+            for wave in waves {
+                try await standaloneAudio.play(wave, emotion: .neutral)
+            }
+            let rtf = totalAudioSec > 0 ? (totalSynthMS / 1000.0) / totalAudioSec : 0
+            return String(format: "%d文合計 %.0f ms (RTF %.3f · %.1fs)", validLines.count, totalSynthMS, rtf, totalAudioSec)
+        }
+    }
+
     func runTTSBenchmark(text: String, playAudio: Bool = true) async throws -> (spokenText: String, wavBytes: Int, elapsedMs: Double) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {

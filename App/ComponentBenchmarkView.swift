@@ -53,6 +53,10 @@ struct ComponentBenchmarkView: View {
     @State private var ttsWavBytes: Int?
     @State private var ttsError: String?
     @State private var importingIrodoriRefVoice = false
+    @StateObject private var ttsPresetStore = TTSBenchmarkPresetStore()
+    @State private var editingTTSPreset: TTSBenchmarkPreset?
+    @State private var runningTTSPresetID: UUID?
+    @State private var ttsPresetResults: [UUID: String] = [:]
 
     private let quickLLMPrompts: [(label: String, prompt: String)] = [
         ("今日の天気", "今日の東京の天気を教えて。"),
@@ -112,6 +116,12 @@ struct ComponentBenchmarkView: View {
         .onAppear { probe.refreshStorage() }
         .fileImporter(isPresented: $importingIrodoriRefVoice, allowedContentTypes: [.audio, .movie, .mpeg4Movie, .data]) { result in
             Task { await speechModels.importIrodoriReferenceVoice(result) }
+        }
+        .sheet(item: $editingTTSPreset) { preset in
+            let speakers = Array(NSOrderedSet(array: speechModels.irodoriReferenceItems.map(\.name))) as? [String] ?? []
+            TTSPresetEditorSheet(preset: preset, availableSpeakers: speakers) { saved in
+                ttsPresetStore.upsert(saved)
+            }
         }
     }
 
@@ -516,6 +526,97 @@ struct ComponentBenchmarkView: View {
             }
         }
 
+        if speechModels.synthesisEngine == .irodoriCoreML || !speechModels.installedCoreMLModels.isEmpty {
+            Section("TTS 比較プリセット（PDD2 / Small MF・掛け合い聴き比べ）") {
+                ForEach(ttsPresetStore.presets) { preset in
+                    let isRunningThis = (runningTTSPresetID == preset.id)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(preset.name)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(preset.summaryBadge)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                Task { await runTTSPreset(preset) }
+                            } label: {
+                                if isRunningThis {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Label("再生", systemImage: "play.fill")
+                                        .font(.caption.weight(.semibold))
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(isAnyBusy || probe.isStandaloneBusy || runningTTSPresetID != nil)
+
+                            Menu {
+                                Button {
+                                    editingTTSPreset = preset
+                                } label: {
+                                    Label("編集", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    ttsPresetStore.delete(preset)
+                                } label: {
+                                    Label("削除", systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 2)
+                            }
+                            .disabled(isAnyBusy || runningTTSPresetID != nil)
+                        }
+
+                        if let resultSummary = ttsPresetResults[preset.id] {
+                            Text("結果: \(resultSummary)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                }
+
+                HStack {
+                    Button {
+                        editingTTSPreset = TTSBenchmarkPreset(
+                            name: "新しい比較プリセット",
+                            modelKind: "pdd2",
+                            useFastDecoder: false,
+                            useReferenceVoice: true,
+                            mode: .single,
+                            singleSpeakerName: "",
+                            singleText: "こんにちは。新しい比較プリセットのテストです。",
+                            dialogueLines: [
+                                TTSBenchmarkPreset.DialogueLine(speakerName: "エウルア", text: "こんにちは。"),
+                                TTSBenchmarkPreset.DialogueLine(speakerName: "フリーナ", text: "やあ、元気かい？"),
+                            ]
+                        )
+                    } label: {
+                        Label("プリセットを追加", systemImage: "plus.circle")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button("初期値に戻す") {
+                        ttsPresetStore.resetToDefaults()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+
         Section("TTS単体テスト（ASR・LLMは動かさない）") {
             DirectionTextEditor(controller: ttsEditorController)
                 .frame(height: 112)
@@ -798,6 +899,22 @@ struct ComponentBenchmarkView: View {
         }
         .buttonStyle(.bordered)
         .controlSize(.mini)
+    }
+
+    private func runTTSPreset(_ preset: TTSBenchmarkPreset) async {
+        ttsError = nil
+        runningTTSPresetID = preset.id
+        isRunningTTS = true
+        defer {
+            runningTTSPresetID = nil
+            isRunningTTS = false
+        }
+        do {
+            let summary = try await probe.runTTSPreset(preset)
+            ttsPresetResults[preset.id] = summary
+        } catch {
+            ttsError = error.localizedDescription
+        }
     }
 
     private func runTTSTest() async {

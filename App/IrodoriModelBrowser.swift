@@ -904,15 +904,37 @@ struct IrodoriCoreMLManagementView: View {
                             .controlSize(.small)
                             .disabled(speechModels.isPreparing)
                         } else {
-                            Button {
-                                Task { await speechModels.downloadCoreMLModel(kind) }
-                            } label: {
-                                Label("ダウンロード", systemImage: "arrow.down.circle.fill")
+                            let queueItem = CoreMLDownloadItem.model(kind)
+                            let queueIndex = speechModels.coreMLDownloadQueue.firstIndex(of: queueItem)
+                            let isDownloadingThis = (speechModels.activeCoreMLDownloadItem == queueItem)
+                            if isDownloadingThis {
+                                Label("ダウンロード中…", systemImage: "arrow.down.circle")
                                     .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            } else if let queueIndex {
+                                HStack(spacing: 6) {
+                                    Text("待機中 #\(queueIndex + 1)")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                    Button("取消") {
+                                        speechModels.removeFromCoreMLDownloadQueue(queueItem)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            } else {
+                                Button {
+                                    speechModels.enqueueCoreMLDownload(queueItem)
+                                } label: {
+                                    Label(
+                                        speechModels.isPreparing ? "キューに追加" : "ダウンロード",
+                                        systemImage: speechModels.isPreparing ? "text.badge.plus" : "arrow.down.circle.fill"
+                                    )
+                                    .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(speechModels.isPreparing)
                         }
 
                         Spacer()
@@ -980,16 +1002,38 @@ struct IrodoriCoreMLManagementView: View {
                         .buttonStyle(.borderless)
                         .disabled(speechModels.isPreparing)
                     } else {
-                        Button {
-                            Task { await speechModels.downloadCoreMLFastDecoder() }
-                        } label: {
-                            Label("Fast Decoder を取得 (38 MB)", systemImage: "arrow.down.circle.fill")
+                        let decQueueItem = CoreMLDownloadItem.fastDecoder
+                        let decQueueIdx = speechModels.coreMLDownloadQueue.firstIndex(of: decQueueItem)
+                        let isDownloadingDec = (speechModels.activeCoreMLDownloadItem == decQueueItem)
+                        if isDownloadingDec {
+                            Label("ダウンロード中…", systemImage: "arrow.down.circle")
                                 .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        } else if let decQueueIdx {
+                            HStack(spacing: 6) {
+                                Text("待機中 #\(decQueueIdx + 1)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.orange)
+                                Button("取消") {
+                                    speechModels.removeFromCoreMLDownloadQueue(decQueueItem)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        } else {
+                            Button {
+                                speechModels.enqueueCoreMLDownload(decQueueItem)
+                            } label: {
+                                Label(
+                                    speechModels.isPreparing ? "キューに追加 (38 MB)" : "Fast Decoder を取得 (38 MB)",
+                                    systemImage: speechModels.isPreparing ? "text.badge.plus" : "arrow.down.circle.fill"
+                                )
+                                .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-                        .disabled(speechModels.isPreparing)
                     }
                 }
             }
