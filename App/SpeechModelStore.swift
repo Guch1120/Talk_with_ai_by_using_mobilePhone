@@ -413,14 +413,16 @@ final class SpeechModelStore: ObservableObject {
             .appendingPathComponent("irodori-api-ref-\(UUID().uuidString).wav")
         try wavData.write(to: tempURL, options: .atomic)
         defer { try? FileManager.default.removeItem(at: tempURL) }
-        let ggufURL = IrodoriSpeechEngine.activeModelURL
+        // Only invoke GGUF speech_voice_make when the active TTS engine is speech.cpp GGUF;
+        // Core ML reads the 48kHz WAV directly and avoids competing with LLM/ANE for Metal memory.
+        let ggufURL: URL? = (synthesisEngine == .irodoriV5) ? IrodoriSpeechEngine.activeModelURL : nil
         let item = try await irodoriEngine.registerReferenceVoice(
             from: tempURL,
             displayName: displayName,
             sourceKind: .imported,
             modelURL: ggufURL
         )
-        if synthesisEngine == .irodoriCoreML && isIrodoriCoreMLLoaded {
+        if synthesisEngine == .irodoriCoreML {
             await irodoriCoreMLEngine.warmActiveReference()
         }
         refreshInstalled()
@@ -430,7 +432,7 @@ final class SpeechModelStore: ObservableObject {
 
     func selectIrodoriReference(_ item: IrodoriReferenceItem) async {
         guard !isPreparing else { return }
-        let ggufURL = IrodoriSpeechEngine.activeModelURL
+        let ggufURL: URL? = (synthesisEngine == .irodoriV5) ? IrodoriSpeechEngine.activeModelURL : nil
         isPreparing = true
         loadingOverlayTitle = "参照音声を切替中"
         loadingOverlayDetail = item.name
@@ -448,7 +450,7 @@ final class SpeechModelStore: ObservableObject {
         }
         do {
             try await irodoriEngine.selectReferenceItem(item, modelURL: ggufURL)
-            if synthesisEngine == .irodoriCoreML && isIrodoriCoreMLLoaded {
+            if synthesisEngine == .irodoriCoreML {
                 await irodoriCoreMLEngine.warmActiveReference()
             }
             status = "参照音声を「\(item.name)」に切り替えました"
@@ -481,8 +483,8 @@ final class SpeechModelStore: ObservableObject {
             }
         }
         guard !isPreparing else { return }
-        let ggufURL = IrodoriSpeechEngine.activeModelURL
-        guard ggufURL != nil || !installedCoreMLModels.isEmpty else {
+        let ggufURL: URL? = (synthesisEngine == .irodoriV5) ? IrodoriSpeechEngine.activeModelURL : nil
+        guard IrodoriSpeechEngine.activeModelURL != nil || !installedCoreMLModels.isEmpty else {
             status = "先に Irodori-TTS（Core ML または GGUF）モデルをインストールしてください"
             return
         }
@@ -509,7 +511,7 @@ final class SpeechModelStore: ObservableObject {
                 sourceKind: sourceKind,
                 modelURL: ggufURL
             )
-            if synthesisEngine == .irodoriCoreML && isIrodoriCoreMLLoaded {
+            if synthesisEngine == .irodoriCoreML {
                 await irodoriCoreMLEngine.warmActiveReference()
             }
             status = "参照音声「\(item.name)」を登録しました"

@@ -211,13 +211,13 @@ actor IrodoriCoreMLEngine {
         let config = IrodoriSynthesisConfig.load()
         guard let refURL = Self.activeReferenceURL(for: config) else { return }
         var req = IrodoriV5Request(
-            text: "こんにちは。",
+            text: "はい。",
             style: Self.buildStyle(config: config, emotion: .neutral, hasReference: true),
             seed: UInt32(max(1, config.voiceSeed)),
             referenceURL: refURL
         )
         req.decoder = preloadedDecoder ?? ((Self.preferredUseFastDecoder && isFastDecoderInstalled()) ? .fastANE : .standard)
-        try? await engine.prepareInput(req)
+        _ = try? await engine.preloadFirstSegment(req) { _ in }
     }
 
     func synthesize(text: String, emotion: SpeechEmotion = .neutral) async throws -> Data {
@@ -250,7 +250,17 @@ actor IrodoriCoreMLEngine {
         )
         request.decoder = wantFast ? .fastANE : .standard
 
-        let result = try await engine.synthesize(request)
+        let result: IrodoriV5Result
+        do {
+            result = try await engine.synthesize(request)
+        } catch {
+            // Core ML / ANE sessions can be invalidated after iOS background/lock transitions.
+            // Reload once cleanly and retry before surfacing the error.
+            await unload()
+            try await loadAndWarmup(kind: kind, useFastDecoder: wantFast)
+            guard let reloadedEngine = self.engine else { throw error }
+            result = try await reloadedEngine.synthesize(request)
+        }
         lastMetrics = IrodoriCoreMLMetricsSummary(
             synthesisMS: result.metrics.synthesisMS,
             loadMS: result.metrics.loadMS,
