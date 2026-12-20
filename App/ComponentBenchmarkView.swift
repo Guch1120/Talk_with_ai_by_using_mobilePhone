@@ -61,7 +61,9 @@ struct ComponentBenchmarkView: View {
     @StateObject private var ttsPresetStore = TTSBenchmarkPresetStore()
     @State private var editingTTSPreset: TTSBenchmarkPreset?
     @State private var runningTTSPresetID: UUID?
-    @State private var ttsPresetResults: [UUID: String] = [:]
+    @State private var runningTTSPresetPhase: String = ""
+    @State private var runningTTSPresetStartedAt: Date?
+    @State private var ttsPresetResults: [UUID: TTSPresetRunResult] = [:]
 
     private let quickLLMPrompts: [(label: String, prompt: String)] = [
         ("今日の天気", "今日の東京の天気を教えて。"),
@@ -580,13 +582,30 @@ struct ComponentBenchmarkView: View {
                             .disabled(isAnyBusy || runningTTSPresetID != nil)
                         }
 
-                        if let resultSummary = ttsPresetResults[preset.id] {
-                            Text("結果: \(resultSummary)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.green)
+                        Text(preset.previewText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 2)
+
+                        if isRunningThis, let startedAt = runningTTSPresetStartedAt {
+                            TimelineView(.periodic(from: .now, by: 0.2)) { ctx in
+                                let sec = max(0, ctx.date.timeIntervalSince(startedAt))
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("\(runningTTSPresetPhase)（経過 \(String(format: "%.1f", sec))秒）")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.blue)
+                                }
+                            }
+                        }
+
+                        if let runResult = ttsPresetResults[preset.id] {
+                            TTSPresetBreakdownBar(result: runResult)
                         }
                     }
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 4)
                 }
 
                 HStack {
@@ -989,14 +1008,22 @@ struct ComponentBenchmarkView: View {
     private func runTTSPreset(_ preset: TTSBenchmarkPreset) async {
         ttsError = nil
         runningTTSPresetID = preset.id
+        runningTTSPresetPhase = "準備中…"
+        runningTTSPresetStartedAt = Date()
         isRunningTTS = true
         defer {
             runningTTSPresetID = nil
+            runningTTSPresetPhase = ""
+            runningTTSPresetStartedAt = nil
             isRunningTTS = false
         }
         do {
-            let summary = try await probe.runTTSPreset(preset)
-            ttsPresetResults[preset.id] = summary
+            let result = try await probe.runTTSPreset(preset) { phase in
+                runningTTSPresetPhase = phase
+            }
+            ttsPresetResults[preset.id] = result
+            ttsSpokenText = result.spokenText
+            ttsElapsedMs = result.totalMs
         } catch {
             ttsError = error.localizedDescription
         }

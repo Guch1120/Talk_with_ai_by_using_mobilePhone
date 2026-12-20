@@ -2,6 +2,98 @@ import Foundation
 import IrodoriTTSV5
 import SwiftUI
 
+struct TTSPresetRunResult: Sendable, Equatable {
+    let modelSummary: String
+    let spokenText: String
+    let loadMs: Double
+    let refMs: Double
+    let ditMs: Double
+    let decMs: Double
+    let synthMs: Double
+    let totalMs: Double
+    let audioSeconds: Double
+
+    var synthRTF: Double {
+        audioSeconds > 0 ? (synthMs / 1000.0) / audioSeconds : 0
+    }
+
+    var totalRTF: Double {
+        audioSeconds > 0 ? (totalMs / 1000.0) / audioSeconds : 0
+    }
+}
+
+struct TTSPresetBreakdownBar: View {
+    let result: TTSPresetRunResult
+
+    var body: some View {
+        let total = max(1.0, result.totalMs)
+        let loadFrac = max(0, min(1, result.loadMs / total))
+        let refFrac = max(0, min(1 - loadFrac, result.refMs / total))
+        let ditFrac = max(0, min(1 - loadFrac - refFrac, result.ditMs / total))
+        let decFrac = max(0, min(1 - loadFrac - refFrac - ditFrac, result.decMs / total))
+        let otherFrac = max(0, 1.0 - loadFrac - refFrac - ditFrac - decFrac)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(String(format: "合計 %.0f ms", result.totalMs))
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                Text(String(format: "ロード %.0f ms", result.loadMs))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.orange)
+                Text(String(format: "合成 %.0f ms (RTF %.3f)", result.synthMs, result.synthRTF))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.green)
+            }
+
+            GeometryReader { geo in
+                HStack(spacing: 1) {
+                    if loadFrac > 0.005 {
+                        Rectangle().fill(Color.orange).frame(width: geo.size.width * loadFrac)
+                    }
+                    if refFrac > 0.005 {
+                        Rectangle().fill(Color.purple).frame(width: geo.size.width * refFrac)
+                    }
+                    if ditFrac > 0.005 {
+                        Rectangle().fill(Color.blue).frame(width: geo.size.width * ditFrac)
+                    }
+                    if decFrac > 0.005 {
+                        Rectangle().fill(Color.green).frame(width: geo.size.width * decFrac)
+                    }
+                    if otherFrac > 0.005 {
+                        Rectangle().fill(Color.gray.opacity(0.45)).frame(width: geo.size.width * otherFrac)
+                    }
+                }
+                .clipShape(Capsule())
+            }
+            .frame(height: 8)
+
+            HStack(spacing: 10) {
+                legendDot(.orange, String(format: "ロード %.0fms", result.loadMs))
+                if result.refMs >= 1 {
+                    legendDot(.purple, String(format: "参照 %.0fms", result.refMs))
+                }
+                legendDot(.blue, String(format: "DiT %.0fms", result.ditMs))
+                legendDot(.green, String(format: "Dec %.0fms", result.decMs))
+                Spacer()
+                Text(String(format: "音声 %.2fs", result.audioSeconds))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+        .background(Color(.tertiarySystemFill).opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func legendDot(_ color: Color, _ label: String) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct TTSBenchmarkPreset: Identifiable, Codable, Equatable, Sendable {
     enum Mode: String, Codable, CaseIterable, Identifiable, Sendable {
         case single = "single"
@@ -45,6 +137,17 @@ struct TTSBenchmarkPreset: Identifiable, Codable, Equatable, Sendable {
         let dec = useFastDecoder ? "Fast 24kHz" : "標準 48kHz"
         let modeText = mode == .dialogue ? "掛け合い(\(dialogueLines.count)文)" : "単発"
         return "\(modelLabel) · \(dec) · \(modeText)"
+    }
+
+    var previewText: String {
+        if mode == .single {
+            let sp = singleSpeakerName.isEmpty ? "" : "[\(singleSpeakerName)] "
+            return sp + singleText
+        }
+        return dialogueLines.map { line in
+            let sp = line.speakerName.isEmpty ? "話者" : line.speakerName
+            return "\(sp): \(line.text)"
+        }.joined(separator: "\n")
     }
 
     static let defaults: [TTSBenchmarkPreset] = [
