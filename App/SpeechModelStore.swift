@@ -417,6 +417,9 @@ final class SpeechModelStore: ObservableObject {
             sourceKind: .imported,
             modelURL: ggufURL
         )
+        if synthesisEngine == .irodoriCoreML && isIrodoriCoreMLLoaded {
+            await irodoriCoreMLEngine.warmActiveReference()
+        }
         refreshInstalled()
         status = "参照音声「\(item.name)」を登録しました"
         return item
@@ -436,6 +439,9 @@ final class SpeechModelStore: ObservableObject {
         }
         do {
             try await irodoriEngine.selectReferenceItem(item, modelURL: ggufURL)
+            if synthesisEngine == .irodoriCoreML && isIrodoriCoreMLLoaded {
+                await irodoriCoreMLEngine.warmActiveReference()
+            }
             status = "参照音声を「\(item.name)」に切り替えました"
         } catch {
             status = error.localizedDescription
@@ -488,6 +494,9 @@ final class SpeechModelStore: ObservableObject {
                 sourceKind: sourceKind,
                 modelURL: ggufURL
             )
+            if synthesisEngine == .irodoriCoreML && isIrodoriCoreMLLoaded {
+                await irodoriCoreMLEngine.warmActiveReference()
+            }
             status = "参照音声「\(item.name)」を登録しました"
         } catch {
             status = error.localizedDescription

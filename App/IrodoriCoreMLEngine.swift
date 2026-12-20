@@ -198,6 +198,22 @@ actor IrodoriCoreMLEngine {
         preloadedDecoder = targetDecoder
     }
 
+    /// Pre-encodes the currently active reference WAV into `IrodoriV5Engine`'s in-memory `referenceCache`
+    /// right after registration/selection so the very first utterance after switching voices hits `Ref = 0ms`.
+    func warmActiveReference() async {
+        guard let engine else { return }
+        let config = IrodoriSynthesisConfig.load()
+        guard let refURL = Self.activeReferenceURL(for: config) else { return }
+        var req = IrodoriV5Request(
+            text: "こんにちは。",
+            style: Self.buildStyle(config: config, emotion: .neutral, hasReference: true),
+            seed: UInt32(max(1, config.voiceSeed)),
+            referenceURL: refURL
+        )
+        req.decoder = preloadedDecoder ?? ((Self.preferredUseFastDecoder && isFastDecoderInstalled()) ? .fastANE : .standard)
+        try? await engine.prepareInput(req)
+    }
+
     func synthesize(text: String, emotion: SpeechEmotion = .neutral) async throws -> Data {
         let installed = installedModels()
         let kind: IrodoriV5ModelKind
