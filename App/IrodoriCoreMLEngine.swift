@@ -155,7 +155,11 @@ actor IrodoriCoreMLEngine {
         preloadedDecoder = nil
     }
 
-    func loadAndWarmup(kind: IrodoriV5ModelKind, useFastDecoder: Bool) async throws {
+    func loadAndWarmup(
+        kind: IrodoriV5ModelKind,
+        useFastDecoder: Bool,
+        onStage: (@Sendable (IrodoriV5PreloadStage) -> Void)? = nil
+    ) async throws {
         guard let pack = store.installed(kind) else {
             throw ConversationError.message("Irodori Core ML モデル（\(Self.displayName(for: kind))）が未インストールです")
         }
@@ -194,7 +198,9 @@ actor IrodoriCoreMLEngine {
             referenceURL: Self.activeReferenceURL(for: config)
         )
         warmupRequest.decoder = targetDecoder
-        try await engine.preloadFirstSegment(warmupRequest) { _ in }
+        try await engine.preloadFirstSegment(warmupRequest) { stage in
+            onStage?(stage)
+        }
         preloadedDecoder = targetDecoder
     }
 

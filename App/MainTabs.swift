@@ -18,15 +18,15 @@ struct MainTabs: View {
         MemoryManagementMode.resolve(memoryModeRaw)
     }
 
-    private var activeLoadingOverlay: (title: String, detail: String?)? {
+    private var activeLoadingOverlay: (title: String, detail: String?, progress: Double?, estimatedSeconds: Double?, startedAt: Date?)? {
         if let title = probe.loadingOverlayTitle {
-            return (title, probe.loadingOverlayDetail)
+            return (title, probe.loadingOverlayDetail, nil, probe.loadingOverlayEstimatedSeconds, probe.loadingOverlayStartedAt)
         }
         if let title = speechModels.loadingOverlayTitle {
-            return (title, speechModels.loadingOverlayDetail)
+            return (title, speechModels.loadingOverlayDetail, speechModels.loadingOverlayProgress, speechModels.loadingOverlayEstimatedSeconds, speechModels.loadingOverlayStartedAt)
         }
         if fullDuplex.conversation.status == .loading {
-            return ("Haru-4B をロード中", fullDuplex.installedLabel ?? fullDuplex.selectedEngine.label)
+            return ("Haru-4B をロード中", fullDuplex.installedLabel ?? fullDuplex.selectedEngine.label, nil, 15.0, nil)
         }
         return nil
     }
@@ -162,8 +162,14 @@ struct MainTabs: View {
         }
         .overlay {
             if let loading = activeLoadingOverlay {
-                ModelLoadingOverlay(title: loading.title, detail: loading.detail)
-                    .transition(.opacity)
+                ModelLoadingOverlay(
+                    title: loading.title,
+                    detail: loading.detail,
+                    progress: loading.progress,
+                    estimatedSeconds: loading.estimatedSeconds,
+                    startedAt: loading.startedAt
+                )
+                .transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: activeLoadingOverlay?.title)
@@ -612,44 +618,97 @@ private struct LLMInferenceSettingsSection: View {
 private struct ModelLoadingOverlay: View {
     let title: String
     let detail: String?
+    let progress: Double?
+    let estimatedSeconds: Double?
+    let startedAt: Date?
+
+    @State private var fallbackStart = Date()
 
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.38)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
+        TimelineView(.periodic(from: .now, by: 0.25)) { context in
+            let start = startedAt ?? fallbackStart
+            let elapsed = max(0, context.date.timeIntervalSince(start))
+            let est = max(1.0, estimatedSeconds ?? 8.0)
+            let displayFraction: Double = {
+                if let progress {
+                    return max(0.02, min(0.99, progress))
+                }
+                // Smooth asymptotic estimate up to 92% when exact stage progress isn't reported.
+                let ratio = elapsed / est
+                return min(0.92, max(0.04, 1.0 - exp(-ratio * 1.8)))
+            }()
+            let remaining: Double? = {
+                if let progress, progress >= 0.12, elapsed >= 0.8 {
+                    return max(0, elapsed * (1.0 - progress) / progress)
+                }
+                let rem = est - elapsed
+                return rem > 0.5 ? rem : nil
+            }()
 
-            VStack(spacing: 14) {
-                ProgressView()
-                    .controlSize(.large)
-                    .tint(.accentColor)
+            ZStack {
+                Color.black.opacity(0.38)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
 
-                Text(title)
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
+                VStack(spacing: 12) {
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(.accentColor)
 
-                if let detail, !detail.isEmpty {
-                    Text(detail)
-                        .font(.subheadline.weight(.medium))
+                    Text(title)
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+
+                    if let detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(4)
+                    }
+
+                    VStack(spacing: 6) {
+                        ProgressView(value: displayFraction)
+                            .progressViewStyle(.linear)
+                            .tint(.accentColor)
+
+                        HStack {
+                            Text(String(format: "経過 %.1f 秒", elapsed))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if let remaining {
+                                Text(String(format: "残り目安 約%.0f秒", ceil(remaining)))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("まもなく完了…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("\(Int((displayFraction * 100).rounded()))%")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .padding(.top, 2)
+
+                    Text("メモリにロードしています。\n完了までそのままお待ちください。")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .lineLimit(3)
                 }
-
-                Text("メモリにロードしています。\n完了までそのままお待ちください。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 22)
+                .frame(maxWidth: 320)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .shadow(color: .black.opacity(0.25), radius: 20, y: 8)
+                .padding(24)
             }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 24)
-            .frame(maxWidth: 300)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .shadow(color: .black.opacity(0.25), radius: 20, y: 8)
-            .padding(24)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isModal)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isModal)
+        .onAppear { fallbackStart = Date() }
     }
 }
 

@@ -45,6 +45,7 @@ struct ComponentBenchmarkView: View {
     // TTS test state
     @AppStorage(SpeechEmotion.prosodyEnabledKey) private var ttsEmotionProsodyEnabled = true
     @State private var ttsInput = "こんにちは！今日はとてもいい天気ですね😊（嬉しそうに）"
+    @State private var ttsSelection = NSRange(location: 0, length: 0)
     @State private var isRunningTTS = false
     @State private var ttsSpokenText = ""
     @State private var ttsElapsedMs: Double?
@@ -515,15 +516,24 @@ struct ComponentBenchmarkView: View {
         }
 
         Section("TTS単体テスト（ASR・LLMは動かさない）") {
-            TextField("読み上げるテキスト", text: $ttsInput, axis: .vertical)
-                .focused($isInputFocused)
-                .lineLimit(2...6)
+            DirectionTextEditor(text: $ttsInput, selectedRange: $ttsSelection)
+                .frame(height: 112)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color(.separator).opacity(0.45), lineWidth: 0.75)
+                )
 
             if speechModels.synthesisEngine == .irodoriCoreML || speechModels.synthesisEngine == .irodoriV5 {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("演技ディレクション（Irodori v5 タグ挿入）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text("演技ディレクション（Irodori v5 タグ）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(ttsSelection.length > 0 ? "選択中 \(ttsSelection.length)文字に適用" : "カーソル位置 / 現在文に適用")
+                            .font(.caption2)
+                            .foregroundStyle(ttsSelection.length > 0 ? Color.accentColor : .secondary)
+                    }
 
                     HStack(spacing: 8) {
                         Menu {
@@ -775,44 +785,83 @@ struct ComponentBenchmarkView: View {
     }
 
     private func irodoriScopeChip(_ title: String, scope: IrodoriV5Scope) -> some View {
-        let isWrapped = ttsInput.contains(scope.open) && ttsInput.contains(scope.close)
-        return Button {
+        Button {
             toggleIrodoriScope(scope)
         } label: {
             Text(title)
-                .font(.caption2.weight(isWrapped ? .semibold : .regular))
+                .font(.caption2.weight(.medium))
         }
         .buttonStyle(.bordered)
-        .tint(isWrapped ? .accentColor : .secondary)
         .controlSize(.mini)
     }
 
-    private func toggleIrodoriScope(_ scope: IrodoriV5Scope) {
-        if ttsInput.contains(scope.open) && ttsInput.contains(scope.close) {
-            ttsInput = ttsInput
-                .replacingOccurrences(of: scope.open, with: "")
-                .replacingOccurrences(of: scope.close, with: "")
-        } else {
-            let trimmed = ttsInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            ttsInput = "\(scope.open)\(trimmed)\(scope.close)"
+    /// Returns the selected NSRange if non-empty, otherwise the sentence containing the caret.
+    private func targetSentenceOrSelectionNSRange(in text: NSString) -> NSRange {
+        let len = text.length
+        guard len > 0 else { return NSRange(location: 0, length: 0) }
+        let loc = max(0, min(ttsSelection.location, len))
+        let selLen = max(0, min(ttsSelection.length, len - loc))
+        if selLen > 0 {
+            return NSRange(location: loc, length: selLen)
         }
-    }
-
-    private func applyIrodoriTone(_ value: String) {
-        var text = ttsInput
-        for tone in IrodoriV5Markup.tones {
-            let prefix = "[\(tone.value)]"
-            if text.hasPrefix(prefix) {
-                text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        let delimiters = CharacterSet(charactersIn: "。！？!?\n")
+        var start = loc
+        if start == len && start > 0 { start -= 1 }
+        while start > 0 {
+            let ch = text.character(at: start - 1)
+            if let scalar = UnicodeScalar(ch), delimiters.contains(scalar) {
+                break
+            }
+            start -= 1
+        }
+        var end = loc
+        while end < len {
+            let ch = text.character(at: end)
+            end += 1
+            if let scalar = UnicodeScalar(ch), delimiters.contains(scalar) {
                 break
             }
         }
-        ttsInput = "[\(value)] \(text)"
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    private func toggleIrodoriScope(_ scope: IrodoriV5Scope) {
+        let ns = ttsInput as NSString
+        let range = targetSentenceOrSelectionNSRange(in: ns)
+        guard range.length > 0 else { return }
+        let segment = ns.substring(with: range)
+        let replacement: String
+        if segment.hasPrefix(scope.open) && segment.hasSuffix(scope.close) {
+            replacement = String(segment.dropFirst(scope.open.count).dropLast(scope.close.count))
+        } else {
+            replacement = "\(scope.open)\(segment)\(scope.close)"
+        }
+        ttsInput = ns.replacingCharacters(in: range, with: replacement)
+        ttsSelection = NSRange(location: range.location + (replacement as NSString).length, length: 0)
+    }
+
+    private func applyIrodoriTone(_ value: String) {
+        let ns = ttsInput as NSString
+        let len = ns.length
+        let insertLoc: Int
+        if ttsSelection.length > 0 {
+            insertLoc = max(0, min(ttsSelection.location, len))
+        } else {
+            insertLoc = targetSentenceOrSelectionNSRange(in: ns).location
+        }
+        let tag = "[\(value)] "
+        ttsInput = ns.replacingCharacters(in: NSRange(location: insertLoc, length: 0), with: tag)
+        ttsSelection = NSRange(location: insertLoc + (tag as NSString).length, length: 0)
     }
 
     private func appendIrodoriEvent(_ value: String) {
-        let trimmed = ttsInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        ttsInput = trimmed.isEmpty ? "[\(value)]" : "\(trimmed) [\(value)]"
+        let ns = ttsInput as NSString
+        let len = ns.length
+        let rawLoc = ttsSelection.location + ttsSelection.length
+        let insertLoc = max(0, min(rawLoc, len))
+        let tag = " [\(value)] "
+        ttsInput = ns.replacingCharacters(in: NSRange(location: insertLoc, length: 0), with: tag)
+        ttsSelection = NSRange(location: insertLoc + (tag as NSString).length, length: 0)
     }
 
     private func runTTSTest() async {

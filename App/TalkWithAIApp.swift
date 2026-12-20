@@ -99,6 +99,8 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var isPreparingModel = false
     @Published private(set) var loadingOverlayTitle: String?
     @Published private(set) var loadingOverlayDetail: String?
+    @Published private(set) var loadingOverlayEstimatedSeconds: Double?
+    @Published private(set) var loadingOverlayStartedAt: Date?
     @Published private(set) var installedModels: [InstalledLLM] = []
     @Published private(set) var installedProjectors: [InstalledLLM] = []
     @Published private(set) var activeModelID = LocalLanguageModel.modelURL.lastPathComponent
@@ -506,9 +508,13 @@ final class AudioProbe: ObservableObject {
         isPreparingModel = true
         loadingOverlayTitle = "GGUFモデルを取り込み中"
         loadingOverlayDetail = "ファイルを検証して保存しています"
+        loadingOverlayEstimatedSeconds = 4.0
+        loadingOverlayStartedAt = Date()
         defer {
             loadingOverlayTitle = nil
             loadingOverlayDetail = nil
+            loadingOverlayEstimatedSeconds = nil
+            loadingOverlayStartedAt = nil
             isPreparingModel = false
             refreshStorage()
         }
@@ -526,9 +532,13 @@ final class AudioProbe: ObservableObject {
         isPreparingModel = true
         loadingOverlayTitle = "LLMをロード中"
         loadingOverlayDetail = model.name
+        loadingOverlayEstimatedSeconds = max(3.0, min(18.0, Double(model.size) / 350_000_000.0))
+        loadingOverlayStartedAt = Date()
         defer {
             loadingOverlayTitle = nil
             loadingOverlayDetail = nil
+            loadingOverlayEstimatedSeconds = nil
+            loadingOverlayStartedAt = nil
             isPreparingModel = false
             refreshStorage()
         }

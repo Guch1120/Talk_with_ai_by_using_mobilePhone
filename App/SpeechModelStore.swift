@@ -77,6 +77,9 @@ final class SpeechModelStore: ObservableObject {
     @Published private(set) var isPreparing = false
     @Published private(set) var loadingOverlayTitle: String?
     @Published private(set) var loadingOverlayDetail: String?
+    @Published private(set) var loadingOverlayProgress: Double?
+    @Published private(set) var loadingOverlayEstimatedSeconds: Double?
+    @Published private(set) var loadingOverlayStartedAt: Date?
     @Published private(set) var isASRLoaded = false
     @Published private(set) var isTTSLoaded = false
     @Published private(set) var installedWhisperModels: [InstalledWhisperModel] = []
@@ -431,9 +434,15 @@ final class SpeechModelStore: ObservableObject {
         isPreparing = true
         loadingOverlayTitle = "参照音声を切替中"
         loadingOverlayDetail = item.name
+        loadingOverlayProgress = nil
+        loadingOverlayEstimatedSeconds = 1.5
+        loadingOverlayStartedAt = Date()
         defer {
             loadingOverlayTitle = nil
             loadingOverlayDetail = nil
+            loadingOverlayProgress = nil
+            loadingOverlayEstimatedSeconds = nil
+            loadingOverlayStartedAt = nil
             isPreparing = false
             refreshInstalled()
         }
@@ -480,10 +489,16 @@ final class SpeechModelStore: ObservableObject {
         isPreparing = true
         loadingOverlayTitle = "参照音声を登録中"
         loadingOverlayDetail = displayName
+        loadingOverlayProgress = nil
+        loadingOverlayEstimatedSeconds = 2.0
+        loadingOverlayStartedAt = Date()
         status = "参照音声「\(displayName)」を登録中"
         defer {
             loadingOverlayTitle = nil
             loadingOverlayDetail = nil
+            loadingOverlayProgress = nil
+            loadingOverlayEstimatedSeconds = nil
+            loadingOverlayStartedAt = nil
             isPreparing = false
             refreshInstalled()
         }
@@ -588,11 +603,17 @@ final class SpeechModelStore: ObservableObject {
         isPreparing = true
         let title = IrodoriCoreMLEngine.displayName(for: kind)
         loadingOverlayTitle = "Irodori Core ML を事前ロード中"
-        loadingOverlayDetail = "\(title)（ANE ウォームアップ）"
+        loadingOverlayDetail = "\(title)（ANE 初期化中…）"
+        loadingOverlayProgress = 0.08
+        loadingOverlayEstimatedSeconds = 28.0
+        loadingOverlayStartedAt = Date()
         status = "\(title) をロード中"
         defer {
             loadingOverlayTitle = nil
             loadingOverlayDetail = nil
+            loadingOverlayProgress = nil
+            loadingOverlayEstimatedSeconds = nil
+            loadingOverlayStartedAt = nil
             isPreparing = false
             refreshInstalled()
         }
@@ -603,7 +624,23 @@ final class SpeechModelStore: ObservableObject {
             await irodoriEngine.unload()
             UserDefaults.standard.set(kind.rawValue, forKey: IrodoriCoreMLEngine.activeModelKindKey)
             let wantFast = useCoreMLFastDecoder && isCoreMLFastDecoderInstalled
-            try await irodoriCoreMLEngine.loadAndWarmup(kind: kind, useFastDecoder: wantFast)
+            try await irodoriCoreMLEngine.loadAndWarmup(kind: kind, useFastDecoder: wantFast) { [weak self] stage in
+                let (frac, label): (Double, String) = {
+                    switch stage {
+                    case .preparing: return (0.12, "Core ML セッションを初期化中…")
+                    case .reference: return (0.26, "参照音声エンコーダを準備中…")
+                    case .style: return (0.38, "スタイルエンコーダを準備中…")
+                    case .text: return (0.54, "テキストエンコーダを ANE コンパイル中…")
+                    case .generation: return (0.76, "DiT 拡散モデルを ANE コンパイル中…")
+                    case .decoder(let n): return (min(0.96, 0.86 + Double(n) * 0.04), "デコーダを準備中…")
+                    }
+                }()
+                Task { @MainActor in
+                    guard let self, self.isPreparing else { return }
+                    self.loadingOverlayProgress = frac
+                    self.loadingOverlayDetail = "\(title)\n\(label)"
+                }
+            }
             isIrodoriCoreMLLoaded = true
             isTTSLoaded = true
             activeCoreMLModel = kind
@@ -674,6 +711,9 @@ final class SpeechModelStore: ObservableObject {
     private func loadIrodoriModelInternal(_ model: InstalledIrodoriModel) async throws {
         loadingOverlayTitle = "Irodori-TTS v5 をロード中"
         loadingOverlayDetail = model.name
+        loadingOverlayProgress = nil
+        loadingOverlayEstimatedSeconds = 6.0
+        loadingOverlayStartedAt = Date()
         status = "\(model.name) を Metal GPU にロード中"
         downloadProgress = ModelDownloadProgress(
             title: model.name,
@@ -730,6 +770,9 @@ final class SpeechModelStore: ObservableObject {
         isPreparing = true
         loadingOverlayTitle = "ASRモデルをロード中"
         loadingOverlayDetail = model.displayName
+        loadingOverlayProgress = nil
+        loadingOverlayEstimatedSeconds = 5.0
+        loadingOverlayStartedAt = Date()
         status = "\(model.displayName) をロード中"
         downloadProgress = ModelDownloadProgress(
             title: model.displayName,
@@ -946,6 +989,9 @@ final class SpeechModelStore: ObservableObject {
             monitor.stop()
             loadingOverlayTitle = "TTSモデルをロード中"
             loadingOverlayDetail = "\(engine.rawValue)（ウォームアップ中）"
+            loadingOverlayProgress = nil
+            loadingOverlayEstimatedSeconds = 5.0
+            loadingOverlayStartedAt = Date()
             downloadProgress = ModelDownloadProgress(
                 title: engine.rawValue,
                 phase: "音声モデルをウォームアップ中",
