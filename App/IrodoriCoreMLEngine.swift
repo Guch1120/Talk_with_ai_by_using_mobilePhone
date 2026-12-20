@@ -242,9 +242,14 @@ actor IrodoriCoreMLEngine {
         let refURL = Self.activeReferenceURL(for: config)
         let shouldAutoLock = (refURL == nil)
 
+        let hasInlineMarkup = !IrodoriV5Markup.matches(in: text).isEmpty
         var request = IrodoriV5Request(
             text: text,
-            style: Self.buildStyle(config: config, emotion: emotion, hasReference: refURL != nil),
+            style: Self.buildStyle(
+                config: config,
+                emotion: hasInlineMarkup ? .neutral : emotion,
+                hasReference: refURL != nil
+            ),
             seed: UInt32(max(1, config.voiceSeed)),
             referenceURL: refURL
         )

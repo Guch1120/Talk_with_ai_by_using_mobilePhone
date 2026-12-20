@@ -849,7 +849,7 @@ struct ComponentBenchmarkView: View {
         } else {
             insertLoc = targetSentenceOrSelectionNSRange(in: ns).location
         }
-        let tag = "[\(value)] "
+        let tag = "[\(value)]"
         ttsInput = ns.replacingCharacters(in: NSRange(location: insertLoc, length: 0), with: tag)
         ttsSelection = NSRange(location: insertLoc + (tag as NSString).length, length: 0)
     }
@@ -859,7 +859,7 @@ struct ComponentBenchmarkView: View {
         let len = ns.length
         let rawLoc = ttsSelection.location + ttsSelection.length
         let insertLoc = max(0, min(rawLoc, len))
-        let tag = " [\(value)] "
+        let tag = "[\(value)]"
         ttsInput = ns.replacingCharacters(in: NSRange(location: insertLoc, length: 0), with: tag)
         ttsSelection = NSRange(location: insertLoc + (tag as NSString).length, length: 0)
     }
