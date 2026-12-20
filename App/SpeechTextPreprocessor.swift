@@ -138,6 +138,12 @@ enum SpeechTextPreprocessor {
         for (idx, tag) in savedTags.enumerated() {
             cleaned = cleaned.replacingOccurrences(of: "\u{E000}\(idx)\u{E001}", with: tag)
         }
+        if preserveIrodoriMarkup {
+            // Remove stray ASCII spaces or newline-converted periods immediately after opening/inline tags.
+            cleaned = cleaned
+                .replacingOccurrences(of: #"(\[[a-zA-Z][a-zA-Z ,.'’!?-]*\])[。 ]+"#, with: "$1", options: .regularExpression)
+                .replacingOccurrences(of: #"(<(?:whisper|soft|slow|fast|forceful|emphasis|stress)>)[。 ]+"#, with: "$1", options: .regularExpression)
+        }
         cleaned = cleaned
             .replacingOccurrences(of: "。{2,}", with: "。", options: .regularExpression)
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)

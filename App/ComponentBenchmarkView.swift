@@ -44,8 +44,9 @@ struct ComponentBenchmarkView: View {
 
     // TTS test state
     @AppStorage(SpeechEmotion.prosodyEnabledKey) private var ttsEmotionProsodyEnabled = true
-    @State private var ttsInput = "こんにちは！今日はとてもいい天気ですね😊（嬉しそうに）"
-    @State private var ttsSelection = NSRange(location: 0, length: 0)
+    @State private var ttsEditorController = DirectionTextEditorController(
+        initialText: "こんにちは。今日はとてもいい天気ですね。"
+    )
     @State private var isRunningTTS = false
     @State private var ttsSpokenText = ""
     @State private var ttsElapsedMs: Double?
@@ -516,7 +517,7 @@ struct ComponentBenchmarkView: View {
         }
 
         Section("TTS単体テスト（ASR・LLMは動かさない）") {
-            DirectionTextEditor(text: $ttsInput, selectedRange: $ttsSelection)
+            DirectionTextEditor(controller: ttsEditorController)
                 .frame(height: 112)
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
@@ -530,16 +531,16 @@ struct ComponentBenchmarkView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text(ttsSelection.length > 0 ? "選択中 \(ttsSelection.length)文字に適用" : "カーソル位置 / 現在文に適用")
+                        Text("選択範囲 / カーソル文に適用")
                             .font(.caption2)
-                            .foregroundStyle(ttsSelection.length > 0 ? Color.accentColor : .secondary)
+                            .foregroundStyle(.secondary)
                     }
 
                     HStack(spacing: 8) {
                         Menu {
                             ForEach(IrodoriV5Markup.tones, id: \.value) { tone in
                                 Button(tone.title) {
-                                    applyIrodoriTone(tone.value)
+                                    ttsEditorController.applyTone(tone.value)
                                 }
                             }
                         } label: {
@@ -552,7 +553,7 @@ struct ComponentBenchmarkView: View {
                         Menu {
                             ForEach(IrodoriV5Markup.events, id: \.value) { event in
                                 Button(event.title) {
-                                    appendIrodoriEvent(event.value)
+                                    ttsEditorController.insertEvent(event.value)
                                 }
                             }
                         } label: {
@@ -563,7 +564,7 @@ struct ComponentBenchmarkView: View {
                         .controlSize(.small)
 
                         Button(role: .destructive) {
-                            ttsInput = SpeechTextPreprocessor.stripIrodoriMarkup(ttsInput)
+                            ttsEditorController.clearTags()
                         } label: {
                             Label("クリア", systemImage: "xmark.circle")
                                 .font(.caption)
@@ -582,6 +583,10 @@ struct ComponentBenchmarkView: View {
                             irodoriScopeChip("強調", scope: .emphasis)
                         }
                     }
+
+                    Text("音質重視で強い演技タグを使う場合は、Fast Decoder を OFF（標準 48 kHz）または Small MF を試すと自然になります。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 2)
             }
@@ -603,7 +608,7 @@ struct ComponentBenchmarkView: View {
                 .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(isAnyBusy || probe.isStandaloneBusy || ttsInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(isAnyBusy || probe.isStandaloneBusy)
 
             if isRunningTTS {
                 HStack(spacing: 10) {
@@ -786,7 +791,7 @@ struct ComponentBenchmarkView: View {
 
     private func irodoriScopeChip(_ title: String, scope: IrodoriV5Scope) -> some View {
         Button {
-            toggleIrodoriScope(scope)
+            ttsEditorController.toggleScope(scope)
         } label: {
             Text(title)
                 .font(.caption2.weight(.medium))
@@ -795,81 +800,18 @@ struct ComponentBenchmarkView: View {
         .controlSize(.mini)
     }
 
-    /// Returns the selected NSRange if non-empty, otherwise the sentence containing the caret.
-    private func targetSentenceOrSelectionNSRange(in text: NSString) -> NSRange {
-        let len = text.length
-        guard len > 0 else { return NSRange(location: 0, length: 0) }
-        let loc = max(0, min(ttsSelection.location, len))
-        let selLen = max(0, min(ttsSelection.length, len - loc))
-        if selLen > 0 {
-            return NSRange(location: loc, length: selLen)
-        }
-        let delimiters = CharacterSet(charactersIn: "。！？!?\n")
-        var start = loc
-        if start == len && start > 0 { start -= 1 }
-        while start > 0 {
-            let ch = text.character(at: start - 1)
-            if let scalar = UnicodeScalar(ch), delimiters.contains(scalar) {
-                break
-            }
-            start -= 1
-        }
-        var end = loc
-        while end < len {
-            let ch = text.character(at: end)
-            end += 1
-            if let scalar = UnicodeScalar(ch), delimiters.contains(scalar) {
-                break
-            }
-        }
-        return NSRange(location: start, length: max(0, end - start))
-    }
-
-    private func toggleIrodoriScope(_ scope: IrodoriV5Scope) {
-        let ns = ttsInput as NSString
-        let range = targetSentenceOrSelectionNSRange(in: ns)
-        guard range.length > 0 else { return }
-        let segment = ns.substring(with: range)
-        let replacement: String
-        if segment.hasPrefix(scope.open) && segment.hasSuffix(scope.close) {
-            replacement = String(segment.dropFirst(scope.open.count).dropLast(scope.close.count))
-        } else {
-            replacement = "\(scope.open)\(segment)\(scope.close)"
-        }
-        ttsInput = ns.replacingCharacters(in: range, with: replacement)
-        ttsSelection = NSRange(location: range.location + (replacement as NSString).length, length: 0)
-    }
-
-    private func applyIrodoriTone(_ value: String) {
-        let ns = ttsInput as NSString
-        let len = ns.length
-        let insertLoc: Int
-        if ttsSelection.length > 0 {
-            insertLoc = max(0, min(ttsSelection.location, len))
-        } else {
-            insertLoc = targetSentenceOrSelectionNSRange(in: ns).location
-        }
-        let tag = "[\(value)]"
-        ttsInput = ns.replacingCharacters(in: NSRange(location: insertLoc, length: 0), with: tag)
-        ttsSelection = NSRange(location: insertLoc + (tag as NSString).length, length: 0)
-    }
-
-    private func appendIrodoriEvent(_ value: String) {
-        let ns = ttsInput as NSString
-        let len = ns.length
-        let rawLoc = ttsSelection.location + ttsSelection.length
-        let insertLoc = max(0, min(rawLoc, len))
-        let tag = "[\(value)]"
-        ttsInput = ns.replacingCharacters(in: NSRange(location: insertLoc, length: 0), with: tag)
-        ttsSelection = NSRange(location: insertLoc + (tag as NSString).length, length: 0)
-    }
-
     private func runTTSTest() async {
+        ttsEditorController.dismissKeyboard()
+        let text = ttsEditorController.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            ttsError = "読み上げるテキストを入力してください"
+            return
+        }
         ttsError = nil
         isRunningTTS = true
         defer { isRunningTTS = false }
         do {
-            let result = try await probe.runTTSBenchmark(text: ttsInput, playAudio: true)
+            let result = try await probe.runTTSBenchmark(text: text, playAudio: true)
             ttsSpokenText = result.spokenText
             ttsElapsedMs = result.elapsedMs
             ttsWavBytes = result.wavBytes

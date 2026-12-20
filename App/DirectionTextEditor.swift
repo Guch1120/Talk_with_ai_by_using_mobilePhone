@@ -1,17 +1,141 @@
+import IrodoriTTSV5
 import SwiftUI
 import UIKit
 
-/// Lightweight fixed-height `UITextView` wrapper that:
-/// 1. Avoids SwiftUI `List` row-height relayout on every keystroke.
-/// 2. Skips binding sync while Japanese IME composition (`markedTextRange`) is active, eliminating input lag.
-/// 3. Exposes live `selectedRange` so inline TTS direction tags can wrap selected words/sentences or insert at the caret.
+/// Direct UIKit controller for `DirectionTextEditor`.
+/// By mutating and reading `UITextView` directly without pushing every keystroke through SwiftUI `@State`,
+/// typing and Japanese IME conversion run at native 120fps with zero SwiftUI `List` relayout lag.
+@MainActor
+final class DirectionTextEditorController {
+    weak var textView: UITextView?
+    private var cachedText: String
+
+    init(initialText: String) {
+        self.cachedText = initialText
+    }
+
+    var currentText: String {
+        textView?.text ?? cachedText
+    }
+
+    func setText(_ newText: String) {
+        cachedText = newText
+        if let tv = textView, tv.text != newText {
+            tv.text = newText
+        }
+    }
+
+    func dismissKeyboard() {
+        textView?.resignFirstResponder()
+    }
+
+    func clearTags() {
+        let cleaned = SpeechTextPreprocessor.stripIrodoriMarkup(currentText)
+        setText(cleaned)
+    }
+
+    /// Wraps the selected words/sentence (or the sentence containing the caret if nothing is selected)
+    /// with `<scope>...</scope>`, or unwraps it if already wrapped.
+    func toggleScope(_ scope: IrodoriV5Scope) {
+        guard let tv = textView else {
+            let text = cachedText
+            setText("\(scope.open)\(text)\(scope.close)")
+            return
+        }
+        let current = tv.text ?? ""
+        let ns = current as NSString
+        let range = targetSentenceOrSelection(in: ns, selection: tv.selectedRange)
+        guard range.length > 0 else { return }
+        let segment = ns.substring(with: range)
+        let replacement: String
+        if segment.hasPrefix(scope.open) && segment.hasSuffix(scope.close) {
+            replacement = String(segment.dropFirst(scope.open.count).dropLast(scope.close.count))
+        } else {
+            replacement = "\(scope.open)\(segment)\(scope.close)"
+        }
+        let updated = ns.replacingCharacters(in: range, with: replacement)
+        cachedText = updated
+        tv.text = updated
+        tv.selectedRange = NSRange(location: range.location + (replacement as NSString).length, length: 0)
+    }
+
+    /// Inserts `[tone]` at the start of the current selection or the start of the sentence at the caret (no extra space).
+    func applyTone(_ value: String) {
+        guard let tv = textView else {
+            setText("[\(value)]\(cachedText)")
+            return
+        }
+        let current = tv.text ?? ""
+        let ns = current as NSString
+        let len = ns.length
+        let sel = tv.selectedRange
+        let insertLoc: Int
+        if sel.length > 0 {
+            insertLoc = max(0, min(sel.location, len))
+        } else {
+            insertLoc = targetSentenceOrSelection(in: ns, selection: sel).location
+        }
+        let tag = "[\(value)]"
+        let updated = ns.replacingCharacters(in: NSRange(location: insertLoc, length: 0), with: tag)
+        cachedText = updated
+        tv.text = updated
+        tv.selectedRange = NSRange(location: insertLoc + (tag as NSString).length, length: 0)
+    }
+
+    /// Inserts `[event]` directly at the caret position (no extra space).
+    func insertEvent(_ value: String) {
+        guard let tv = textView else {
+            setText("\(cachedText)[\(value)]")
+            return
+        }
+        let current = tv.text ?? ""
+        let ns = current as NSString
+        let len = ns.length
+        let sel = tv.selectedRange
+        let insertLoc = max(0, min(sel.location + sel.length, len))
+        let tag = "[\(value)]"
+        let updated = ns.replacingCharacters(in: NSRange(location: insertLoc, length: 0), with: tag)
+        cachedText = updated
+        tv.text = updated
+        tv.selectedRange = NSRange(location: insertLoc + (tag as NSString).length, length: 0)
+    }
+
+    private func targetSentenceOrSelection(in text: NSString, selection: NSRange) -> NSRange {
+        let len = text.length
+        guard len > 0 else { return NSRange(location: 0, length: 0) }
+        let loc = max(0, min(selection.location, len))
+        let selLen = max(0, min(selection.length, len - loc))
+        if selLen > 0 {
+            return NSRange(location: loc, length: selLen)
+        }
+        let delimiters = CharacterSet(charactersIn: "。！？!?\n")
+        var start = loc
+        if start == len && start > 0 { start -= 1 }
+        while start > 0 {
+            let ch = text.character(at: start - 1)
+            if let scalar = UnicodeScalar(ch), delimiters.contains(scalar) {
+                break
+            }
+            start -= 1
+        }
+        var end = loc
+        while end < len {
+            let ch = text.character(at: end)
+            end += 1
+            if let scalar = UnicodeScalar(ch), delimiters.contains(scalar) {
+                break
+            }
+        }
+        return NSRange(location: start, length: max(0, end - start))
+    }
+}
+
+/// Zero-relayout `UITextView` wrapper backed by `DirectionTextEditorController`.
 struct DirectionTextEditor: UIViewRepresentable {
-    @Binding var text: String
-    @Binding var selectedRange: NSRange
-    var placeholder: String = "読み上げるテキスト"
+    let controller: DirectionTextEditorController
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(self)
+        Coordinator(controller: controller)
     }
 
     func makeUIView(context: Context) -> UITextView {
@@ -22,10 +146,9 @@ struct DirectionTextEditor: UIViewRepresentable {
         tv.isScrollEnabled = true
         tv.autocorrectionType = .default
         tv.textContainerInset = UIEdgeInsets(top: 6, left: 2, bottom: 6, right: 2)
-        tv.text = text
+        tv.text = controller.currentText
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        // Add a native keyboard accessory toolbar with a "完了" (Done) button so the keyboard can always be dismissed cleanly.
         let toolbar = UIToolbar(frame: CGRect(x: 0, y: 0, width: 320, height: 44))
         toolbar.sizeToFit()
         let flex = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
@@ -37,66 +160,28 @@ struct DirectionTextEditor: UIViewRepresentable {
         )
         toolbar.items = [flex, done]
         tv.inputAccessoryView = toolbar
-        context.coordinator.textView = tv
+
+        controller.textView = tv
         return tv
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
-        context.coordinator.parent = self
-        // Never overwrite text while IME composition is in progress.
-        if uiView.markedTextRange == nil, uiView.text != text {
-            uiView.text = text
-            let maxLen = (text as NSString).length
-            let clampedLoc = max(0, min(selectedRange.location, maxLen))
-            let clampedLen = max(0, min(selectedRange.length, maxLen - clampedLoc))
-            let targetRange = NSRange(location: clampedLoc, length: clampedLen)
-            if uiView.selectedRange != targetRange {
-                uiView.selectedRange = targetRange
-            }
-        }
+        controller.textView = uiView
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
-        var parent: DirectionTextEditor
-        weak var textView: UITextView?
+        let controller: DirectionTextEditorController
 
-        init(_ parent: DirectionTextEditor) {
-            self.parent = parent
+        init(controller: DirectionTextEditorController) {
+            self.controller = controller
         }
 
         @objc func dismissKeyboard() {
-            textView?.resignFirstResponder()
-        }
-
-        func textViewDidChange(_ textView: UITextView) {
-            // Defer syncing during Japanese IME conversion so typing stays instantaneous.
-            guard textView.markedTextRange == nil else { return }
-            let newText = textView.text ?? ""
-            if parent.text != newText {
-                parent.text = newText
-            }
-            let sel = textView.selectedRange
-            if parent.selectedRange != sel {
-                parent.selectedRange = sel
-            }
-        }
-
-        func textViewDidChangeSelection(_ textView: UITextView) {
-            guard textView.markedTextRange == nil else { return }
-            let sel = textView.selectedRange
-            if parent.selectedRange != sel {
-                DispatchQueue.main.async { [weak self] in
-                    self?.parent.selectedRange = sel
-                }
-            }
+            controller.dismissKeyboard()
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
-            let newText = textView.text ?? ""
-            if parent.text != newText {
-                parent.text = newText
-            }
-            parent.selectedRange = textView.selectedRange
+            controller.setText(textView.text ?? "")
         }
     }
 }
