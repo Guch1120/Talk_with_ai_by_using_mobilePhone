@@ -22,9 +22,25 @@ jobs:
         run: |
           brew install cmake ninja
           bash scripts/ci/build_irodori_speech_cpp.sh
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/spm-cache
+          key: spm-cache-v1-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-cache-v1-
+      - name: Cache Xcode DerivedData (incremental build)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/derived-data
+          key: derived-data-dev-v1-${{ hashFiles('project.yml') }}-${{ github.sha }}
+          restore-keys: |
+            derived-data-dev-v1-${{ hashFiles('project.yml') }}-
       - run: brew install xcodegen
       - run: xcodegen generate
       - run: >-
           xcodebuild -project TalkWithAI.xcodeproj -scheme TalkWithAI
           -destination 'generic/platform=iOS'
+          -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm-cache"
+          -derivedDataPath "$RUNNER_TEMP/derived-data"
           CODE_SIGNING_ALLOWED=NO build
