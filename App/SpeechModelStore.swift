@@ -86,11 +86,15 @@ final class SpeechModelStore: ObservableObject {
     @Published private(set) var activeCoreMLModel: IrodoriV5ModelKind = IrodoriCoreMLEngine.preferredKind
     @Published private(set) var isCoreMLFastDecoderInstalled = false
     @Published private(set) var useCoreMLFastDecoder: Bool = IrodoriCoreMLEngine.preferredUseFastDecoder
+    @Published private(set) var coreMLCompactMemory: Bool = IrodoriCoreMLEngine.preferredCompactMemory
     @Published private(set) var hasClonedVoice = false
     @Published private(set) var hasIrodoriReferenceVoice = false
+    @Published private(set) var irodoriReferenceItems: [IrodoriReferenceItem] = []
+    @Published private(set) var activeIrodoriReferenceID: UUID?
     @Published private(set) var isIrodoriLoaded = false
     @Published private(set) var isIrodoriCoreMLLoaded = false
     @Published private(set) var lastCoreMLMetricsSummary: String?
+    @Published private(set) var lastCoreMLMetricsDetail: IrodoriCoreMLMetricsSummary?
 
     private static let root = URL.applicationSupportDirectory.appending(path: "SpeechModels")
     private static let installedWhisperKey = "asr.installedMap"
@@ -194,7 +198,10 @@ final class SpeechModelStore: ObservableObject {
             : (installedCoreMLModels.first ?? preferredCoreML)
         isCoreMLFastDecoderInstalled = irodoriCoreMLEngine.isFastDecoderInstalled()
         useCoreMLFastDecoder = IrodoriCoreMLEngine.preferredUseFastDecoder
-        hasIrodoriReferenceVoice = IrodoriSpeechEngine.hasReferenceVoice
+        coreMLCompactMemory = IrodoriCoreMLEngine.preferredCompactMemory
+        irodoriReferenceItems = IrodoriSpeechEngine.referenceItems()
+        activeIrodoriReferenceID = IrodoriSpeechEngine.activeReferenceID
+        hasIrodoriReferenceVoice = !irodoriReferenceItems.isEmpty || IrodoriSpeechEngine.hasReferenceVoice
 
         var map = (UserDefaults.standard.dictionary(forKey: Self.installedWhisperKey) as? [String: String]) ?? [:]
         if let activeLabel = UserDefaults.standard.string(forKey: "asr.label") {
@@ -373,17 +380,86 @@ final class SpeechModelStore: ObservableObject {
     func importIrodoriReferenceVoice(_ result: Result<URL, Error>) async {
         do {
             let source = try result.get()
-            await registerIrodoriReferenceVoice(from: source, deleteSourceAfter: false)
+            let baseName = source.deletingPathExtension().lastPathComponent
+            let displayName = baseName.isEmpty ? "インポート音声" : baseName
+            await registerIrodoriReferenceVoice(
+                from: source,
+                displayName: displayName,
+                sourceKind: .imported,
+                deleteSourceAfter: false
+            )
         } catch {
             status = error.localizedDescription
         }
     }
 
     func importIrodoriRecordedVoice(_ tempURL: URL) async {
-        await registerIrodoriReferenceVoice(from: tempURL, deleteSourceAfter: true)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM/dd HH:mm:ss"
+        let displayName = "録音 \(formatter.string(from: Date()))"
+        await registerIrodoriReferenceVoice(
+            from: tempURL,
+            displayName: displayName,
+            sourceKind: .recorded,
+            deleteSourceAfter: true
+        )
     }
 
-    private func registerIrodoriReferenceVoice(from source: URL, deleteSourceAfter: Bool) async {
+    func importIrodoriReferenceData(_ wavData: Data, displayName: String) async throws -> IrodoriReferenceItem {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("irodori-api-ref-\(UUID().uuidString).wav")
+        try wavData.write(to: tempURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let ggufURL = IrodoriSpeechEngine.activeModelURL
+        let item = try await irodoriEngine.registerReferenceVoice(
+            from: tempURL,
+            displayName: displayName,
+            sourceKind: .imported,
+            modelURL: ggufURL
+        )
+        refreshInstalled()
+        status = "参照音声「\(item.name)」を登録しました"
+        return item
+    }
+
+    func selectIrodoriReference(_ item: IrodoriReferenceItem) async {
+        guard !isPreparing else { return }
+        let ggufURL = IrodoriSpeechEngine.activeModelURL
+        isPreparing = true
+        loadingOverlayTitle = "参照音声を切替中"
+        loadingOverlayDetail = item.name
+        defer {
+            loadingOverlayTitle = nil
+            loadingOverlayDetail = nil
+            isPreparing = false
+            refreshInstalled()
+        }
+        do {
+            try await irodoriEngine.selectReferenceItem(item, modelURL: ggufURL)
+            status = "参照音声を「\(item.name)」に切り替えました"
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    func deleteIrodoriReference(_ item: IrodoriReferenceItem) async {
+        guard !isPreparing else { return }
+        let ggufURL = IrodoriSpeechEngine.activeModelURL
+        do {
+            try await irodoriEngine.deleteReferenceItem(item, modelURL: ggufURL)
+            refreshInstalled()
+            status = "参照音声「\(item.name)」を削除しました"
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    private func registerIrodoriReferenceVoice(
+        from source: URL,
+        displayName: String,
+        sourceKind: IrodoriReferenceItem.SourceKind,
+        deleteSourceAfter: Bool
+    ) async {
         defer {
             if deleteSourceAfter {
                 try? FileManager.default.removeItem(at: source)
@@ -396,9 +472,9 @@ final class SpeechModelStore: ObservableObject {
             return
         }
         isPreparing = true
-        loadingOverlayTitle = "参照音声を解析中"
-        loadingOverlayDetail = ggufURL != nil ? "48kHz正規化＆声質埋め込み抽出" : "48kHzモノラルWAVへ変換中"
-        status = "参照音声を登録中"
+        loadingOverlayTitle = "参照音声を登録中"
+        loadingOverlayDetail = displayName
+        status = "参照音声「\(displayName)」を登録中"
         defer {
             loadingOverlayTitle = nil
             loadingOverlayDetail = nil
@@ -406,13 +482,13 @@ final class SpeechModelStore: ObservableObject {
             refreshInstalled()
         }
         do {
-            if let ggufURL {
-                try await irodoriEngine.registerReferenceVoice(from: source, modelURL: ggufURL)
-            } else {
-                try await IrodoriSpeechEngine.saveReferenceWAV(from: source)
-                UserDefaults.standard.set(true, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
-            }
-            status = "Irodori-TTS 参照音声を登録しました"
+            let item = try await irodoriEngine.registerReferenceVoice(
+                from: source,
+                displayName: displayName,
+                sourceKind: sourceKind,
+                modelURL: ggufURL
+            )
+            status = "参照音声「\(item.name)」を登録しました"
         } catch {
             status = error.localizedDescription
         }
@@ -534,6 +610,14 @@ final class SpeechModelStore: ObservableObject {
     func setUseCoreMLFastDecoder(_ enabled: Bool) {
         useCoreMLFastDecoder = enabled
         UserDefaults.standard.set(enabled, forKey: IrodoriCoreMLEngine.useFastDecoderKey)
+        if synthesisEngine == .irodoriCoreML, isIrodoriCoreMLLoaded {
+            Task { await selectCoreMLModel(activeCoreMLModel) }
+        }
+    }
+
+    func setCoreMLCompactMemory(_ compact: Bool) {
+        coreMLCompactMemory = compact
+        UserDefaults.standard.set(compact, forKey: IrodoriCoreMLEngine.compactMemoryKey)
         if synthesisEngine == .irodoriCoreML, isIrodoriCoreMLLoaded {
             Task { await selectCoreMLModel(activeCoreMLModel) }
         }
@@ -998,6 +1082,7 @@ final class SpeechModelStore: ObservableObject {
             isTTSLoaded = true
             if let summary = await irodoriCoreMLEngine.latestMetrics() {
                 lastCoreMLMetricsSummary = summary.formatted
+                lastCoreMLMetricsDetail = summary
             }
             return wav
         }

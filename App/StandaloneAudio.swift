@@ -3,6 +3,16 @@ import Foundation
 
 @MainActor
 final class StandaloneAudio {
+    static let playbackRateKey = "tts.playbackRate"
+    static let defaultPlaybackRate: Double = 1.0
+    static let minPlaybackRate: Double = 0.7
+    static let maxPlaybackRate: Double = 1.6
+
+    static var playbackRate: Float {
+        let raw = UserDefaults.standard.object(forKey: playbackRateKey) as? Double ?? defaultPlaybackRate
+        return Float(max(minPlaybackRate, min(maxPlaybackRate, raw)))
+    }
+
     private var recorder: AVAudioRecorder?
     private var player: AVAudioPlayer?
     private var playbackDelegate: PlayerFinishDelegate?
@@ -79,6 +89,11 @@ final class StandaloneAudio {
         }
         // Fallback to AVAudioPlayer for non-PCM WAV variants.
         let player = try AVAudioPlayer(data: data)
+        let userRate = Self.playbackRate
+        if abs(userRate - 1.0) > 0.01 {
+            player.enableRate = true
+            player.rate = userRate
+        }
         let delegate = PlayerFinishDelegate()
         player.delegate = delegate
         self.player = player
@@ -138,7 +153,7 @@ final class StandaloneAudio {
         let (node, timePitch) = try ensureEngine(for: buffer.format)
         let prosody = emotion.neuralProsody
         timePitch.pitch = prosody.pitchCents
-        timePitch.rate = prosody.rate
+        timePitch.rate = max(0.5, min(2.0, prosody.rate * Self.playbackRate))
 
         let finishedSignal = PlayerFinishDelegate()
         self.playbackDelegate = finishedSignal

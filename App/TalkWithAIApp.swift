@@ -1124,7 +1124,7 @@ final class AudioProbe: ObservableObject {
                 return
             }
         }
-        guard buffer.count < 262_144 else {
+        guard buffer.count < 8_388_608 else {
             connection.cancel()
             return
         }
@@ -1223,6 +1223,16 @@ final class AudioProbe: ObservableObject {
                 await handleHTTPChat(body: request.body, on: connection)
             }
 
+        case ("POST", "/api/irodori/reference"):
+            Task {
+                await handleHTTPIrodoriReference(body: request.body, on: connection)
+            }
+
+        case ("POST", "/api/tts_bench"):
+            Task {
+                await handleHTTPTTSBench(body: request.body, on: connection)
+            }
+
         default:
             sendHTTPAndClose(
                 LocalHTTPBridge.makeResponse(
@@ -1276,6 +1286,132 @@ final class AudioProbe: ObservableObject {
             await syncLoadedLLMState()
             broadcastDialogueEvent(transcript: text, reply: llmResult.reply, outcome: llmResult.outcome)
             let responseBody = Data((latestDialogueEvent?.jsonLine() ?? "{}").utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: responseBody),
+                on: connection
+            )
+        } catch {
+            let errObj = ["error": error.localizedDescription]
+            let errData = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"error\":\"failed\"}".utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    status: "500 Internal Server Error",
+                    contentType: "application/json; charset=utf-8",
+                    body: errData
+                ),
+                on: connection
+            )
+        }
+    }
+
+    private func handleHTTPIrodoriReference(body: Data, on connection: NWConnection) async {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let wavBase64 = json["wav_base64"] as? String,
+              let wavData = Data(base64Encoded: wavBase64), !wavData.isEmpty else {
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    status: "400 Bad Request",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"error\":\"wav_base64 is required\"}".utf8)
+                ),
+                on: connection
+            )
+            return
+        }
+        let name = (json["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = (name?.isEmpty == false) ? name! : "API参照音声"
+        do {
+            let item = try await speechModels.importIrodoriReferenceData(wavData, displayName: displayName)
+            let payload: [String: Any] = [
+                "id": item.id.uuidString,
+                "name": item.name,
+                "file_name": item.fileName,
+                "duration_seconds": item.durationSeconds,
+            ]
+            let responseBody = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: responseBody),
+                on: connection
+            )
+        } catch {
+            let errObj = ["error": error.localizedDescription]
+            let errData = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"error\":\"failed\"}".utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    status: "500 Internal Server Error",
+                    contentType: "application/json; charset=utf-8",
+                    body: errData
+                ),
+                on: connection
+            )
+        }
+    }
+
+    private func handleHTTPTTSBench(body: Data, on connection: NWConnection) async {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let text = (json["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    status: "400 Bad Request",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"error\":\"text is required\"}".utf8)
+                ),
+                on: connection
+            )
+            return
+        }
+        guard !isStandaloneBusy else {
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(
+                    status: "409 Conflict",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"error\":\"iPhone is busy\"}".utf8)
+                ),
+                on: connection
+            )
+            return
+        }
+        isStandaloneBusy = true
+        defer { isStandaloneBusy = false }
+
+        if let useRef = json["use_reference"] as? Bool {
+            UserDefaults.standard.set(useRef, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+        }
+        if let fastDec = json["fast_decoder"] as? Bool {
+            UserDefaults.standard.set(fastDec, forKey: IrodoriCoreMLEngine.useFastDecoderKey)
+        }
+        if let compact = json["compact_memory"] as? Bool {
+            UserDefaults.standard.set(compact, forKey: IrodoriCoreMLEngine.compactMemoryKey)
+        }
+        let playAudio = (json["play"] as? Bool) ?? false
+        let returnWAV = (json["return_wav"] as? Bool) ?? false
+
+        do {
+            let started = ProcessInfo.processInfo.systemUptime
+            let wave: Data
+            if let generated = try await speechModels.synthesize(text, emotion: .neutral) {
+                wave = generated
+            } else {
+                wave = try await speech.synthesize(text, emotion: .neutral)
+            }
+            let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+            if playAudio {
+                try await standaloneAudio.play(wave, emotion: .neutral)
+            }
+            var payload: [String: Any] = [
+                "engine": speechModels.activeTTSDisplayName,
+                "elapsed_ms": elapsedMs,
+                "wav_bytes": wave.count,
+                "playback_rate": Double(StandaloneAudio.playbackRate),
+            ]
+            if let detail = speechModels.lastCoreMLMetricsDetail {
+                payload["metrics"] = detail.toDictionary()
+            }
+            if returnWAV {
+                payload["wav_base64"] = wave.base64EncodedString()
+            }
+            let responseBody = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
             sendHTTPAndClose(
                 LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: responseBody),
                 on: connection

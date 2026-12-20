@@ -4,15 +4,51 @@ import IrodoriTTSV5
 
 struct IrodoriCoreMLMetricsSummary: Sendable, Equatable {
     let synthesisMS: Double
+    let loadMS: Double
+    let ditMS: Double
+    let decoderMS: Double
+    let textMS: Double
+    let styleMS: Double
+    let referenceMS: Double
+    let durationMS: Double
     let rtf: Double
     let audioSeconds: Double
     let sampleRate: Int
     let usedFastDecoder: Bool
+    let ditComputeUnits: String?
 
     var formatted: String {
         let khz = sampleRate / 1000
         let decLabel = usedFastDecoder ? "Fast \(khz)kHz" : "標準 \(khz)kHz"
         return String(format: "%.0f ms (RTF %.3f · %.2fs · %@)", synthesisMS, rtf, audioSeconds, decLabel)
+    }
+
+    var breakdownFormatted: String {
+        String(
+            format: "DiT %.0fms / Dec %.0fms / Txt %.0fms / Ref %.0fms / Sty %.0fms / Load %.0fms",
+            ditMS, decoderMS, textMS, referenceMS, styleMS, loadMS
+        )
+    }
+
+    func toDictionary() -> [String: Any] {
+        var dict: [String: Any] = [
+            "synthesis_ms": synthesisMS,
+            "load_ms": loadMS,
+            "dit_ms": ditMS,
+            "decoder_ms": decoderMS,
+            "text_ms": textMS,
+            "style_ms": styleMS,
+            "reference_ms": referenceMS,
+            "duration_ms": durationMS,
+            "rtf": rtf,
+            "audio_seconds": audioSeconds,
+            "sample_rate": sampleRate,
+            "used_fast_decoder": usedFastDecoder,
+        ]
+        if let ditComputeUnits {
+            dict["dit_compute_units"] = ditComputeUnits
+        }
+        return dict
     }
 }
 
@@ -22,6 +58,7 @@ actor IrodoriCoreMLEngine {
     static let rootDirectory = URL.applicationSupportDirectory.appending(path: "IrodoriCoreML")
     static let activeModelKindKey = "irodori.coreml.activeKind"
     static let useFastDecoderKey = "irodori.coreml.useFastDecoder"
+    static let compactMemoryKey = "irodori.coreml.compactMemory"
     static let autoLockedWavURL = rootDirectory.appending(path: "auto_locked_coreml_voice.wav")
     static let autoLockedSignatureKey = "irodori.coreml.autoLockedSignature"
 
@@ -29,11 +66,21 @@ actor IrodoriCoreMLEngine {
 
     private var engine: IrodoriV5Engine?
     private var loadedKind: IrodoriV5ModelKind?
+    private var loadedCompactMemory: Bool?
     private var preloadedDecoder: IrodoriV5Decoder?
     private var lastMetrics: IrodoriCoreMLMetricsSummary?
 
     init() {
         self.store = IrodoriV5ModelStore(directory: Self.rootDirectory)
+    }
+
+    static var preferredCompactMemory: Bool {
+        if UserDefaults.standard.object(forKey: compactMemoryKey) == nil {
+            // Devices with >= 7 GiB RAM (iPhone 15 Pro / 16 / 17 Pro) benefit from keeping both
+            // 32-token and 64-token text encoders + DiT shapes resident for lower RTF.
+            return ProcessInfo.processInfo.physicalMemory < 7_000_000_000
+        }
+        return UserDefaults.standard.bool(forKey: compactMemoryKey)
     }
 
     static var preferredKind: IrodoriV5ModelKind {
@@ -104,6 +151,7 @@ actor IrodoriCoreMLEngine {
         }
         engine = nil
         loadedKind = nil
+        loadedCompactMemory = nil
         preloadedDecoder = nil
     }
 
@@ -114,15 +162,24 @@ actor IrodoriCoreMLEngine {
         let targetDecoder: IrodoriV5Decoder = (useFastDecoder && store.installedDecoder(.fastANE) != nil)
             ? .fastANE
             : .standard
+        let compact = Self.preferredCompactMemory
 
-        if loadedKind == kind, engine != nil, preloadedDecoder == targetDecoder {
+        if loadedKind == kind, engine != nil, preloadedDecoder == targetDecoder, loadedCompactMemory == compact {
             return
         }
 
-        if loadedKind != kind || engine == nil {
+        if loadedKind != kind || engine == nil || loadedCompactMemory != compact {
             await unload()
-            engine = IrodoriV5Engine(modelDirectory: pack.directory, decoderStore: store)
+            let distillation: IrodoriV5Distillation? = (kind == .pdd2)
+                ? IrodoriV5Distillation.standalonePDD2(at: pack.directory, compactMemory: compact)
+                : nil
+            engine = IrodoriV5Engine(
+                modelDirectory: pack.directory,
+                distillation: distillation,
+                decoderStore: store
+            )
             loadedKind = kind
+            loadedCompactMemory = compact
         }
         guard let engine else {
             throw ConversationError.message("Irodori Core ML エンジンを初期化できませんでした")
@@ -174,10 +231,18 @@ actor IrodoriCoreMLEngine {
         let result = try await engine.synthesize(request)
         lastMetrics = IrodoriCoreMLMetricsSummary(
             synthesisMS: result.metrics.synthesisMS,
+            loadMS: result.metrics.loadMS,
+            ditMS: result.metrics.ditMS,
+            decoderMS: result.metrics.decoderMS,
+            textMS: result.metrics.textMS,
+            styleMS: result.metrics.styleMS,
+            referenceMS: result.metrics.referenceMS,
+            durationMS: result.metrics.durationMS,
             rtf: result.metrics.rtf,
             audioSeconds: result.metrics.audioSeconds,
             sampleRate: result.sampleRate,
-            usedFastDecoder: wantFast
+            usedFastDecoder: wantFast,
+            ditComputeUnits: result.metrics.ditComputeUnits
         )
 
         let normalizedSamples = Self.normalizeIfNeeded(samples: result.samples, sampleRate: result.sampleRate)
@@ -214,9 +279,11 @@ actor IrodoriCoreMLEngine {
     }
 
     private static func activeReferenceURL(for config: IrodoriSynthesisConfig) -> URL? {
-        if config.useReferenceVoice,
-           FileManager.default.fileExists(atPath: IrodoriSpeechEngine.referenceWavURL.path) {
-            return IrodoriSpeechEngine.referenceWavURL
+        if config.useReferenceVoice {
+            let refURL = IrodoriSpeechEngine.currentReferenceWavURL
+            if FileManager.default.fileExists(atPath: refURL.path) {
+                return refURL
+            }
         }
         let signature = voiceSignature(for: config)
         if UserDefaults.standard.string(forKey: autoLockedSignatureKey) == signature,

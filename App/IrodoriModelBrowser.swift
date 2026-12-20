@@ -337,9 +337,11 @@ struct IrodoriRepositoryDetailView: View {
 @MainActor
 private final class IrodoriReferenceVoiceIO: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var isRecording = false
-    @Published var isPlaying = false
+    @Published var playingURL: URL?
     @Published var elapsedSeconds: TimeInterval = 0
     @Published var errorMessage: String?
+
+    var isPlaying: Bool { playingURL != nil }
 
     static let maxDuration: TimeInterval = 15.0
 
@@ -416,14 +418,15 @@ private final class IrodoriReferenceVoiceIO: NSObject, ObservableObject, AVAudio
         }
     }
 
-    func togglePlayback() {
-        if isPlaying {
+    func togglePlayback(url: URL? = nil) {
+        let targetURL = url ?? IrodoriSpeechEngine.currentReferenceWavURL
+        if playingURL == targetURL {
             stopPlayback()
             return
         }
+        stopPlayback()
         errorMessage = nil
-        let refURL = IrodoriSpeechEngine.referenceWavURL
-        guard FileManager.default.fileExists(atPath: refURL.path) else {
+        guard FileManager.default.fileExists(atPath: targetURL.path) else {
             errorMessage = "試聴できる参照音声 WAV が見つかりません。"
             return
         }
@@ -431,11 +434,11 @@ private final class IrodoriReferenceVoiceIO: NSObject, ObservableObject, AVAudio
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
-            let newPlayer = try AVAudioPlayer(contentsOf: refURL)
+            let newPlayer = try AVAudioPlayer(contentsOf: targetURL)
             newPlayer.delegate = self
             newPlayer.play()
             player = newPlayer
-            isPlaying = true
+            playingURL = targetURL
         } catch {
             errorMessage = "参照音声を再生できませんでした: \(error.localizedDescription)"
             stopPlayback()
@@ -445,12 +448,12 @@ private final class IrodoriReferenceVoiceIO: NSObject, ObservableObject, AVAudio
     func stopPlayback() {
         player?.stop()
         player = nil
-        isPlaying = false
+        playingURL = nil
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
-            self?.isPlaying = false
+            self?.playingURL = nil
             self?.player = nil
         }
     }
@@ -474,6 +477,8 @@ struct IrodoriTTSSettingsView: View {
     private var steps = IrodoriSynthesisConfig.defaultSteps
     @AppStorage(IrodoriSynthesisConfig.useReferenceVoiceKey)
     private var useReferenceVoice = false
+    @AppStorage(StandaloneAudio.playbackRateKey)
+    private var playbackRate = StandaloneAudio.defaultPlaybackRate
 
     private var stepsBadgeText: String {
         if steps == 0 { return "モデル標準（v5: 40 / PDD: 2〜4 / MF: 4〜8）" }
@@ -493,11 +498,8 @@ struct IrodoriTTSSettingsView: View {
                     Button {
                         onImportReferenceVoice()
                     } label: {
-                        Label(
-                            speechModels.hasIrodoriReferenceVoice ? "ファイル変更" : "ファイル登録（WAV/M4A/MP4）",
-                            systemImage: "waveform.badge.plus"
-                        )
-                        .font(.caption.weight(.medium))
+                        Label("ファイル追加（WAV/M4A/MP4）", systemImage: "waveform.badge.plus")
+                            .font(.caption.weight(.medium))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -533,29 +535,68 @@ struct IrodoriTTSSettingsView: View {
                     .disabled(speechModels.isPreparing || (speechModels.installedIrodoriModels.isEmpty && speechModels.installedCoreMLModels.isEmpty))
                 }
 
-                if speechModels.hasIrodoriReferenceVoice {
-                    HStack(spacing: 8) {
-                        Button {
-                            refIO.togglePlayback()
-                        } label: {
-                            Label(refIO.isPlaying ? "停止" : "登録音声を試聴", systemImage: refIO.isPlaying ? "stop.fill" : "play.fill")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(speechModels.isPreparing || refIO.isRecording || !FileManager.default.fileExists(atPath: IrodoriSpeechEngine.referenceWavURL.path))
+                if !speechModels.irodoriReferenceItems.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("保存済みの参照音声（\(speechModels.irodoriReferenceItems.count)件）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
 
-                        Button(role: .destructive) {
-                            refIO.stopPlayback()
-                            Task { await speechModels.clearIrodoriReferenceVoice() }
-                        } label: {
-                            Label("削除", systemImage: "trash")
-                                .font(.caption)
+                        ForEach(speechModels.irodoriReferenceItems) { item in
+                            let isActive = (speechModels.activeIrodoriReferenceID == item.id)
+                            let itemURL = IrodoriSpeechEngine.url(for: item)
+                            let isItemPlaying = (refIO.playingURL == itemURL)
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task { await speechModels.selectIrodoriReference(item) }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(item.name)
+                                                .font(.caption.weight(isActive ? .semibold : .regular))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text("\(item.sourceKind.label) · \(String(format: "%.1fs", item.durationSeconds))")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(speechModels.isPreparing || refIO.isRecording)
+
+                                Button {
+                                    refIO.togglePlayback(url: itemURL)
+                                } label: {
+                                    Image(systemName: isItemPlaying ? "stop.fill" : "play.fill")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(speechModels.isPreparing || refIO.isRecording)
+
+                                Button(role: .destructive) {
+                                    if isItemPlaying { refIO.stopPlayback() }
+                                    Task { await speechModels.deleteIrodoriReference(item) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(speechModels.isPreparing || refIO.isRecording)
+                            }
+                            .padding(.vertical, 3)
+                            .padding(.horizontal, 6)
+                            .background(
+                                isActive ? Color.accentColor.opacity(0.08) : Color(.tertiarySystemFill).opacity(0.45),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(speechModels.isPreparing || refIO.isRecording)
                     }
+                    .padding(.top, 2)
                 }
 
                 if refIO.isRecording {
@@ -655,6 +696,31 @@ struct IrodoriTTSSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("再生速度")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Text(String(format: "%.2fx", playbackRate))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                    if abs(playbackRate - StandaloneAudio.defaultPlaybackRate) > 0.01 {
+                        Button("1.0x") {
+                            playbackRate = StandaloneAudio.defaultPlaybackRate
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+                Slider(
+                    value: $playbackRate,
+                    in: StandaloneAudio.minPlaybackRate...StandaloneAudio.maxPlaybackRate,
+                    step: 0.05
+                )
+                Text("音程（ピッチ）を維持したまま読み上げの再生速度を調整します。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
             if speechModels.synthesisEngine == .irodoriCoreML {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle(
@@ -667,9 +733,27 @@ struct IrodoriTTSSettingsView: View {
                     .font(.subheadline)
                     .disabled(speechModels.isPreparing || !speechModels.isCoreMLFastDecoderInstalled)
 
+                    Toggle(
+                        "高速常駐モード（省メモリ OFF・RTF最適化）",
+                        isOn: Binding(
+                            get: { !speechModels.coreMLCompactMemory },
+                            set: { speechModels.setCoreMLCompactMemory(!$0) }
+                        )
+                    )
+                    .font(.subheadline)
+                    .disabled(speechModels.isPreparing)
+
                     if !speechModels.isCoreMLFastDecoderInstalled {
                         Text("モデル管理セクションから Fast Decoder（約 38 MB）を取得すると、合成時間 60〜100ms 級・省メモリ（約 440 MiB）で動作します。")
                             .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let detail = speechModels.lastCoreMLMetricsDetail {
+                        Text("直近の実測: \(detail.formatted)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.green)
+                        Text(detail.breakdownFormatted)
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     } else if let metrics = speechModels.lastCoreMLMetricsSummary {
                         Text("直近の実測: \(metrics)")

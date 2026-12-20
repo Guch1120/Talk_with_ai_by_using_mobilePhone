@@ -4,6 +4,27 @@ import Darwin
 import Foundation
 import IrodoriSpeechCpp
 
+struct IrodoriReferenceItem: Identifiable, Codable, Sendable, Equatable {
+    enum SourceKind: String, Codable, Sendable {
+        case recorded
+        case imported
+
+        var label: String {
+            switch self {
+            case .recorded: return "録音"
+            case .imported: return "ファイル"
+            }
+        }
+    }
+
+    let id: UUID
+    var name: String
+    let fileName: String
+    let sourceKind: SourceKind
+    let durationSeconds: Double
+    let createdAt: Date
+}
+
 struct InstalledIrodoriModel: Identifiable, Sendable, Equatable {
     let url: URL
     let size: Int64
@@ -109,6 +130,9 @@ actor IrodoriSpeechEngine {
     static let activeModelKey = "irodori.activeGGUF"
     static let referenceVoiceURL = directory.appending(path: "custom_irodori.voice.gguf")
     static let referenceWavURL = directory.appending(path: "custom_irodori_ref.wav")
+    static let referenceWavNameKey = "irodori.referenceWavName"
+    static let referenceLibraryURL = directory.appending(path: "reference_library.json")
+    static let activeReferenceIDKey = "irodori.activeReferenceID"
     static let autoLockedWavURL = directory.appending(path: "auto_locked_voice.wav")
     static let autoLockedSignatureKey = "irodori.autoLockedSignature"
 
@@ -117,10 +141,87 @@ actor IrodoriSpeechEngine {
     private var sampleRate: Int = 48_000
     private var supportedOptions: Set<UInt32> = []
     private var supportsVoiceRecordings = false
-    private var loadedCustomVoice = false
+    private var customVoiceName: String?
     private var lockedVoiceName: String?
     private var lockedVoiceSignature: String?
     private var nextVoiceSequence = 1
+
+    static func referenceItems() -> [IrodoriReferenceItem] {
+        var items: [IrodoriReferenceItem] = []
+        if let data = try? Data(contentsOf: referenceLibraryURL),
+           let decoded = try? JSONDecoder().decode([IrodoriReferenceItem].self, from: data) {
+            items = decoded.filter { FileManager.default.fileExists(atPath: directory.appending(path: $0.fileName).path) }
+        }
+        // Migrate legacy single reference WAV into library automatically.
+        if items.isEmpty {
+            let legacy = legacyReferenceWavURL
+            if FileManager.default.fileExists(atPath: legacy.path) {
+                let dur = wavDurationSeconds(at: legacy)
+                let migrated = IrodoriReferenceItem(
+                    id: UUID(),
+                    name: "登録済み参照音声",
+                    fileName: legacy.lastPathComponent,
+                    sourceKind: .imported,
+                    durationSeconds: dur,
+                    createdAt: Date()
+                )
+                items = [migrated]
+                saveReferenceItems(items)
+                UserDefaults.standard.set(migrated.id.uuidString, forKey: activeReferenceIDKey)
+            }
+        }
+        return items.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    static func saveReferenceItems(_ items: [IrodoriReferenceItem]) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: referenceLibraryURL, options: .atomic)
+        }
+    }
+
+    static var activeReferenceID: UUID? {
+        let items = referenceItems()
+        if let raw = UserDefaults.standard.string(forKey: activeReferenceIDKey),
+           let uuid = UUID(uuidString: raw),
+           items.contains(where: { $0.id == uuid }) {
+            return uuid
+        }
+        return items.first?.id
+    }
+
+    static func url(for item: IrodoriReferenceItem) -> URL {
+        directory.appending(path: (item.fileName as NSString).lastPathComponent)
+    }
+
+    private static var legacyReferenceWavURL: URL {
+        if let name = UserDefaults.standard.string(forKey: referenceWavNameKey), !name.isEmpty {
+            let candidate = directory.appending(path: (name as NSString).lastPathComponent)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return referenceWavURL
+    }
+
+    static var currentReferenceWavURL: URL {
+        let items = referenceItems()
+        if let activeID = activeReferenceID,
+           let matched = items.first(where: { $0.id == activeID }) {
+            return url(for: matched)
+        }
+        if let first = items.first {
+            return url(for: first)
+        }
+        return legacyReferenceWavURL
+    }
+
+    private static func wavDurationSeconds(at url: URL) -> Double {
+        if let file = try? AVAudioFile(forReading: url), file.processingFormat.sampleRate > 0 {
+            return Double(file.length) / file.processingFormat.sampleRate
+        }
+        return 0
+    }
 
     static var activeModelURL: URL? {
         guard let name = UserDefaults.standard.string(forKey: activeModelKey), !name.isEmpty else {
@@ -135,7 +236,7 @@ actor IrodoriSpeechEngine {
 
     static var hasReferenceVoice: Bool {
         FileManager.default.fileExists(atPath: referenceVoiceURL.path)
-            || FileManager.default.fileExists(atPath: referenceWavURL.path)
+            || FileManager.default.fileExists(atPath: currentReferenceWavURL.path)
     }
 
     static func registeredModels() -> [InstalledIrodoriModel] {
@@ -207,7 +308,7 @@ actor IrodoriSpeechEngine {
         loadedModelID = nil
         supportedOptions.removeAll()
         supportsVoiceRecordings = false
-        loadedCustomVoice = false
+        customVoiceName = nil
         lockedVoiceName = nil
         lockedVoiceSignature = nil
         nextVoiceSequence = 1
@@ -278,7 +379,7 @@ actor IrodoriSpeechEngine {
         self.sampleRate = detectedRate
         self.supportedOptions = options
         self.supportsVoiceRecordings = canUseWavVoices
-        self.loadedCustomVoice = false
+        self.customVoiceName = nil
         self.lockedVoiceName = nil
         self.lockedVoiceSignature = nil
         self.nextVoiceSequence = 1
@@ -337,22 +438,29 @@ actor IrodoriSpeechEngine {
     }
 
     private func attachCustomVoiceIfAvailable() {
-        guard let model, !loadedCustomVoice else { return }
+        guard let model, customVoiceName == nil else { return }
         if FileManager.default.fileExists(atPath: Self.referenceVoiceURL.path) {
-            let status = "custom".withCString { namePtr in
+            let name = "custom_\(nextVoiceSequence)"
+            let status = name.withCString { namePtr in
                 Self.referenceVoiceURL.path.withCString { pathPtr in
                     speech_voice_add(model, namePtr, pathPtr)
                 }
             }
             if status == IRODORI_SPEECH_OK {
-                loadedCustomVoice = true
+                nextVoiceSequence += 1
+                customVoiceName = name
             }
         }
     }
 
     /// Converts an arbitrary user audio or video file (WAV/M4A/MP3/MP4/MOV) into a 48kHz mono WAV
-    /// stored at `referenceWavURL`. Used directly by Core ML (`IrodoriTTSV5`) and as input to `speech_voice_make`.
-    static func saveReferenceWAV(from sourceURL: URL) async throws {
+    /// stored under a unique filename in the reference library and activates it.
+    @discardableResult
+    static func addReferenceToLibrary(
+        from sourceURL: URL,
+        displayName: String,
+        sourceKind: IrodoriReferenceItem.SourceKind
+    ) async throws -> IrodoriReferenceItem {
         let scoped = sourceURL.startAccessingSecurityScopedResource()
         defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -367,17 +475,32 @@ actor IrodoriSpeechEngine {
             throw ConversationError.message("参照音声が空です")
         }
         let wavData = encodeWAV(samples: samples, sampleRate: 48_000)
-        try wavData.write(to: referenceWavURL, options: .atomic)
+        let id = UUID()
+        let newName = "ref_\(id.uuidString.prefix(8)).wav"
+        let newURL = directory.appending(path: newName)
+        try wavData.write(to: newURL, options: .atomic)
+
+        let duration = Double(samples.count) / 48_000.0
+        let item = IrodoriReferenceItem(
+            id: id,
+            name: displayName,
+            fileName: newName,
+            sourceKind: sourceKind,
+            durationSeconds: duration,
+            createdAt: Date()
+        )
+        var items = referenceItems()
+        items.insert(item, at: 0)
+        saveReferenceItems(items)
+        UserDefaults.standard.set(id.uuidString, forKey: activeReferenceIDKey)
+        UserDefaults.standard.set(newName, forKey: referenceWavNameKey)
+        return item
     }
 
-    /// Converts an arbitrary user audio or video file (WAV/M4A/MP3/MP4/MOV) into a 48kHz mono WAV and builds a
-    /// `speech.cpp` `.voice.gguf` speaker embedding for zero-shot Japanese voice cloning.
-    func registerReferenceVoice(from sourceURL: URL, modelURL: URL) async throws {
-        try await Self.saveReferenceWAV(from: sourceURL)
-
-        // Build `.voice.gguf` via speech_voice_make
+    /// Rebuilds the `speech.cpp` `.voice.gguf` speaker embedding from an already saved 48kHz WAV.
+    func rebuildVoiceEmbedding(from wavURL: URL, modelURL: URL) throws {
         let status = modelURL.path.withCString { mPtr in
-            Self.referenceWavURL.path.withCString { refPtr in
+            wavURL.path.withCString { refPtr in
                 Self.referenceVoiceURL.path.withCString { outPtr in
                     speech_voice_make(mPtr, refPtr, outPtr, nil)
                 }
@@ -387,9 +510,54 @@ actor IrodoriSpeechEngine {
             let reason = speech_last_error().map { String(cString: $0) } ?? "unknown error"
             throw ConversationError.message("参照音声の解析に失敗しました: \(reason)")
         }
-
-        loadedCustomVoice = false
+        customVoiceName = nil
         attachCustomVoiceIfAvailable()
+    }
+
+    /// Converts an arbitrary user audio or video file (WAV/M4A/MP3/MP4/MOV) into a 48kHz mono WAV and builds a
+    /// `speech.cpp` `.voice.gguf` speaker embedding for zero-shot Japanese voice cloning.
+    @discardableResult
+    func registerReferenceVoice(
+        from sourceURL: URL,
+        displayName: String,
+        sourceKind: IrodoriReferenceItem.SourceKind,
+        modelURL: URL?
+    ) async throws -> IrodoriReferenceItem {
+        let item = try await Self.addReferenceToLibrary(from: sourceURL, displayName: displayName, sourceKind: sourceKind)
+        if let modelURL {
+            try rebuildVoiceEmbedding(from: Self.url(for: item), modelURL: modelURL)
+        }
+        UserDefaults.standard.set(true, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+        return item
+    }
+
+    func deleteReferenceItem(_ item: IrodoriReferenceItem, modelURL: URL?) throws {
+        var items = Self.referenceItems()
+        items.removeAll { $0.id == item.id }
+        try? FileManager.default.removeItem(at: Self.url(for: item))
+        Self.saveReferenceItems(items)
+
+        if let next = items.first {
+            UserDefaults.standard.set(next.id.uuidString, forKey: Self.activeReferenceIDKey)
+            UserDefaults.standard.set(next.fileName, forKey: Self.referenceWavNameKey)
+            if let modelURL {
+                try? rebuildVoiceEmbedding(from: Self.url(for: next), modelURL: modelURL)
+            }
+        } else {
+            clearReferenceVoice()
+        }
+    }
+
+    func selectReferenceItem(_ item: IrodoriReferenceItem, modelURL: URL?) throws {
+        let wavURL = Self.url(for: item)
+        guard FileManager.default.fileExists(atPath: wavURL.path) else {
+            throw ConversationError.message("参照音声ファイルが見つかりません")
+        }
+        UserDefaults.standard.set(item.id.uuidString, forKey: Self.activeReferenceIDKey)
+        UserDefaults.standard.set(item.fileName, forKey: Self.referenceWavNameKey)
+        if let modelURL {
+            try rebuildVoiceEmbedding(from: wavURL, modelURL: modelURL)
+        }
         UserDefaults.standard.set(true, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
     }
 
@@ -513,9 +681,15 @@ actor IrodoriSpeechEngine {
     }
 
     func clearReferenceVoice() {
+        for item in Self.referenceItems() {
+            try? FileManager.default.removeItem(at: Self.url(for: item))
+        }
+        try? FileManager.default.removeItem(at: Self.referenceLibraryURL)
         try? FileManager.default.removeItem(at: Self.referenceVoiceURL)
         try? FileManager.default.removeItem(at: Self.referenceWavURL)
-        loadedCustomVoice = false
+        UserDefaults.standard.removeObject(forKey: Self.activeReferenceIDKey)
+        UserDefaults.standard.removeObject(forKey: Self.referenceWavNameKey)
+        customVoiceName = nil
         UserDefaults.standard.set(false, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
     }
 
@@ -551,9 +725,9 @@ actor IrodoriSpeechEngine {
         let signature = Self.voiceSignature(for: config)
         var shouldAutoLockAfterGeneration = false
 
-        if config.useReferenceVoice && loadedCustomVoice {
+        if config.useReferenceVoice, let customVoiceName {
             if supportedOptions.contains(IRODORI_SPEECH_OPT_VOICE.rawValue) {
-                _ = "custom".withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_VOICE, $0) }
+                _ = customVoiceName.withCString { speech_request_set_string(request, IRODORI_SPEECH_OPT_VOICE, $0) }
             }
         } else if supportsVoiceRecordings, lockedVoiceSignature == signature, let voiceName = lockedVoiceName {
             if supportedOptions.contains(IRODORI_SPEECH_OPT_VOICE.rawValue) {
