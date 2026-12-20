@@ -44,9 +44,14 @@ struct ComponentBenchmarkView: View {
 
     // TTS test state
     @AppStorage(SpeechEmotion.prosodyEnabledKey) private var ttsEmotionProsodyEnabled = true
+    @State private var ttsTestMode: TTSBenchmarkPreset.Mode = .single
     @State private var ttsEditorController = DirectionTextEditorController(
         initialText: "こんにちは。今日はとてもいい天気ですね。"
     )
+    @State private var ttsDialogueLines: [TTSBenchmarkPreset.DialogueLine] = [
+        TTSBenchmarkPreset.DialogueLine(speakerName: "エウルア", text: "準備はいいかしら？"),
+        TTSBenchmarkPreset.DialogueLine(speakerName: "フリーナ", text: "ふふん、ボクに任せて！"),
+    ]
     @State private var isRunningTTS = false
     @State private var ttsSpokenText = ""
     @State private var ttsElapsedMs: Double?
@@ -618,76 +623,156 @@ struct ComponentBenchmarkView: View {
         }
 
         Section("TTS単体テスト（ASR・LLMは動かさない）") {
-            DirectionTextEditor(controller: ttsEditorController)
-                .frame(height: 112)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color(.separator).opacity(0.45), lineWidth: 0.75)
-                )
+            Picker("入力モード", selection: $ttsTestMode) {
+                ForEach(TTSBenchmarkPreset.Mode.allCases) { m in
+                    Text(m.label).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
 
-            if speechModels.synthesisEngine == .irodoriCoreML || speechModels.synthesisEngine == .irodoriV5 {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("演技ディレクション（Irodori v5 タグ）")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text("選択範囲 / カーソル文に適用")
+            if ttsTestMode == .single {
+                DirectionTextEditor(controller: ttsEditorController)
+                    .frame(height: 112)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color(.separator).opacity(0.45), lineWidth: 0.75)
+                    )
+
+                if speechModels.synthesisEngine == .irodoriCoreML || speechModels.synthesisEngine == .irodoriV5 {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("演技ディレクション（Irodori v5 タグ）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("選択範囲 / カーソル文に適用")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        HStack(spacing: 8) {
+                            Menu {
+                                ForEach(IrodoriV5Markup.tones, id: \.value) { tone in
+                                    Button(tone.title) {
+                                        ttsEditorController.applyTone(tone.value)
+                                    }
+                                }
+                            } label: {
+                                Label("話し方を選ぶ", systemImage: "theatermasks")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Menu {
+                                ForEach(IrodoriV5Markup.events, id: \.value) { event in
+                                    Button(event.title) {
+                                        ttsEditorController.insertEvent(event.value)
+                                    }
+                                }
+                            } label: {
+                                Label("息・笑い・間", systemImage: "wind")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button(role: .destructive) {
+                                ttsEditorController.clearTags()
+                            } label: {
+                                Label("クリア", systemImage: "xmark.circle")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                irodoriScopeChip("ささやき", scope: .whisper)
+                                irodoriScopeChip("優しく", scope: .soft)
+                                irodoriScopeChip("ゆっくり", scope: .slow)
+                                irodoriScopeChip("早口", scope: .fast)
+                                irodoriScopeChip("力強く", scope: .forceful)
+                                irodoriScopeChip("強調", scope: .emphasis)
+                            }
+                        }
+
+                        Text("音質重視で強い演技タグを使う場合は、Fast Decoder を OFF（標準 48 kHz）または Small MF を試すと自然になります。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+                    .padding(.vertical, 2)
+                }
+            } else {
+                let speakers = Array(NSOrderedSet(array: speechModels.irodoriReferenceItems.map(\.name))) as? [String] ?? []
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach($ttsDialogueLines) { $line in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Picker("話者", selection: $line.speakerName) {
+                                    Text("現在の選択話者").tag("")
+                                    ForEach(speakers, id: \.self) { sp in
+                                        Text(sp).tag(sp)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                Spacer()
+                                if ttsDialogueLines.count > 1 {
+                                    Button(role: .destructive) {
+                                        let id = line.id
+                                        ttsDialogueLines.removeAll { $0.id == id }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                            TextField("セリフを入力（演技タグ可）", text: $line.text, axis: .vertical)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.subheadline)
+                                .lineLimit(1...4)
+                        }
+                        .padding(.vertical, 2)
+                    }
 
                     HStack(spacing: 8) {
-                        Menu {
-                            ForEach(IrodoriV5Markup.tones, id: \.value) { tone in
-                                Button(tone.title) {
-                                    ttsEditorController.applyTone(tone.value)
-                                }
-                            }
+                        Button {
+                            let nextSpeaker = speakers.isEmpty
+                                ? ""
+                                : speakers[ttsDialogueLines.count % speakers.count]
+                            ttsDialogueLines.append(
+                                TTSBenchmarkPreset.DialogueLine(speakerName: nextSpeaker, text: "")
+                            )
                         } label: {
-                            Label("話し方を選ぶ", systemImage: "theatermasks")
-                                .font(.caption)
+                            Label("セリフを追加", systemImage: "plus.circle")
+                                .font(.caption.weight(.medium))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
-                        Menu {
-                            ForEach(IrodoriV5Markup.events, id: \.value) { event in
-                                Button(event.title) {
-                                    ttsEditorController.insertEvent(event.value)
-                                }
-                            }
-                        } label: {
-                            Label("息・笑い・間", systemImage: "wind")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        Spacer()
 
-                        Button(role: .destructive) {
-                            ttsEditorController.clearTags()
+                        Button {
+                            editingTTSPreset = TTSBenchmarkPreset(
+                                name: "カスタム掛け合い",
+                                modelKind: speechModels.activeCoreMLModel.rawValue,
+                                useFastDecoder: speechModels.useCoreMLFastDecoder,
+                                useReferenceVoice: true,
+                                mode: .dialogue,
+                                singleSpeakerName: "",
+                                singleText: "",
+                                dialogueLines: ttsDialogueLines
+                            )
                         } label: {
-                            Label("クリア", systemImage: "xmark.circle")
+                            Label("プリセットに保存", systemImage: "square.and.arrow.down")
                                 .font(.caption)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            irodoriScopeChip("ささやき", scope: .whisper)
-                            irodoriScopeChip("優しく", scope: .soft)
-                            irodoriScopeChip("ゆっくり", scope: .slow)
-                            irodoriScopeChip("早口", scope: .fast)
-                            irodoriScopeChip("力強く", scope: .forceful)
-                            irodoriScopeChip("強調", scope: .emphasis)
-                        }
-                    }
-
-                    Text("音質重視で強い演技タグを使う場合は、Fast Decoder を OFF（標準 48 kHz）または Small MF を試すと自然になります。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 2)
             }
@@ -919,19 +1004,26 @@ struct ComponentBenchmarkView: View {
 
     private func runTTSTest() async {
         ttsEditorController.dismissKeyboard()
-        let text = ttsEditorController.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
-            ttsError = "読み上げるテキストを入力してください"
-            return
-        }
         ttsError = nil
         isRunningTTS = true
         defer { isRunningTTS = false }
         do {
-            let result = try await probe.runTTSBenchmark(text: text, playAudio: true)
-            ttsSpokenText = result.spokenText
-            ttsElapsedMs = result.elapsedMs
-            ttsWavBytes = result.wavBytes
+            if ttsTestMode == .dialogue {
+                let result = try await probe.runTTSDialogueBenchmark(lines: ttsDialogueLines, playAudio: true)
+                ttsSpokenText = result.summaryText
+                ttsElapsedMs = result.elapsedMs
+                ttsWavBytes = result.wavBytes
+            } else {
+                let text = ttsEditorController.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else {
+                    ttsError = "読み上げるテキストを入力してください"
+                    return
+                }
+                let result = try await probe.runTTSBenchmark(text: text, playAudio: true)
+                ttsSpokenText = result.spokenText
+                ttsElapsedMs = result.elapsedMs
+                ttsWavBytes = result.wavBytes
+            }
         } catch {
             ttsError = error.localizedDescription
         }

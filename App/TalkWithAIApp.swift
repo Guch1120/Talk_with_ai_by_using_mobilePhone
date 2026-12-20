@@ -1927,6 +1927,45 @@ final class AudioProbe: ObservableObject {
         }
     }
 
+    func runTTSDialogueBenchmark(
+        lines: [TTSBenchmarkPreset.DialogueLine],
+        playAudio: Bool = true
+    ) async throws -> (summaryText: String, wavBytes: Int, elapsedMs: Double) {
+        let validLines = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !validLines.isEmpty else {
+            throw ConversationError.message("掛け合い台本にセリフを入力してください")
+        }
+        let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+        let isIrodori = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
+        let started = ProcessInfo.processInfo.systemUptime
+        var waves: [Data] = []
+        var totalBytes = 0
+        var summaryParts: [String] = []
+
+        for line in validLines {
+            let prepared = SpeechTextPreprocessor.prepareWithEmotion(line.text, language: language, preserveIrodoriMarkup: isIrodori)
+            let target = prepared.spokenText.isEmpty ? line.text : prepared.spokenText
+            let refURL = speechModels.referenceURL(named: line.speakerName)
+            let wave: Data
+            if let generated = try await speechModels.synthesize(target, emotion: prepared.emotion, referenceURLOverride: refURL) {
+                wave = generated
+            } else {
+                wave = try await speech.synthesize(target, emotion: prepared.emotion)
+            }
+            waves.append(wave)
+            totalBytes += wave.count
+            let speakerLabel = line.speakerName.isEmpty ? "現在話者" : line.speakerName
+            summaryParts.append("\(speakerLabel): \(target)")
+        }
+        let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+        if playAudio {
+            for wave in waves {
+                try await standaloneAudio.play(wave, emotion: .neutral)
+            }
+        }
+        return (summaryParts.joined(separator: "\n"), totalBytes, elapsedMs)
+    }
+
     func runTTSBenchmark(text: String, playAudio: Bool = true) async throws -> (spokenText: String, wavBytes: Int, elapsedMs: Double) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
