@@ -1151,9 +1151,10 @@ private struct ConversationTab: View {
                     }
 
                     // Keep waveform bar persistently visible (flat when silent) so the layout never jumps.
+                    // Observes isolated `audioMeters` so 20Hz updates never re-render the chat log.
                     LivePlaybackWaveformView(
-                        level: probe.playbackAudioLevel,
-                        isSpeaking: probe.isPlayingTTSAudio || probe.cascadeFullDuplexState == .aiSpeaking,
+                        meters: probe.audioMeters,
+                        forceSpeaking: probe.cascadeFullDuplexState == .aiSpeaking,
                         tint: probe.isCascadeFullDuplexActive ? .purple : .teal
                     )
 
@@ -1176,24 +1177,10 @@ private struct ConversationTab: View {
 
                     if probe.isCascadeFullDuplexActive {
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule()
-                                            .fill(Color.secondary.opacity(0.18))
-                                        Capsule()
-                                            .fill(fullDuplexIndicatorColor)
-                                            .frame(width: max(4, geo.size.width * CGFloat(probe.cascadeFullDuplexInputLevel)))
-                                            .animation(.linear(duration: 0.06), value: probe.cascadeFullDuplexInputLevel)
-                                    }
-                                }
-                                .frame(height: 8)
-
-                                Text(String(format: "床 %.0fdB", probe.cascadeFullDuplexNoiseFloorDB))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 58, alignment: .trailing)
-                            }
+                            LiveMicLevelBarView(
+                                meters: probe.audioMeters,
+                                tint: fullDuplexIndicatorColor
+                            )
 
                             HStack(spacing: 8) {
                                 StatusBadge(
@@ -1341,20 +1328,44 @@ private struct ConversationTab: View {
             }
 
             if !probe.history.isEmpty || !probe.transcript.isEmpty || !probe.reply.isEmpty {
-                Section("会話ログ") {
-                    ForEach(probe.history) { turn in
-                        VStack(alignment: .leading, spacing: 8) {
-                            chatBubble(role: "あなた", text: turn.user, isUser: true)
-                            chatBubble(role: "AI", text: turn.assistant, isUser: false)
-                        }
-                        .padding(.vertical, 2)
-                    }
+                Section("会話ログ（ウィンドウ内スクロール）") {
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: true) {
+                            LazyVStack(alignment: .leading, spacing: 10) {
+                                ForEach(probe.history) { turn in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        chatBubble(role: "あなた", text: turn.user, isUser: true)
+                                        chatBubble(role: "AI", text: turn.assistant, isUser: false)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
 
-                    if !probe.transcript.isEmpty, probe.history.last?.user != probe.transcript {
-                        chatBubble(role: "あなた", text: probe.transcript, isUser: true)
-                    }
-                    if !probe.reply.isEmpty, probe.history.last?.assistant != probe.reply {
-                        chatBubble(role: "AI", text: probe.reply, isUser: false)
+                                if !probe.transcript.isEmpty, probe.history.last?.user != probe.transcript {
+                                    chatBubble(role: "あなた", text: probe.transcript, isUser: true)
+                                }
+                                if !probe.reply.isEmpty, probe.history.last?.assistant != probe.reply {
+                                    chatBubble(role: "AI", text: probe.reply, isUser: false)
+                                }
+
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("chatLogBottom")
+                            }
+                            .padding(8)
+                        }
+                        .frame(height: 290)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                        .onChange(of: probe.history.count) { _, _ in
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                proxy.scrollTo("chatLogBottom", anchor: .bottom)
+                            }
+                        }
+                        .onChange(of: probe.reply) { _, _ in
+                            proxy.scrollTo("chatLogBottom", anchor: .bottom)
+                        }
+                        .onChange(of: probe.transcript) { _, _ in
+                            proxy.scrollTo("chatLogBottom", anchor: .bottom)
+                        }
                     }
 
                     if let outcome = probe.lastWebSearchOutcome {
@@ -2912,14 +2923,45 @@ private struct MultiSpeakerSlotsView: View {
     }
 }
 
+/// Isolated real-time microphone level meter so 15Hz updates do not re-render ConversationTab.
+private struct LiveMicLevelBarView: View {
+    @ObservedObject var meters: LiveAudioMeterState
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 8) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.18))
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: max(4, geo.size.width * CGFloat(meters.inputLevel)))
+                        .animation(.linear(duration: 0.06), value: meters.inputLevel)
+                }
+            }
+            .frame(height: 8)
+
+            Text(String(format: "床 %.0fdB", meters.noiseFloorDB))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 58, alignment: .trailing)
+        }
+    }
+}
+
 /// Real-time animated waveform bar displayed persistently in the conversation tab
-/// (stays flat during silence so the UI never jumps up and down).
+/// (stays flat during silence so the UI never jumps up and down, and observes isolated `LiveAudioMeterState`).
 private struct LivePlaybackWaveformView: View {
-    let level: Float
-    let isSpeaking: Bool
+    @ObservedObject var meters: LiveAudioMeterState
+    let forceSpeaking: Bool
     let tint: Color
 
     @State private var history: [Float] = Array(repeating: 0.0, count: 24)
+
+    private var isSpeaking: Bool {
+        meters.isPlayingTTSAudio || forceSpeaking
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 3) {
@@ -2938,7 +2980,7 @@ private struct LivePlaybackWaveformView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .background((isSpeaking ? tint.opacity(0.08) : Color.secondary.opacity(0.06)), in: RoundedRectangle(cornerRadius: 8))
-        .onChange(of: level) { _, newValue in
+        .onChange(of: meters.playbackAudioLevel) { _, newValue in
             var next = history
             next.removeFirst()
             next.append(max(0.0, min(1.0, newValue)))

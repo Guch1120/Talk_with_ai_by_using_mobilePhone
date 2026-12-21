@@ -57,6 +57,27 @@ struct TalkWithAIApp: App {
     }
 }
 
+/// Isolated high-frequency (~20 Hz) audio level store so mic/TTS meter animations
+/// never trigger full-screen SwiftUI relayouts of the conversation history.
+@MainActor
+final class LiveAudioMeterState: ObservableObject {
+    @Published var inputLevel: Float = 0
+    @Published var noiseFloorDB: Float = -50
+    @Published var playbackAudioLevel: Float = 0
+    @Published var isPlayingTTSAudio = false
+
+    func resetPlayback() {
+        playbackAudioLevel = 0
+        isPlayingTTSAudio = false
+    }
+
+    func resetAll() {
+        inputLevel = 0
+        playbackAudioLevel = 0
+        isPlayingTTSAudio = false
+    }
+}
+
 @MainActor
 final class AudioProbe: ObservableObject {
     static let usbSkipDeviceTTSKey = "usb.skipDeviceTTS"
@@ -96,10 +117,9 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var isRunning = false
 
     // MARK: - Cascade Full-Duplex (Step 1: VoiceProcessingIO AEC + Barge-In)
+    let audioMeters = LiveAudioMeterState()
     @Published private(set) var isCascadeFullDuplexActive = false
     @Published private(set) var cascadeFullDuplexState: CascadeFullDuplexState = .idle
-    @Published private(set) var cascadeFullDuplexInputLevel: Float = 0
-    @Published private(set) var cascadeFullDuplexNoiseFloorDB: Float = -50
     @Published private(set) var cascadeFullDuplexAECActive = false
     @Published private(set) var cascadeFullDuplexBargeInCount = 0
     @Published private(set) var cascadeFullDuplexASRMode = "未起動"
@@ -138,8 +158,6 @@ final class AudioProbe: ObservableObject {
     private let backchannelEngine = BackchannelEngine()
     private var proactiveTimerTask: Task<Void, Never>?
     private var consecutiveProactiveCount = 0
-    @Published private(set) var playbackAudioLevel: Float = 0
-    @Published private(set) var isPlayingTTSAudio = false
     @Published var cascadeFullDuplexBargeInSensitivity: BargeInSensitivity = BargeInSensitivity.load() {
         didSet {
             UserDefaults.standard.set(cascadeFullDuplexBargeInSensitivity.rawValue, forKey: BargeInSensitivity.userDefaultsKey)
@@ -921,15 +939,14 @@ final class AudioProbe: ObservableObject {
 
         standaloneAudio.onPlaybackLevel = { [weak self] level in
             guard let self else { return }
-            self.playbackAudioLevel = level
-            self.isPlayingTTSAudio = level > 0.015
+            self.audioMeters.playbackAudioLevel = level
+            self.audioMeters.isPlayingTTSAudio = level > 0.015
         }
         try standaloneAudio.beginStreamingPlayback()
         defer {
             speech.stopDirectSpeech()
             standaloneAudio.endStreamingPlayback()
-            playbackAudioLevel = 0
-            isPlayingTTSAudio = false
+            audioMeters.resetPlayback()
         }
 
         let (phraseStream, phraseContinuation) = AsyncStream<String>.makeStream()
@@ -1153,8 +1170,7 @@ final class AudioProbe: ObservableObject {
         speech.cancelLiveRecognition()
         speech.stopDirectSpeech()
         standaloneAudio.endStreamingPlayback()
-        playbackAudioLevel = 0
-        isPlayingTTSAudio = false
+        audioMeters.resetPlayback()
     }
 
     // MARK: - Cascade Full-Duplex (Step 1: Hardware AEC + Continuous Listening + Barge-In)
@@ -1228,13 +1244,13 @@ final class AudioProbe: ObservableObject {
         }
         cascadeFullDuplexEngine.onInputLevel = { [weak self] level, floorDB in
             guard let self, self.isCascadeFullDuplexActive else { return }
-            self.cascadeFullDuplexInputLevel = level
-            self.cascadeFullDuplexNoiseFloorDB = floorDB
+            self.audioMeters.inputLevel = level
+            self.audioMeters.noiseFloorDB = floorDB
         }
         cascadeFullDuplexEngine.onOutputLevel = { [weak self] level in
             guard let self else { return }
-            self.playbackAudioLevel = level
-            self.isPlayingTTSAudio = level > 0.015
+            self.audioMeters.playbackAudioLevel = level
+            self.audioMeters.isPlayingTTSAudio = level > 0.015
         }
         cascadeFullDuplexEngine.onTurnTelemetry = { [weak self] summary in
             guard let self else { return }
@@ -1305,7 +1321,7 @@ final class AudioProbe: ObservableObject {
         cascadeFullDuplexTurnTelemetry = ""
         cascadeFullDuplexLastBackchannel = nil
         cascadeFullDuplexState = .idle
-        cascadeFullDuplexInputLevel = 0
+        audioMeters.resetAll()
         cascadeFullDuplexActiveUserText = nil
         cascadeFullDuplexSpokenSoFar = ""
         isStandaloneBusy = false
@@ -2021,8 +2037,8 @@ final class AudioProbe: ObservableObject {
                 "backchannel_ready_clips": backchannelEngine.cachedClipCount,
                 "last_backchannel": cascadeFullDuplexLastBackchannel ?? "",
                 "proactive_count": cascadeFullDuplexProactiveCount,
-                "input_level": cascadeFullDuplexInputLevel,
-                "noise_floor_db": cascadeFullDuplexNoiseFloorDB,
+                "input_level": audioMeters.inputLevel,
+                "noise_floor_db": audioMeters.noiseFloorDB,
                 "barge_in_count": cascadeFullDuplexBargeInCount,
                 "standalone_status": standaloneStatus,
                 "last_error": cascadeFullDuplexLastError ?? "",
