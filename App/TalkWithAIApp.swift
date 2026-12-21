@@ -104,7 +104,40 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var cascadeFullDuplexBargeInCount = 0
     @Published private(set) var cascadeFullDuplexASRMode = "未起動"
     @Published private(set) var cascadeFullDuplexTurnTelemetry = ""
+    @Published private(set) var cascadeFullDuplexLastBackchannel: String?
+    @Published private(set) var cascadeFullDuplexProactiveCount = 0
     @Published private(set) var cascadeFullDuplexLastError: String?
+    @Published var cascadeFullDuplexBackchannelEnabled: Bool = {
+        UserDefaults.standard.object(forKey: BackchannelEngine.enabledKey) as? Bool ?? true
+    }() {
+        didSet {
+            UserDefaults.standard.set(cascadeFullDuplexBackchannelEnabled, forKey: BackchannelEngine.enabledKey)
+        }
+    }
+    @Published var cascadeFullDuplexProactiveEnabled: Bool = {
+        UserDefaults.standard.object(forKey: "fullDuplex.proactiveEnabled") as? Bool ?? true
+    }() {
+        didSet {
+            UserDefaults.standard.set(cascadeFullDuplexProactiveEnabled, forKey: "fullDuplex.proactiveEnabled")
+            if !cascadeFullDuplexProactiveEnabled {
+                proactiveTimerTask?.cancel()
+                proactiveTimerTask = nil
+            } else if isCascadeFullDuplexActive && cascadeFullDuplexState == .listening {
+                scheduleProactiveCheck()
+            }
+        }
+    }
+    @Published var cascadeFullDuplexProactiveIdleSeconds: Double = {
+        let saved = UserDefaults.standard.double(forKey: "fullDuplex.proactiveIdleSeconds")
+        return saved >= 10 ? saved : 15.0
+    }() {
+        didSet {
+            UserDefaults.standard.set(cascadeFullDuplexProactiveIdleSeconds, forKey: "fullDuplex.proactiveIdleSeconds")
+        }
+    }
+    private let backchannelEngine = BackchannelEngine()
+    private var proactiveTimerTask: Task<Void, Never>?
+    private var consecutiveProactiveCount = 0
     @Published private(set) var playbackAudioLevel: Float = 0
     @Published private(set) var isPlayingTTSAudio = false
     @Published var cascadeFullDuplexBargeInSensitivity: BargeInSensitivity = BargeInSensitivity.load() {
@@ -1141,6 +1174,9 @@ final class AudioProbe: ObservableObject {
         triggerPrefixWarmup()
 
         cascadeFullDuplexBargeInCount = 0
+        cascadeFullDuplexProactiveCount = 0
+        consecutiveProactiveCount = 0
+        cascadeFullDuplexLastBackchannel = nil
         cascadeFullDuplexActiveUserText = nil
         cascadeFullDuplexSpokenSoFar = ""
         cascadeFullDuplexLastError = nil
@@ -1154,11 +1190,22 @@ final class AudioProbe: ObservableObject {
             guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexState == .calibrating else { return }
             self.cascadeFullDuplexState = .listening
             self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+            self.scheduleProactiveCheck()
         }
         cascadeFullDuplexEngine.onUserSpeechStarted = { [weak self] in
             guard let self, self.isCascadeFullDuplexActive else { return }
+            self.proactiveTimerTask?.cancel()
+            self.proactiveTimerTask = nil
+            self.consecutiveProactiveCount = 0
             self.cascadeFullDuplexState = .userSpeaking
             self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+        }
+        cascadeFullDuplexEngine.onBackchannelWindow = { [weak self] in
+            guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexBackchannelEnabled else { return }
+            if let clip = self.backchannelEngine.selectClip(for: self.transcript) {
+                self.cascadeFullDuplexEngine.playBackchannelWAV(clip.wavData)
+                self.cascadeFullDuplexLastBackchannel = clip.text
+            }
         }
         cascadeFullDuplexEngine.onUserUtteranceReady = { [weak self] utterance in
             guard let self, self.isCascadeFullDuplexActive else { return }
@@ -1218,6 +1265,12 @@ final class AudioProbe: ObservableObject {
                 guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexState == .calibrating else { return }
                 self.cascadeFullDuplexState = .listening
                 self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                self.scheduleProactiveCheck()
+            }
+
+            // Pre-synthesize cached backchannel clips in the active speaker's voice (~0.3s total on Irodori Core ML).
+            if cascadeFullDuplexBackchannelEnabled {
+                prewarmBackchannelsForCurrentVoice()
             }
         } catch {
             isCascadeFullDuplexActive = false
@@ -1230,6 +1283,8 @@ final class AudioProbe: ObservableObject {
     }
 
     func stopCascadeFullDuplex() {
+        proactiveTimerTask?.cancel()
+        proactiveTimerTask = nil
         cascadeFullDuplexTurnTask?.cancel()
         cascadeFullDuplexTurnTask = nil
         cascadeFullDuplexEngine.stop()
@@ -1237,6 +1292,7 @@ final class AudioProbe: ObservableObject {
         cascadeFullDuplexAECActive = false
         cascadeFullDuplexASRMode = "停止中"
         cascadeFullDuplexTurnTelemetry = ""
+        cascadeFullDuplexLastBackchannel = nil
         cascadeFullDuplexState = .idle
         cascadeFullDuplexInputLevel = 0
         cascadeFullDuplexActiveUserText = nil
@@ -1251,7 +1307,10 @@ final class AudioProbe: ObservableObject {
     }
 
     private func handleCascadeFullDuplexBargeIn() {
-        // Cancel ongoing LLM / TTS immediately and preserve what the AI had actually spoken so far.
+        // Cancel ongoing LLM / TTS / proactive timer immediately and preserve what the AI had actually spoken so far.
+        proactiveTimerTask?.cancel()
+        proactiveTimerTask = nil
+        consecutiveProactiveCount = 0
         cascadeFullDuplexTurnTask?.cancel()
         cascadeFullDuplexTurnTask = nil
         cascadeFullDuplexEngine.stopPlaybackImmediately()
@@ -1324,6 +1383,7 @@ final class AudioProbe: ObservableObject {
                 self.cascadeFullDuplexState = .listening
                 self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
                 self.triggerPrefixWarmup()
+                self.scheduleProactiveCheck()
             } catch is CancellationError {
                 // Interrupted by barge-in or user stop; state already transitioned cleanly.
             } catch {
@@ -1335,6 +1395,118 @@ final class AudioProbe: ObservableObject {
                 self.standaloneStatus = "エラー: \(msg)"
                 await self.speakLimitOrErrorNoticeIfNeeded(errorMessage: msg, useFullDuplexEngine: true)
                 guard self.isCascadeFullDuplexActive else { return }
+                self.isStandaloneBusy = false
+                self.cascadeFullDuplexEngine.setAIBusy(false)
+                self.cascadeFullDuplexState = .listening
+                self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                self.scheduleProactiveCheck()
+            }
+        }
+    }
+
+    // MARK: - Step 3 (Backchannel Prewarm) & Step 4 (Proactive Scheduler)
+
+    private func prewarmBackchannelsForCurrentVoice() {
+        let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+        let refID = speechModels.activeIrodoriReferenceID?.uuidString ?? "default"
+        let useRef = UserDefaults.standard.bool(forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+        let sig = "\(speechModels.synthesisEngine.rawValue)|\(speechModels.activeCoreMLModel.rawValue)|\(useRef)|\(refID)"
+        backchannelEngine.prewarmIfNeeded(voiceSignature: sig, language: language) { [weak self] text in
+            guard let self else { return Data() }
+            return try await self.synthesizeTurn(text, emotion: .gentle)
+        }
+    }
+
+    private func scheduleProactiveCheck() {
+        proactiveTimerTask?.cancel()
+        proactiveTimerTask = nil
+        guard isCascadeFullDuplexActive,
+              cascadeFullDuplexProactiveEnabled,
+              cascadeFullDuplexState == .listening,
+              consecutiveProactiveCount < 2 else {
+            return
+        }
+        let baseSec = max(10.0, min(60.0, cascadeFullDuplexProactiveIdleSeconds))
+        let delaySec = baseSec * pow(2.0, Double(consecutiveProactiveCount))
+        proactiveTimerTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delaySec))
+            guard !Task.isCancelled,
+                  let self,
+                  self.isCascadeFullDuplexActive,
+                  self.cascadeFullDuplexProactiveEnabled,
+                  self.cascadeFullDuplexState == .listening,
+                  !self.isStandaloneBusy else { return }
+            self.triggerProactiveUtterance(idleSeconds: Int(delaySec))
+        }
+    }
+
+    private func triggerProactiveUtterance(idleSeconds: Int) {
+        cascadeFullDuplexTurnTask?.cancel()
+        cascadeFullDuplexEngine.setAIBusy(true)
+        cascadeFullDuplexActiveUserText = "（\(idleSeconds)秒間の無音）"
+        cascadeFullDuplexSpokenSoFar = ""
+        isStandaloneBusy = true
+        cascadeFullDuplexState = .aiThinking
+        standaloneStatus = "自発発話を検討中（割り込み可）..."
+
+        let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+        let proactivePrompt: String
+        if language == "en" {
+            proactivePrompt = "(It has been quiet for about \(idleSeconds) seconds. Based on the recent conversation and your character, if it feels natural to speak up, say something brief and friendly in 1-2 sentences. If it is better to stay quiet, output only [SILENT].)"
+        } else {
+            proactivePrompt = "（現在、相手と約\(idleSeconds)秒間静かな時間が続いています。直前の会話の流れやあなたのキャラクターを踏まえ、自然に話しかけるのが良さそうなら1〜2文で短く話しかけてください。今はそっとしておくべきなら「[SILENT]」とだけ出力してください。）"
+        }
+
+        cascadeFullDuplexTurnTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let rawReply = try await self.languageModel.reply(
+                    to: proactivePrompt,
+                    system: self.systemPrompt(),
+                    history: self.history
+                )
+                try Task.checkCancellation()
+                let cleaned = SpeechTextPreprocessor.cleanForDisplay(rawReply)
+                if rawReply.uppercased().contains("[SILENT]") || cleaned.isEmpty {
+                    self.cascadeFullDuplexActiveUserText = nil
+                    self.isStandaloneBusy = false
+                    self.cascadeFullDuplexEngine.setAIBusy(false)
+                    self.cascadeFullDuplexState = .listening
+                    self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                    self.consecutiveProactiveCount += 1
+                    self.scheduleProactiveCheck()
+                    return
+                }
+
+                self.reply = cleaned
+                let isIrodoriNative = (self.speechModels.synthesisEngine == .irodoriV5 || self.speechModels.synthesisEngine == .irodoriCoreML)
+                let prepared = SpeechTextPreprocessor.prepareWithEmotion(rawReply, language: language, preserveIrodoriMarkup: isIrodoriNative)
+                let ttsInput = prepared.spokenText.isEmpty ? cleaned : prepared.spokenText
+                let wav = try await self.synthesizeTurn(ttsInput, emotion: prepared.emotion)
+                try Task.checkCancellation()
+
+                self.cascadeFullDuplexState = .aiSpeaking
+                self.standaloneStatus = "AIから自発発話中（話しかけると割り込み）"
+                self.cascadeFullDuplexSpokenSoFar = cleaned
+                try await self.cascadeFullDuplexEngine.playWAVChunk(wav, emotion: isIrodoriNative ? .neutral : prepared.emotion)
+                try Task.checkCancellation()
+
+                self.history = Array((self.history + [ConversationTurn(user: "（\(idleSeconds)秒の無音）", assistant: cleaned)]).suffix(8))
+                self.cascadeFullDuplexProactiveCount += 1
+                self.consecutiveProactiveCount += 1
+                self.cascadeFullDuplexActiveUserText = nil
+                self.cascadeFullDuplexSpokenSoFar = ""
+                self.isStandaloneBusy = false
+                self.cascadeFullDuplexEngine.setAIBusy(false)
+                self.cascadeFullDuplexState = .listening
+                self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                self.scheduleProactiveCheck()
+            } catch is CancellationError {
+                // User started speaking / barge-in: yield immediately.
+            } catch {
+                guard self.isCascadeFullDuplexActive else { return }
+                self.cascadeFullDuplexActiveUserText = nil
+                self.cascadeFullDuplexSpokenSoFar = ""
                 self.isStandaloneBusy = false
                 self.cascadeFullDuplexEngine.setAIBusy(false)
                 self.cascadeFullDuplexState = .listening
@@ -1798,6 +1970,10 @@ final class AudioProbe: ObservableObject {
                 "latest_rms_db": cascadeFullDuplexEngine.debugDiagnostics.rmsDB,
                 "latest_silero_prob": cascadeFullDuplexEngine.debugDiagnostics.sileroProb,
                 "ai_echo_floor_db": cascadeFullDuplexEngine.debugDiagnostics.echoFloorDB,
+                "user_speech_ref_db": cascadeFullDuplexEngine.debugDiagnostics.userSpeechDB,
+                "backchannel_ready_clips": backchannelEngine.cachedClipCount,
+                "last_backchannel": cascadeFullDuplexLastBackchannel ?? "",
+                "proactive_count": cascadeFullDuplexProactiveCount,
                 "input_level": cascadeFullDuplexInputLevel,
                 "noise_floor_db": cascadeFullDuplexNoiseFloorDB,
                 "barge_in_count": cascadeFullDuplexBargeInCount,

@@ -1204,6 +1204,12 @@ private struct ConversationTab: View {
                                     text: probe.cascadeFullDuplexASRMode,
                                     color: .blue
                                 )
+                                if let bc = probe.cascadeFullDuplexLastBackchannel {
+                                    StatusBadge(text: "相槌「\(bc)」", color: .green)
+                                }
+                                if probe.cascadeFullDuplexProactiveCount > 0 {
+                                    StatusBadge(text: "自発 \(probe.cascadeFullDuplexProactiveCount)回", color: .purple)
+                                }
                                 Spacer()
                                 if probe.cascadeFullDuplexState == .userSpeaking {
                                     Button {
@@ -1265,10 +1271,10 @@ private struct ConversationTab: View {
                     }
 
                     // Compact Full-Duplex tuning controls
-                    DisclosureGroup("全二重・割り込み設定") {
+                    DisclosureGroup("全二重・相槌・自発発話設定") {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text("割り込み感度")
+                                Text("割り込み感度（会話声量に自動適応）")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Spacer()
@@ -1278,11 +1284,11 @@ private struct ConversationTab: View {
                                     }
                                 }
                                 .pickerStyle(.segmented)
-                                .frame(width: 180)
+                                .frame(width: 160)
                             }
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
-                                    Text("発話終了の無音時間")
+                                    Text("発話終了の無音時間（フォールバック）")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                     Spacer()
@@ -1291,7 +1297,25 @@ private struct ConversationTab: View {
                                 }
                                 Slider(value: $probe.cascadeFullDuplexSilenceMs, in: 450...1500, step: 50)
                             }
-                            Text("スピーカー再生中でもハードウェアAECでAIの声を打ち消し、話しかけると即座に割り込み停止します。")
+                            Divider()
+                            Toggle("相槌（Backchannel）を自動再生", isOn: $probe.cascadeFullDuplexBackchannelEnabled)
+                                .font(.caption)
+                            Toggle("無音時にAIから自発発話（Proactive）", isOn: $probe.cascadeFullDuplexProactiveEnabled)
+                                .font(.caption)
+                            if probe.cascadeFullDuplexProactiveEnabled {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text("自発発話までの無音時間")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text("\(Int(probe.cascadeFullDuplexProactiveIdleSeconds)) 秒")
+                                            .font(.caption.monospacedDigit().weight(.medium))
+                                    }
+                                    Slider(value: $probe.cascadeFullDuplexProactiveIdleSeconds, in: 10...45, step: 5)
+                                }
+                            }
+                            Text("会話中の声量から割り込み閾値を自動学習し、長い話のポーズでは事前キャッシュしたキャラ声で即座に相槌を打ちます。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }

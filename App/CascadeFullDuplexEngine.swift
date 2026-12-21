@@ -63,32 +63,39 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Continuous speech duration (ms) required to confirm barge-in.
+    /// Continuous speech duration (ms) required to confirm energy-based barge-in.
     var bargeInHoldMs: Double {
         switch self {
-        case .low: return 220.0
-        case .medium: return 150.0
-        case .high: return 100.0
+        case .low: return 150.0
+        case .medium: return 90.0
+        case .high: return 50.0
         }
     }
 
-    /// Silero neural VAD speech probability required to trigger barge-in while AI is speaking.
-    /// Tuned lower than raw speech onset because VoiceProcessingIO AEC ducks/filters mic signal during playback.
+    /// Silero neural VAD speech probability required to trigger immediate barge-in while AI is speaking.
     var bargeInVadThreshold: Float {
         switch self {
-        case .low: return 0.45
-        case .medium: return 0.30
-        case .high: return 0.20
+        case .low: return 0.48
+        case .medium: return 0.34
+        case .high: return 0.22
         }
     }
 
-    /// Extra dB above the live AI-playback echo floor to trigger energy-based barge-in even if
-    /// AEC spectral distortion lowers Silero VAD probability.
+    /// Extra dB above the live AI-playback echo floor to trigger energy-based barge-in.
     var bargeInEchoDeltaDB: Float {
         switch self {
-        case .low: return 12.0
-        case .medium: return 8.0
-        case .high: return 5.0
+        case .low: return 10.0
+        case .medium: return 6.5
+        case .high: return 4.0
+        }
+    }
+
+    /// Interpolation ratio between AI echo floor (0.0) and learned user speaking level (1.0).
+    var bargeInUserLevelRatio: Float {
+        switch self {
+        case .low: return 0.65
+        case .medium: return 0.45
+        case .high: return 0.30
         }
     }
 
@@ -117,6 +124,7 @@ final class CascadeFullDuplexAudioEngine {
     var onCalibrationFinished: (() -> Void)?
     var onUserSpeechStarted: (() -> Void)?
     var onUserUtteranceReady: ((FullDuplexUtterance) -> Void)?
+    var onBackchannelWindow: (() -> Void)?
     var onBargeInDetected: (() -> Void)?
     var onInputLevel: ((Float, Float) -> Void)? // (normalized 0...1, noiseFloorDB)
     var onOutputLevel: ((Float) -> Void)?       // (normalized 0...1 while AI is speaking)
@@ -148,7 +156,7 @@ final class CascadeFullDuplexAudioEngine {
     private(set) var isSmartTurnActive = false
     private(set) var lastSmartTurnSummary = "準備中..."
     var tapCallbackCount: Int { tapProcessor.tapCallbackCountSnapshot }
-    var debugDiagnostics: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float) {
+    var debugDiagnostics: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float) {
         tapProcessor.debugDiagnosticsSnapshot
     }
 
@@ -559,6 +567,31 @@ final class CascadeFullDuplexAudioEngine {
         try Task.checkCancellation()
     }
 
+    /// Plays a short cached backchannel clip softly without interrupting ASR or claiming the turn.
+    func playBackchannelWAV(_ wavData: Data, gain: Float = 0.72) {
+        guard isRunning, let targetFormat = playbackFormat else { return }
+        guard let decoded = Self.decodeWAVToFloat32Buffer(wavData) else { return }
+        let bufferToPlay: AVAudioPCMBuffer
+        if abs(decoded.format.sampleRate - targetFormat.sampleRate) < 1.0 &&
+            decoded.format.channelCount == targetFormat.channelCount {
+            bufferToPlay = decoded
+        } else if let converted = Self.convert(buffer: decoded, to: targetFormat) {
+            bufferToPlay = converted
+        } else {
+            return
+        }
+        let frameCount = Int(bufferToPlay.frameLength)
+        guard frameCount > 0, let ch = bufferToPlay.floatChannelData?[0] else { return }
+        var samples = Array(UnsafeBufferPointer(start: ch, count: frameCount))
+        if gain < 0.99 {
+            for i in 0..<samples.count {
+                samples[i] *= gain
+            }
+        }
+        let signal = DuplexPlaybackSignal()
+        playbackQueueBuffer.enqueue(samples: samples, completion: signal)
+    }
+
     /// Manually commits the current utterance (useful in noisy environments).
     func commitCurrentUtteranceNow() {
         guard isRunning else { return }
@@ -602,6 +635,9 @@ final class CascadeFullDuplexAudioEngine {
                     if let pcm = self.tapProcessor.commitTurnIfStillPaused() {
                         await self.handleDetectedSpeechEnd(capturedPCM16k: pcm)
                     }
+                } else if res.probability < 0.55 && self.tapProcessor.isEligibleForBackchannel {
+                    // User paused mid-thought after speaking >= 1.4s: ideal natural backchannel window!
+                    self.onBackchannelWindow?()
                 }
             } catch {
                 // Fallback gracefully to silence timer.
@@ -876,9 +912,11 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
 
     private var isAIBusy = false
     private var isUserSpeaking = false
-    private var noiseFloorDB: Float = -50.0
-    private var aiEchoFloorDB: Float = -52.0
-    private var latestRMSDB: Float = -60.0
+    private var noiseFloorDB: Float = -55.0
+    private var aiEchoFloorDB: Float = -58.0
+    private var userSpeechRefDB: Float = -44.0
+    private var hasLearnedUserSpeech = false
+    private var latestRMSDB: Float = -65.0
     private var calibrationRemainingMs: Double = 200.0
     private var calibrationSamples = 0
     private var calibrationSumDB: Float = 0
@@ -895,10 +933,16 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         return tapCallbackCount
     }
 
-    var debugDiagnosticsSnapshot: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float) {
+    var isEligibleForBackchannel: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return (latestRMSDB, latestNeuralSpeechProb, aiEchoFloorDB)
+        return isUserSpeaking && !isAIBusy && speechActiveMs >= 1400.0
+    }
+
+    var debugDiagnosticsSnapshot: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (latestRMSDB, latestNeuralSpeechProb, aiEchoFloorDB, userSpeechRefDB)
     }
 
     // Neural VAD (Silero via FluidAudio) & Smart Turn v3.2 state
@@ -957,9 +1001,11 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.onSmartTurnCheck = onSmartTurnCheck
         self.isAIBusy = false
         self.isUserSpeaking = false
-        self.noiseFloorDB = -50.0
-        self.aiEchoFloorDB = -52.0
-        self.latestRMSDB = -60.0
+        self.noiseFloorDB = -55.0
+        self.aiEchoFloorDB = -58.0
+        self.userSpeechRefDB = -44.0
+        self.hasLearnedUserSpeech = false
+        self.latestRMSDB = -65.0
         self.calibrationRemainingMs = 200.0
         self.calibrationSamples = 0
         self.calibrationSumDB = 0
@@ -1167,9 +1213,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             if neuralVADAvailable, let onVADChunk16k {
                 vadAccumulator16k.append(contentsOf: float16kSamples)
                 if vadAccumulator16k.count >= VadManager.chunkSize {
-                    let chunk = Array(vadAccumulator16k.prefix(VadManager.chunkSize))
+                    let rawChunk = Array(vadAccumulator16k.prefix(VadManager.chunkSize))
                     vadAccumulator16k.removeFirst(VadManager.chunkSize)
-                    triggerVADChunk = (onVADChunk16k, chunk)
+                    // Apply gentle auto-gain to Silero input because iOS VoiceProcessingIO often
+                    // outputs quiet -70..-50 dB signals where raw Silero probabilities drop.
+                    let boostedChunk = applySoftGainForVAD(rawChunk)
+                    triggerVADChunk = (onVADChunk16k, boostedChunk)
                 }
             }
         }
@@ -1213,39 +1262,63 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             noiseFloorDB = noiseFloorDB * 0.94 + clamped * 0.06
         }
 
-        let speechThreshold = max(-46.0, noiseFloorDB + 9.0)
+        let speechThreshold = max(-56.0, noiseFloorDB + 8.5)
         let releaseThreshold = speechThreshold - 3.5
 
-        // Track live echo floor while AI is speaking (slow upward/downward EMA) so sudden user speech
-        // above residual speaker echo always triggers barge-in even if AEC spectral shaping drops Silero prob.
-        if isAIBusy {
-            let clampedEcho = max(-68.0, min(-28.0, rmsDB))
-            if rmsDB < aiEchoFloorDB + sensitivity.bargeInEchoDeltaDB {
-                aiEchoFloorDB = aiEchoFloorDB * 0.92 + clampedEcho * 0.08
+        // Learn the user's natural conversational speaking loudness (EMA) while they speak normally,
+        // so barge-in thresholds adapt automatically to any device/mic gain (-70 dB or -30 dB).
+        if isUserSpeaking && !isAIBusy && rmsDB > speechThreshold {
+            if !hasLearnedUserSpeech {
+                userSpeechRefDB = rmsDB
+                hasLearnedUserSpeech = true
+            } else {
+                userSpeechRefDB = userSpeechRefDB * 0.92 + rmsDB * 0.08
             }
         }
 
-        // Prefer Silero neural VAD when available (immune to fluctuating ambient noise),
-        // and combine Silero OR energy-above-echo-floor for reliable barge-in under AEC ducking.
+        // Track live echo floor while AI is speaking (slow EMA) so sudden user speech above residual
+        // speaker echo triggers barge-in naturally without shouting.
+        let dynamicDelta = sensitivity.bargeInEchoDeltaDB
+        if isAIBusy {
+            let clampedEcho = max(-76.0, min(-28.0, rmsDB))
+            if rmsDB < aiEchoFloorDB + dynamicDelta {
+                aiEchoFloorDB = aiEchoFloorDB * 0.90 + clampedEcho * 0.10
+            }
+        }
+
+        // Dynamic barge-in threshold: interpolate between live AI echo floor and learned user voice level.
+        let baseEchoThresh = aiEchoFloorDB + dynamicDelta
+        let learnedInterpThresh: Float = hasLearnedUserSpeech
+            ? (aiEchoFloorDB + max(dynamicDelta, (userSpeechRefDB - aiEchoFloorDB) * sensitivity.bargeInUserLevelRatio))
+            : baseEchoThresh
+        let energyBargeInThreshold = max(-62.0, min(baseEchoThresh + 6.0, learnedInterpThresh))
+        let energyBargeIn = (rmsDB >= energyBargeInThreshold)
+
         let isSpeechDetected: Bool
         let isSilenceDetected: Bool
-        let isBargeInDetected: Bool
-        let energyBargeInThreshold = max(-42.0, aiEchoFloorDB + sensitivity.bargeInEchoDeltaDB)
-        let energyBargeIn = (rmsDB >= energyBargeInThreshold)
+        let neuralBargeIn: Bool
         if neuralVADAvailable {
-            isSpeechDetected = (latestNeuralSpeechProb >= 0.50) && (rmsDB >= -56.0)
-            isSilenceDetected = (latestNeuralSpeechProb < 0.32) || (rmsDB < -58.0)
-            let neuralBargeIn = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold) && (rmsDB >= -56.0)
-            isBargeInDetected = neuralBargeIn || energyBargeIn
+            isSpeechDetected = (latestNeuralSpeechProb >= 0.45) && (rmsDB >= -66.0)
+            isSilenceDetected = (latestNeuralSpeechProb < 0.28) || (rmsDB < -68.0)
+            neuralBargeIn = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold) && (rmsDB >= -64.0)
         } else {
             isSpeechDetected = (rmsDB >= speechThreshold)
             isSilenceDetected = (rmsDB < releaseThreshold)
-            isBargeInDetected = energyBargeIn
+            neuralBargeIn = false
         }
 
         if isAIBusy {
-            // Gate ASR while AI speaks to prevent echo contamination; watch for sustained barge-in.
-            if isBargeInDetected {
+            // Neural VAD already integrates 256ms of audio, so trigger barge-in immediately when it fires;
+            // for energy-only spikes above echo floor, require a brief hold (50-150ms) to reject clicks.
+            if neuralBargeIn {
+                isAIBusy = false
+                isUserSpeaking = true
+                bargeInHoldAccumMs = 0
+                silenceDurationMs = 0
+                speechActiveMs = 0
+                smartTurnTriggeredForPause = false
+                triggerBargeIn = onBargeIn
+            } else if energyBargeIn {
                 bargeInHoldAccumMs += durationMs
                 if bargeInHoldAccumMs >= sensitivity.bargeInHoldMs {
                     isAIBusy = false
@@ -1347,6 +1420,18 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         }
         triggerBargeIn?()
         triggerLevel?(reportedLevel, reportedFloor)
+    }
+
+    private func applySoftGainForVAD(_ samples: [Float]) -> [Float] {
+        guard !samples.isEmpty else { return samples }
+        var sumSq: Float = 0
+        for s in samples { sumSq += s * s }
+        let rms = sqrtf(sumSq / Float(samples.count))
+        // Do not amplify digital silence (< -72 dB); gently boost quiet VoiceProcessingIO speech up to 8x.
+        guard rms > 0.00025 else { return samples }
+        let gain = min(8.0, max(1.0, 0.12 / rms))
+        if gain <= 1.05 { return samples }
+        return samples.map { tanhf($0 * gain) }
     }
 
     private func downsampleTo16kFloat32(from buffer: AVAudioPCMBuffer) -> [Float] {
