@@ -95,10 +95,10 @@ final class CascadeFullDuplexAudioEngine {
     var onUserUtteranceReady: ((FullDuplexUtterance) -> Void)?
     var onBargeInDetected: (() -> Void)?
     var onInputLevel: ((Float, Float) -> Void)? // (normalized 0...1, noiseFloorDB)
+    var onOutputLevel: ((Float) -> Void)?       // (normalized 0...1 while AI is speaking)
 
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
-    private var timePitchNode: AVAudioUnitTimePitch?
     private var playbackFormat: AVAudioFormat?
     private var activePlaybackSignal: DuplexPlaybackSignal?
 
@@ -169,36 +169,74 @@ final class CascadeFullDuplexAudioEngine {
         try? session.setPreferredIOBufferDuration(0.01)
         try session.setActive(true, options: [])
 
-        let audioEngine = AVAudioEngine()
-        let inputNode = audioEngine.inputNode
-
-        // Enable Apple's hardware VoiceProcessingIO (AEC + noise suppression + AGC).
+        // Build and start the audio engine. First try with hardware VoiceProcessingIO (AEC);
+        // if CoreAudio rejects the graph format (-10868 / kAudioUnitErr_FormatNotSupported),
+        // retry automatically without VoiceProcessingIO so Full-Duplex still starts reliably.
+        let built: (engine: AVAudioEngine, player: AVAudioPlayerNode, format: AVAudioFormat, vpActive: Bool)
         do {
-            try inputNode.setVoiceProcessingEnabled(true)
-            inputNode.isVoiceProcessingBypassed = false
-            inputNode.isVoiceProcessingAGCEnabled = true
-            isVoiceProcessingActive = true
+            built = try buildAndStartEngine(enableVoiceProcessing: true, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
         } catch {
-            // Fallback without hardware VP if unavailable (e.g. Simulator).
-            isVoiceProcessingActive = false
+            built = try buildAndStartEngine(enableVoiceProcessing: false, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
         }
 
-        let player = AVAudioPlayerNode()
-        let timePitch = AVAudioUnitTimePitch()
+        engine = built.engine
+        playerNode = built.player
+        playbackFormat = built.format
+        isVoiceProcessingActive = built.vpActive
+        isRunning = true
+
+        if isUsingAppleLiveASR {
+            startFreshRecognitionSession(flushPreRoll: false)
+        }
+    }
+
+    private func buildAndStartEngine(
+        enableVoiceProcessing: Bool,
+        sensitivity: BargeInSensitivity,
+        endOfTurnSilenceMs: Double
+    ) throws -> (engine: AVAudioEngine, player: AVAudioPlayerNode, format: AVAudioFormat, vpActive: Bool) {
+        let audioEngine = AVAudioEngine()
+        let inputNode = audioEngine.inputNode
+        var vpActive = false
+
+        if enableVoiceProcessing {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+                inputNode.isVoiceProcessingBypassed = false
+                inputNode.isVoiceProcessingAGCEnabled = true
+                vpActive = true
+            } catch {
+                vpActive = false
+            }
+        }
+
+        // Query the output/mixer sample rate AFTER VoiceProcessingIO is configured so we never
+        // trigger kAudioUnitErr_FormatNotSupported (-10868). Avoid AVAudioUnitTimePitch in the
+        // VoiceProcessingIO graph, which frequently causes -10868 on iOS.
+        let mixerRate = audioEngine.mainMixerNode.outputFormat(forBus: 0).sampleRate
+        let resolvedRate = (mixerRate >= 16_000 && mixerRate <= 96_000) ? mixerRate : 48_000
         guard let fixedPlaybackFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
-            sampleRate: 48_000,
+            sampleRate: resolvedRate,
             channels: 1,
             interleaved: false
         ) else {
             throw ConversationError.message("再生フォーマットの初期化に失敗しました")
         }
 
+        let player = AVAudioPlayerNode()
         audioEngine.attach(player)
-        audioEngine.attach(timePitch)
-        audioEngine.connect(player, to: timePitch, format: fixedPlaybackFormat)
-        // Use `format: nil` into mainMixerNode so VoiceProcessingIO output bus format negotiates safely.
-        audioEngine.connect(timePitch, to: audioEngine.mainMixerNode, format: nil)
+        audioEngine.connect(player, to: audioEngine.mainMixerNode, format: fixedPlaybackFormat)
+
+        // Tap playerNode directly for real-time AI output waveform bars (does not disturb AEC).
+        let outputMeter = PlaybackLevelTracker { [weak self] level in
+            Task { @MainActor [weak self] in
+                self?.onOutputLevel?(level)
+            }
+        }
+        player.installTap(onBus: 0, bufferSize: 1024, format: fixedPlaybackFormat) { buffer, _ in
+            outputMeter.process(buffer: buffer)
+        }
 
         tapProcessor.configure(
             sensitivity: sensitivity,
@@ -226,23 +264,20 @@ final class CascadeFullDuplexAudioEngine {
         )
 
         let processor = tapProcessor
-        // Passing `format: nil` avoids VoiceProcessingIO hardware format mismatch exceptions on multi-mic iPhones.
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             processor.process(buffer: buffer)
         }
 
         audioEngine.prepare()
-        try audioEngine.start()
-
-        engine = audioEngine
-        playerNode = player
-        timePitchNode = timePitch
-        playbackFormat = fixedPlaybackFormat
-        isRunning = true
-
-        if isUsingAppleLiveASR {
-            startFreshRecognitionSession(flushPreRoll: false)
+        do {
+            try audioEngine.start()
+        } catch {
+            player.removeTap(onBus: 0)
+            inputNode.removeTap(onBus: 0)
+            audioEngine.stop()
+            throw error
         }
+        return (audioEngine, player, fixedPlaybackFormat, vpActive)
     }
 
     func stop() {
@@ -253,16 +288,17 @@ final class CascadeFullDuplexAudioEngine {
         stopPlaybackImmediately()
         cancelRecognitionSession()
 
+        playerNode?.removeTap(onBus: 0)
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
         engine = nil
         playerNode = nil
-        timePitchNode = nil
         playbackFormat = nil
         recognizer = nil
         tapProcessor.reset()
+        onOutputLevel?(0)
 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -273,6 +309,7 @@ final class CascadeFullDuplexAudioEngine {
         playerNode?.reset()
         activePlaybackSignal?.resumeNow()
         activePlaybackSignal = nil
+        onOutputLevel?(0)
     }
 
     /// Plays a WAV chunk through the persistent VoiceProcessingIO engine so hardware AEC
@@ -281,7 +318,6 @@ final class CascadeFullDuplexAudioEngine {
         guard isRunning,
               let engine,
               let player = playerNode,
-              let timePitch = timePitchNode,
               let targetFormat = playbackFormat else {
             throw ConversationError.message("全二重オーディオエンジンが起動していません")
         }
@@ -301,11 +337,6 @@ final class CascadeFullDuplexAudioEngine {
             throw ConversationError.message("再生フォーマットへの変換に失敗しました")
         }
 
-        let effectiveEmotion = SpeechEmotion.isProsodyEnabled ? emotion : .neutral
-        let prosody = effectiveEmotion.neuralProsody
-        timePitch.pitch = prosody.pitchCents
-        timePitch.rate = max(0.5, min(2.0, prosody.rate * StandaloneAudio.playbackRate))
-
         let signal = DuplexPlaybackSignal()
         activePlaybackSignal = signal
 
@@ -320,6 +351,7 @@ final class CascadeFullDuplexAudioEngine {
             if activePlaybackSignal === signal {
                 activePlaybackSignal = nil
             }
+            onOutputLevel?(0)
         }
 
         try await withTaskCancellationHandler {
@@ -940,6 +972,37 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 out.append(UnsafeBufferPointer(start: base, count: outCount))
             }
         }
+    }
+}
+
+private final class PlaybackLevelTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastReport: TimeInterval = 0
+    private let onLevel: @Sendable (Float) -> Void
+
+    init(onLevel: @escaping @Sendable (Float) -> Void) {
+        self.onLevel = onLevel
+    }
+
+    func process(buffer: AVAudioPCMBuffer) {
+        let frameLength = Int(buffer.frameLength)
+        guard frameLength > 0, let ch = buffer.floatChannelData?[0] else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        let shouldReport = (now - lastReport) >= 0.05
+        if shouldReport { lastReport = now }
+        lock.unlock()
+        guard shouldReport else { return }
+
+        var sum: Float = 0
+        for i in 0..<frameLength {
+            let s = ch[i]
+            sum += s * s
+        }
+        let rms = sqrtf(sum / Float(frameLength))
+        let db: Float = rms > 1e-6 ? 20.0 * log10f(rms) : -120.0
+        let normalized = max(0, min(1, (db + 54.0) / 46.0))
+        onLevel(normalized)
     }
 }
 

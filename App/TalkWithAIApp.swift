@@ -103,6 +103,8 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var cascadeFullDuplexBargeInCount = 0
     @Published private(set) var cascadeFullDuplexASRMode = "未起動"
     @Published private(set) var cascadeFullDuplexLastError: String?
+    @Published private(set) var playbackAudioLevel: Float = 0
+    @Published private(set) var isPlayingTTSAudio = false
     @Published var cascadeFullDuplexBargeInSensitivity: BargeInSensitivity = BargeInSensitivity.load() {
         didSet {
             UserDefaults.standard.set(cascadeFullDuplexBargeInSensitivity.rawValue, forKey: BargeInSensitivity.userDefaultsKey)
@@ -880,10 +882,17 @@ final class AudioProbe: ObservableObject {
         let allowFiller = isFillerEnabled
         let thinkingEnabled = LLMGenerationSettings.load().thinkingEnabled
 
+        standaloneAudio.onPlaybackLevel = { [weak self] level in
+            guard let self else { return }
+            self.playbackAudioLevel = level
+            self.isPlayingTTSAudio = level > 0.015
+        }
         try standaloneAudio.beginStreamingPlayback()
         defer {
             speech.stopDirectSpeech()
             standaloneAudio.endStreamingPlayback()
+            playbackAudioLevel = 0
+            isPlayingTTSAudio = false
         }
 
         let (phraseStream, phraseContinuation) = AsyncStream<String>.makeStream()
@@ -1034,6 +1043,7 @@ final class AudioProbe: ObservableObject {
                         continue
                     }
                     let endsSentence = plainText.last.map { sentenceEndings.contains($0) } ?? false
+                    let endsClause = plainText.last.map { $0 == "、" || $0 == "," } ?? false
                     let shouldFlush: Bool
                     if isIrodori {
                         // GGUF speech.cpp: coalesce larger chunks for fixed ~2s diffusion overhead.
@@ -1043,8 +1053,12 @@ final class AudioProbe: ObservableObject {
                             shouldFlush = (endsSentence && plainText.count >= 75) || plainText.count >= 110
                         }
                     } else {
-                        // Core ML (35-60ms): flush promptly once a valid spoken phrase is complete.
-                        shouldFlush = (endsSentence && plainText.count >= 4) || plainText.count >= 24
+                        // Core ML (35-60ms): flush the very first clause quickly to minimize TTFA.
+                        if !emittedFirstIrodoriChunk {
+                            shouldFlush = (endsSentence && plainText.count >= 4) || (endsClause && plainText.count >= 8) || plainText.count >= 18
+                        } else {
+                            shouldFlush = (endsSentence && plainText.count >= 4) || plainText.count >= 24
+                        }
                     }
                     if shouldFlush {
                         let chunk = pendingIrodoriText
@@ -1146,6 +1160,11 @@ final class AudioProbe: ObservableObject {
             guard let self, self.isCascadeFullDuplexActive else { return }
             self.cascadeFullDuplexInputLevel = level
             self.cascadeFullDuplexNoiseFloorDB = floorDB
+        }
+        cascadeFullDuplexEngine.onOutputLevel = { [weak self] level in
+            guard let self else { return }
+            self.playbackAudioLevel = level
+            self.isPlayingTTSAudio = level > 0.015
         }
 
         do {
@@ -1414,6 +1433,7 @@ final class AudioProbe: ObservableObject {
                     continue
                 }
                 let endsSentence = plainText.last.map { sentenceEndings.contains($0) } ?? false
+                let endsClause = plainText.last.map { $0 == "、" || $0 == "," } ?? false
                 let shouldFlush: Bool
                 if isIrodoriGGUF {
                     if !emittedFirstIrodoriChunk {
@@ -1422,7 +1442,11 @@ final class AudioProbe: ObservableObject {
                         shouldFlush = (endsSentence && plainText.count >= 75) || plainText.count >= 110
                     }
                 } else {
-                    shouldFlush = (endsSentence && plainText.count >= 4) || plainText.count >= 24
+                    if !emittedFirstIrodoriChunk {
+                        shouldFlush = (endsSentence && plainText.count >= 4) || (endsClause && plainText.count >= 8) || plainText.count >= 18
+                    } else {
+                        shouldFlush = (endsSentence && plainText.count >= 4) || plainText.count >= 24
+                    }
                 }
                 if shouldFlush {
                     let chunk = pendingIrodoriText

@@ -1116,6 +1116,13 @@ private struct ConversationTab: View {
                         }
                     }
 
+                    if probe.isPlayingTTSAudio || probe.cascadeFullDuplexState == .aiSpeaking {
+                        LivePlaybackWaveformView(
+                            level: probe.playbackAudioLevel,
+                            tint: probe.isCascadeFullDuplexActive ? .purple : .teal
+                        )
+                    }
+
                     // Primary Full-Duplex Hands-Free Button (Step 1: Hardware AEC + Barge-In)
                     Button {
                         Task { await probe.toggleCascadeFullDuplex() }
@@ -2743,4 +2750,38 @@ struct DownloadStatusView: View {
 
 func modelBytes(_ count: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+}
+
+/// Real-time animated waveform bar displayed while AI TTS audio is playing.
+private struct LivePlaybackWaveformView: View {
+    let level: Float
+    let tint: Color
+
+    @State private var history: [Float] = Array(repeating: 0.08, count: 24)
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 3) {
+            ForEach(Array(history.enumerated()), id: \.offset) { idx, val in
+                let centerDistance = abs(Float(idx) - Float(history.count - 1) / 2.0) / (Float(history.count) / 2.0)
+                let envelope = max(0.35, 1.0 - centerDistance * 0.55)
+                let barHeight = max(4.0, CGFloat(val * envelope) * 24.0)
+                Capsule()
+                    .fill(tint.opacity(0.45 + Double(val) * 0.55))
+                    .frame(width: 3, height: barHeight)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 26)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .onChange(of: level) { _, newValue in
+            var next = history
+            next.removeFirst()
+            next.append(max(0.08, min(1.0, newValue)))
+            withAnimation(.linear(duration: 0.05)) {
+                history = next
+            }
+        }
+    }
 }

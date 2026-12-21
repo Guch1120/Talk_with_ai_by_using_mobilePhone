@@ -633,8 +633,17 @@ actor LocalLanguageModel {
         case .success(let hits) where !hits.isEmpty:
             onStatus?("検索結果をもとに応答を生成中...")
             let contextBlock = DuckDuckGoSearchClient.formatContextBlock(query: query, hits: hits)
-            // Keep baseSystem static so KV cache prefix stays warm; place search results alongside the user turn.
-            let enrichedUser = "\(contextBlock)\n\nユーザーの発言:\n\(text)"
+            // Keep baseSystem static so KV cache prefix stays warm.
+            // Place the user's question FIRST so auto-trimming never cuts the user's utterance,
+            // and instruct the model to ground its answer concretely in the search snippets.
+            let enrichedUser = """
+            ユーザーの発言:
+            \(text)
+
+            以下のWeb検索結果を最優先の根拠として、具体的な事実・日付・数値・名称を使って分かりやすく回答してください。検索結果に書かれている内容については「分かりません」「確認できません」とぼかさず答えてください。
+
+            \(contextBlock)
+            """
             let reply = try runtime.generate(
                 system: baseSystem,
                 user: enrichedUser,

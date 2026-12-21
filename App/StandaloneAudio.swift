@@ -13,6 +13,8 @@ final class StandaloneAudio {
         return Float(max(minPlaybackRate, min(maxPlaybackRate, raw)))
     }
 
+    var onPlaybackLevel: ((Float) -> Void)?
+
     private var recorder: AVAudioRecorder?
     private var player: AVAudioPlayer?
     private var playbackDelegate: PlayerFinishDelegate?
@@ -139,6 +141,27 @@ final class StandaloneAudio {
         engine.attach(timePitch)
         engine.connect(node, to: timePitch, format: format)
         engine.connect(timePitch, to: engine.mainMixerNode, format: format)
+        let levelCallback = onPlaybackLevel
+        var lastLevelTime: TimeInterval = 0
+        node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            guard let levelCallback else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastLevelTime >= 0.05 else { return }
+            lastLevelTime = now
+            let frameCount = Int(buffer.frameLength)
+            guard frameCount > 0, let ch = buffer.floatChannelData?[0] else { return }
+            var sum: Float = 0
+            for i in 0..<frameCount {
+                let s = ch[i]
+                sum += s * s
+            }
+            let rms = sqrtf(sum / Float(frameCount))
+            let db: Float = rms > 1e-6 ? 20.0 * log10f(rms) : -120.0
+            let normalized = max(0, min(1, (db + 54.0) / 46.0))
+            Task { @MainActor in
+                levelCallback(normalized)
+            }
+        }
         engine.prepare()
         try engine.start()
 
@@ -274,6 +297,7 @@ final class StandaloneAudio {
     func endStreamingPlayback() {
         player?.stop()
         player = nil
+        playerNode?.removeTap(onBus: 0)
         playerNode?.stop()
         playerNode = nil
         audioEngine?.stop()
@@ -283,6 +307,7 @@ final class StandaloneAudio {
         playbackDelegate?.resumeNow()
         playbackDelegate = nil
         isStreamingSessionActive = false
+        onPlaybackLevel?(0)
         deactivate()
     }
 

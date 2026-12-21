@@ -350,13 +350,16 @@ actor IrodoriCoreMLEngine {
             ditComputeUnits: result.metrics.ditComputeUnits
         )
 
-        let normalizedSamples = Self.normalizeIfNeeded(samples: result.samples, sampleRate: result.sampleRate)
-        let wavData = IrodoriSpeechEngine.encodeWAV(samples: normalizedSamples, sampleRate: result.sampleRate)
+        let cleanedSamples = Self.trimEdgeArtifactsAndFade(
+            samples: Self.normalizeIfNeeded(samples: result.samples, sampleRate: result.sampleRate),
+            sampleRate: result.sampleRate
+        )
+        let wavData = IrodoriSpeechEngine.encodeWAV(samples: cleanedSamples, sampleRate: result.sampleRate)
 
         // Auto-lock the generated voice as a 48kHz reference WAV when >= 0.5s so subsequent phrases
         // and turns maintain consistent speaker identity even without an imported reference file.
-        if shouldAutoLock, normalizedSamples.count >= result.sampleRate / 2 {
-            Self.saveAutoLockedReference(samples: normalizedSamples, sampleRate: result.sampleRate, signature: signature)
+        if shouldAutoLock, cleanedSamples.count >= result.sampleRate / 2 {
+            Self.saveAutoLockedReference(samples: cleanedSamples, sampleRate: result.sampleRate, signature: signature)
         }
 
         return wavData
@@ -422,6 +425,66 @@ actor IrodoriCoreMLEngine {
         guard peak > 1.0 else { return samples }
         let gain = 0.999 / peak
         return samples.map { $0 * gain }
+    }
+
+    /// Trims low-energy leading/trailing diffusion artifacts (breaths, clicks, trailing hum)
+    /// while preserving a natural short margin, and applies smooth fade-in/fade-out ramps.
+    private static func trimEdgeArtifactsAndFade(samples: [Float], sampleRate: Int) -> [Float] {
+        guard sampleRate >= 8_000, samples.count > sampleRate / 10 else { return samples }
+
+        let windowSize = max(1, sampleRate / 100) // 10ms window
+        let windowCount = samples.count / windowSize
+        guard windowCount >= 4 else { return samples }
+
+        var rmsValues = [Float](repeating: 0, count: windowCount)
+        var peakRMS: Float = 0
+        for w in 0..<windowCount {
+            let start = w * windowSize
+            var sumSq: Float = 0
+            for i in start..<(start + windowSize) {
+                let s = samples[i]
+                sumSq += s * s
+            }
+            let rms = sqrtf(sumSq / Float(windowSize))
+            rmsValues[w] = rms
+            if rms > peakRMS { peakRMS = rms }
+        }
+        guard peakRMS > 1e-4 else { return samples }
+
+        // Threshold at -34 dB below peak RMS (~2%) catches leading/trailing noise & faint clicks.
+        let threshold = max(0.004, peakRMS * 0.022)
+        var firstActive = 0
+        while firstActive < windowCount && rmsValues[firstActive] < threshold {
+            firstActive += 1
+        }
+        var lastActive = windowCount - 1
+        while lastActive > firstActive && rmsValues[lastActive] < threshold {
+            lastActive -= 1
+        }
+        guard firstActive < lastActive else { return samples }
+
+        // Keep 15ms lead-in and 30ms tail margin so consonants and natural decay aren't clipped.
+        let leadMargin = (sampleRate * 15) / 1000
+        let tailMargin = (sampleRate * 30) / 1000
+        let startIdx = max(0, firstActive * windowSize - leadMargin)
+        let endIdx = min(samples.count, (lastActive + 1) * windowSize + tailMargin)
+        guard endIdx > startIdx + (sampleRate / 20) else { return samples }
+
+        var trimmed = Array(samples[startIdx..<endIdx])
+        let fadeInSamples = min(trimmed.count / 4, (sampleRate * 8) / 1000)
+        let fadeOutSamples = min(trimmed.count / 3, (sampleRate * 18) / 1000)
+        if fadeInSamples > 1 {
+            for i in 0..<fadeInSamples {
+                trimmed[i] *= Float(i) / Float(fadeInSamples)
+            }
+        }
+        if fadeOutSamples > 1 {
+            let base = trimmed.count - fadeOutSamples
+            for i in 0..<fadeOutSamples {
+                trimmed[base + i] *= Float(fadeOutSamples - i) / Float(fadeOutSamples)
+            }
+        }
+        return trimmed
     }
 
     private static func saveAutoLockedReference(samples: [Float], sampleRate: Int, signature: String) {
