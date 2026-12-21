@@ -365,6 +365,12 @@ actor DuckDuckGoSearchClient {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failed("検索クエリが空です") }
 
+        // Direct live weather lookup via Open-Meteo (zero API keys, JMA-backed structured numbers)
+        // because Japanese weather portals return generic meta descriptions in HTML snippets.
+        if let weatherHit = await OpenMeteoWeatherHelper.fetchWeatherHitIfApplicable(for: trimmed) {
+            return .success([weatherHit])
+        }
+
         let now = Date()
         if let blockedUntil, blockedUntil > now {
             let sec = max(1, Int(ceil(blockedUntil.timeIntervalSince(now))))
@@ -580,5 +586,162 @@ actor DuckDuckGoSearchClient {
             }
         }
         return result
+    }
+}
+
+/// Zero-API-key live weather lookup via Open-Meteo (JMA-backed forecast for Japan)
+/// so weather questions always receive concrete temperatures, conditions, and precipitation probabilities.
+enum OpenMeteoWeatherHelper {
+    private static let weatherKeywords = [
+        "天気", "気温", "降水", "雨", "晴れ", "曇り", "雪", "台風", "予報",
+        "weather", "forecast", "temperature"
+    ]
+
+    private static let japanCities: [(keywords: [String], name: String, lat: Double, lon: Double)] = [
+        (["札幌", "北海道", "sapporo"], "札幌", 43.0618, 141.3545),
+        (["青森"], "青森", 40.8244, 140.7400),
+        (["盛岡", "岩手"], "盛岡", 39.7036, 141.1527),
+        (["仙台", "宮城", "sendai"], "仙台", 38.2682, 140.8694),
+        (["秋田"], "秋田", 39.7186, 140.1024),
+        (["山形"], "山形", 38.2404, 140.3633),
+        (["福島"], "福島", 37.7503, 140.4676),
+        (["水戸", "茨城", "つくば"], "水戸", 36.3418, 140.4468),
+        (["宇都宮", "栃木"], "宇都宮", 36.5658, 139.8836),
+        (["前橋", "群馬", "高崎"], "前橋", 36.3911, 139.0608),
+        (["さいたま", "埼玉", "大宮"], "さいたま", 35.8617, 139.6455),
+        (["千葉", "船橋", "柏"], "千葉", 35.6074, 140.1065),
+        (["東京", "新宿", "渋谷", "品川", "池袋", "八王子", "tokyo"], "東京", 35.6762, 139.6503),
+        (["横浜", "神奈川", "川崎", "相模原", "yokohama"], "横浜", 35.4437, 139.6380),
+        (["新潟"], "新潟", 37.9026, 139.0236),
+        (["富山"], "富山", 36.6953, 137.2113),
+        (["金沢", "石川"], "金沢", 36.5944, 136.6256),
+        (["福井"], "福井", 36.0652, 136.2216),
+        (["甲府", "山梨"], "甲府", 35.6642, 138.5684),
+        (["長野", "松本"], "長野", 36.6513, 138.1810),
+        (["岐阜"], "岐阜", 35.3912, 136.7223),
+        (["静岡", "浜松"], "静岡", 34.9769, 138.3831),
+        (["名古屋", "愛知", "豊田", "nagoya"], "名古屋", 35.1815, 136.9066),
+        (["津", "三重", "四日市"], "津", 34.7303, 136.5086),
+        (["大津", "滋賀"], "大津", 35.0045, 135.8686),
+        (["京都", "kyoto"], "京都", 35.0116, 135.7681),
+        (["大阪", "梅田", "難波", "堺", "osaka"], "大阪", 34.6937, 135.5023),
+        (["神戸", "兵庫", "姫路", "kobe"], "神戸", 34.6901, 135.1955),
+        (["奈良"], "奈良", 34.6851, 135.8048),
+        (["和歌山"], "和歌山", 34.2260, 135.1675),
+        (["鳥取"], "鳥取", 35.5036, 134.2383),
+        (["松江", "島根"], "松江", 35.4723, 133.0505),
+        (["岡山", "倉敷"], "岡山", 34.6618, 133.9344),
+        (["広島", "福山", "hiroshima"], "広島", 34.3853, 132.4553),
+        (["山口", "下関", "宇部"], "山口", 34.1861, 131.4705),
+        (["徳島"], "徳島", 34.0658, 134.5593),
+        (["高松", "香川"], "高松", 34.3401, 134.0434),
+        (["松山", "愛媛"], "松山", 33.8416, 132.7657),
+        (["高知"], "高知", 33.5597, 133.5311),
+        (["福岡", "博多", "北九州", "fukuoka"], "福岡", 33.5902, 130.4017),
+        (["佐賀"], "佐賀", 33.2494, 130.2988),
+        (["長崎"], "長崎", 32.7503, 129.8777),
+        (["熊本"], "熊本", 32.7898, 130.7417),
+        (["大分"], "大分", 33.2382, 131.6126),
+        (["宮崎"], "宮崎", 31.9111, 131.4239),
+        (["鹿児島"], "鹿児島", 31.5966, 130.5571),
+        (["那覇", "沖縄", "okinawa", "naha"], "那覇", 26.2124, 127.6809)
+    ]
+
+    static func fetchWeatherHitIfApplicable(for query: String) async -> WebSearchHit? {
+        let lower = query.lowercased()
+        guard weatherKeywords.contains(where: { lower.contains($0) }) else {
+            return nil
+        }
+
+        let matched = japanCities.first { entry in
+            entry.keywords.contains(where: { lower.contains($0) })
+        }
+        let cityName = matched?.name ?? "東京（地名未指定のため基準地点）"
+        let lat = matched?.lat ?? 35.6762
+        let lon = matched?.lon ?? 139.6503
+
+        var components = URLComponents(string: "https://api.open-meteo.com/v1/forecast")
+        components?.queryItems = [
+            URLQueryItem(name: "latitude", value: String(format: "%.4f", lat)),
+            URLQueryItem(name: "longitude", value: String(format: "%.4f", lon)),
+            URLQueryItem(name: "current", value: "temperature_2m,weather_code"),
+            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"),
+            URLQueryItem(name: "timezone", value: "Asia/Tokyo"),
+            URLQueryItem(name: "forecast_days", value: "2")
+        ]
+        guard let url = components?.url else { return nil }
+
+        var request = URLRequest(url: url, timeoutInterval: 6)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return nil
+            }
+
+            var lines: [String] = []
+            if let current = json["current"] as? [String: Any] {
+                let temp = (current["temperature_2m"] as? NSNumber)?.doubleValue
+                let code = (current["weather_code"] as? NSNumber)?.intValue ?? -1
+                let time = (current["time"] as? String) ?? ""
+                let tempText = temp.map { String(format: "%.1f℃", $0) } ?? "不明"
+                lines.append("現在（\(time)）: \(describeWMO(code))、気温 \(tempText)")
+            }
+            if let daily = json["daily"] as? [String: Any],
+               let dates = daily["time"] as? [String],
+               let codes = daily["weather_code"] as? [NSNumber],
+               let maxTemps = daily["temperature_2m_max"] as? [NSNumber],
+               let minTemps = daily["temperature_2m_min"] as? [NSNumber],
+               let precip = daily["precipitation_probability_max"] as? [NSNumber] {
+                let labels = ["今日", "明日"]
+                for i in 0..<min(2, dates.count, codes.count, maxTemps.count, minTemps.count, precip.count) {
+                    let dayLabel = labels[i]
+                    let desc = describeWMO(codes[i].intValue)
+                    let line = String(
+                        format: "%@（%@）: %@、最高 %.1f℃ / 最低 %.1f℃、最大降水確率 %d%%",
+                        dayLabel, dates[i], desc,
+                        maxTemps[i].doubleValue, minTemps[i].doubleValue, precip[i].intValue
+                    )
+                    lines.append(line)
+                }
+            }
+            guard !lines.isEmpty else { return nil }
+            let summary = lines.joined(separator: " / ")
+            return WebSearchHit(
+                title: "\(cityName)の最新天気予報（Open-Meteo）",
+                url: "https://open-meteo.com/",
+                snippet: summary,
+                pageExcerpt: nil
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private static func describeWMO(_ code: Int) -> String {
+        switch code {
+        case 0: return "快晴"
+        case 1: return "晴れ"
+        case 2: return "一部曇り"
+        case 3: return "曇り"
+        case 45, 48: return "霧"
+        case 51, 53, 55: return "霧雨"
+        case 56, 57: return "着氷性の霧雨"
+        case 61: return "小雨"
+        case 63: return "雨"
+        case 65: return "強い雨"
+        case 66, 67: return "凍雨"
+        case 71: return "小雪"
+        case 73: return "雪"
+        case 75: return "大雪"
+        case 77: return "あられ"
+        case 80, 81, 82: return "にわか雨"
+        case 85, 86: return "にわか雪"
+        case 95: return "雷雨"
+        case 96, 99: return "ひょうを伴う雷雨"
+        default: return "天候コード\(code)"
+        }
     }
 }

@@ -1116,12 +1116,12 @@ private struct ConversationTab: View {
                         }
                     }
 
-                    if probe.isPlayingTTSAudio || probe.cascadeFullDuplexState == .aiSpeaking {
-                        LivePlaybackWaveformView(
-                            level: probe.playbackAudioLevel,
-                            tint: probe.isCascadeFullDuplexActive ? .purple : .teal
-                        )
-                    }
+                    // Keep waveform bar persistently visible (flat when silent) so the layout never jumps.
+                    LivePlaybackWaveformView(
+                        level: probe.playbackAudioLevel,
+                        isSpeaking: probe.isPlayingTTSAudio || probe.cascadeFullDuplexState == .aiSpeaking,
+                        tint: probe.isCascadeFullDuplexActive ? .purple : .teal
+                    )
 
                     // Primary Full-Duplex Hands-Free Button (Step 1: Hardware AEC + Barge-In)
                     Button {
@@ -1207,10 +1207,14 @@ private struct ConversationTab: View {
                             Button(role: .destructive) {
                                 probe.cancelStandalonePlayback()
                             } label: {
-                                Label("処理を中止", systemImage: "xmark.circle")
-                                    .frame(maxWidth: .infinity)
+                                Label(
+                                    probe.isCancellingStandalone ? "中止処理中（現在の推論ステップ完了待ち）..." : "処理を中止",
+                                    systemImage: probe.isCancellingStandalone ? "hourglass" : "xmark.circle"
+                                )
+                                .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
+                            .disabled(probe.isCancellingStandalone)
                         }
                     }
 
@@ -2752,21 +2756,24 @@ func modelBytes(_ count: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
 }
 
-/// Real-time animated waveform bar displayed while AI TTS audio is playing.
+/// Real-time animated waveform bar displayed persistently in the conversation tab
+/// (stays flat during silence so the UI never jumps up and down).
 private struct LivePlaybackWaveformView: View {
     let level: Float
+    let isSpeaking: Bool
     let tint: Color
 
-    @State private var history: [Float] = Array(repeating: 0.08, count: 24)
+    @State private var history: [Float] = Array(repeating: 0.0, count: 24)
 
     var body: some View {
         HStack(alignment: .center, spacing: 3) {
             ForEach(Array(history.enumerated()), id: \.offset) { idx, val in
                 let centerDistance = abs(Float(idx) - Float(history.count - 1) / 2.0) / (Float(history.count) / 2.0)
                 let envelope = max(0.35, 1.0 - centerDistance * 0.55)
-                let barHeight = max(4.0, CGFloat(val * envelope) * 24.0)
+                let activeVal = isSpeaking ? val : 0
+                let barHeight = max(3.0, CGFloat(activeVal * envelope) * 24.0)
                 Capsule()
-                    .fill(tint.opacity(0.45 + Double(val) * 0.55))
+                    .fill(isSpeaking ? tint.opacity(0.45 + Double(activeVal) * 0.55) : Color.secondary.opacity(0.28))
                     .frame(width: 3, height: barHeight)
             }
         }
@@ -2774,13 +2781,20 @@ private struct LivePlaybackWaveformView: View {
         .frame(height: 26)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .background((isSpeaking ? tint.opacity(0.08) : Color.secondary.opacity(0.06)), in: RoundedRectangle(cornerRadius: 8))
         .onChange(of: level) { _, newValue in
             var next = history
             next.removeFirst()
-            next.append(max(0.08, min(1.0, newValue)))
+            next.append(max(0.0, min(1.0, newValue)))
             withAnimation(.linear(duration: 0.05)) {
                 history = next
+            }
+        }
+        .onChange(of: isSpeaking) { _, speaking in
+            if !speaking {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    history = Array(repeating: 0.0, count: 24)
+                }
             }
         }
     }

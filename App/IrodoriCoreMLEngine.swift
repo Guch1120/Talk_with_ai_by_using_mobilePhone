@@ -180,8 +180,13 @@ actor IrodoriCoreMLEngine {
     }
 
     private func evictIfNeeded(keeping key: String) async {
-        let limit = Self.maxCachedSpeakers
-        while enginesByRefKey.count > limit {
+        // Under memory pressure (e.g. while an LLM is also resident), keep only 1 cached speaker
+        // so Core ML / ANE always has headroom to build execution plans (style_condition, DiT, etc.).
+        let availableBytes = Int64(os_proc_available_memory())
+        let dynamicLimit: Int = (availableBytes > 0 && availableBytes < 2_500 * 1_048_576)
+            ? 1
+            : Self.maxCachedSpeakers
+        while enginesByRefKey.count > dynamicLimit {
             guard let oldest = engineLRU.first(where: { $0 != key }) else { break }
             engineLRU.removeAll { $0 == oldest }
             if let victim = enginesByRefKey.removeValue(forKey: oldest) {
@@ -254,8 +259,19 @@ actor IrodoriCoreMLEngine {
             referenceURL: refURL
         )
         warmupRequest.decoder = targetDecoder
-        try await targetEngine.preloadFirstSegment(warmupRequest) { stage in
-            onStage?(stage)
+        do {
+            try await targetEngine.preloadFirstSegment(warmupRequest) { stage in
+                onStage?(stage)
+            }
+        } catch {
+            // Core ML execution plan compilation (e.g. style_condition) can fail transiently under
+            // ANE/memory pressure. Release all cached speaker engines and retry once cleanly.
+            await unload()
+            try? await Task.sleep(for: .milliseconds(150))
+            let freshEngine = await getOrCreateEngine(pack: pack, kind: kind, compact: compact, refKey: refKey)
+            try await freshEngine.preloadFirstSegment(warmupRequest) { stage in
+                onStage?(stage)
+            }
         }
         preloadedDecoder = targetDecoder
     }
@@ -324,12 +340,10 @@ actor IrodoriCoreMLEngine {
         do {
             result = try await targetEngine.synthesize(request)
         } catch {
-            // Core ML / ANE sessions can be invalidated after iOS background/lock transitions.
-            // Reload once cleanly and retry before surfacing the error.
-            if let old = enginesByRefKey.removeValue(forKey: refKey) {
-                await old.unload()
-            }
-            engineLRU.removeAll { $0 == refKey }
+            // Core ML / ANE execution plans (e.g. style_condition) can fail transiently under memory pressure
+            // or after lock transitions. Release all cached engines and retry once cleanly.
+            await unload()
+            try? await Task.sleep(for: .milliseconds(150))
             try await loadAndWarmup(kind: kind, useFastDecoder: wantFast, referenceURLOverride: refURL)
             guard let reloadedEngine = enginesByRefKey[refKey] else { throw error }
             result = try await reloadedEngine.synthesize(request)

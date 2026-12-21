@@ -66,6 +66,7 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var standaloneStatus = "待機中"
     @Published private(set) var isRecording = false
     @Published private(set) var isStandaloneBusy = false
+    @Published private(set) var isCancellingStandalone = false
     @Published var skipDeviceTTSForUSB: Bool = UserDefaults.standard.bool(forKey: usbSkipDeviceTTSKey) {
         didSet {
             UserDefaults.standard.set(skipDeviceTTSForUSB, forKey: Self.usbSkipDeviceTTSKey)
@@ -749,6 +750,7 @@ final class AudioProbe: ObservableObject {
         standaloneTask = Task {
             defer {
                 isStandaloneBusy = false
+                isCancellingStandalone = false
                 standaloneTask = nil
             }
             do {
@@ -1110,10 +1112,14 @@ final class AudioProbe: ObservableObject {
             stopCascadeFullDuplex()
             return
         }
+        isCancellingStandalone = true
+        standaloneStatus = "中止しています（推論の区切りを待機中）..."
         standaloneTask?.cancel()
         speech.cancelLiveRecognition()
         speech.stopDirectSpeech()
         standaloneAudio.endStreamingPlayback()
+        playbackAudioLevel = 0
+        isPlayingTTSAudio = false
     }
 
     // MARK: - Cascade Full-Duplex (Step 1: Hardware AEC + Continuous Listening + Barge-In)

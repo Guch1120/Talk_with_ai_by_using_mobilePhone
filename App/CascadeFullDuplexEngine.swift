@@ -184,10 +184,8 @@ final class CascadeFullDuplexAudioEngine {
         playbackFormat = built.format
         isVoiceProcessingActive = built.vpActive
         isRunning = true
-
-        if isUsingAppleLiveASR {
-            startFreshRecognitionSession(flushPreRoll: false)
-        }
+        // Start SFSpeechRecognizer on demand when speech onset is detected so idle silence
+        // never causes background recognition timeouts or restart loops.
     }
 
     private func buildAndStartEngine(
@@ -243,7 +241,7 @@ final class CascadeFullDuplexAudioEngine {
             endOfTurnSilenceMs: endOfTurnSilenceMs,
             onSpeechStart: { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.onUserSpeechStarted?()
+                    self?.handleDetectedSpeechStart()
                 }
             },
             onSpeechEnd: { [weak self] pcm16k in
@@ -373,6 +371,14 @@ final class CascadeFullDuplexAudioEngine {
         }
     }
 
+    private func handleDetectedSpeechStart() {
+        guard isRunning else { return }
+        if isUsingAppleLiveASR {
+            startFreshRecognitionSession(flushPreRoll: true)
+        }
+        onUserSpeechStarted?()
+    }
+
     private func handleDetectedBargeIn() {
         guard isRunning else { return }
         stopPlaybackImmediately()
@@ -389,15 +395,15 @@ final class CascadeFullDuplexAudioEngine {
         guard isRunning else { return }
 
         if isUsingAppleLiveASR {
-            // Give SFSpeechRecognizer a brief grace window (up to 350ms) to flush trailing words.
+            // Signal end of utterance and give SFSpeechRecognizer up to 400ms to flush trailing words.
+            recognitionRequest?.endAudio()
             var text = latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty {
-                recognitionRequest?.endAudio()
-                text = await waitForFinalRecognition(timeoutMs: 350)
+                text = await waitForFinalRecognition(timeoutMs: 400)
             }
             let finalText = text.trimmingCharacters(in: .whitespacesAndNewlines)
             latestPartialText = ""
-            startFreshRecognitionSession(flushPreRoll: false)
+            cancelRecognitionSession()
 
             if !finalText.isEmpty {
                 onUserUtteranceReady?(.text(finalText))
@@ -476,14 +482,6 @@ final class CascadeFullDuplexAudioEngine {
                 }
                 if error != nil {
                     self.resolvePendingFinal(with: self.latestPartialText)
-                    // Only re-arm if not actively waiting on end-of-speech; avoid tight restart loops.
-                    if self.isRunning && !self.tapProcessor.isAIBusySnapshot && self.latestPartialText.isEmpty {
-                        Task { @MainActor [weak self] in
-                            try? await Task.sleep(for: .milliseconds(250))
-                            guard let self, self.isRunning, self.recognitionGeneration == generation else { return }
-                            self.startFreshRecognitionSession(flushPreRoll: false)
-                        }
-                    }
                 }
             }
         }
@@ -623,8 +621,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
 
     private var isAIBusy = false
     private var isUserSpeaking = false
-    private var noiseFloorDB: Float = -58.0
+    private var noiseFloorDB: Float = -50.0
+    private var calibrationRemainingMs: Double = 350.0
+    private var calibrationSamples = 0
+    private var calibrationSumDB: Float = 0
     private var speechOnsetMs: Double = 0
+    private var speechActiveMs: Double = 0
     private var silenceDurationMs: Double = 0
     private var bargeInHoldAccumMs: Double = 0
     private var lastLevelReportTime: TimeInterval = 0
@@ -668,8 +670,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.onLevel = onLevel
         self.isAIBusy = false
         self.isUserSpeaking = false
-        self.noiseFloorDB = -58.0
+        self.noiseFloorDB = -50.0
+        self.calibrationRemainingMs = 350.0
+        self.calibrationSamples = 0
+        self.calibrationSumDB = 0
         self.speechOnsetMs = 0
+        self.speechActiveMs = 0
         self.silenceDurationMs = 0
         self.bargeInHoldAccumMs = 0
         self.preRollBuffers.removeAll()
@@ -805,20 +811,38 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             }
         }
 
-        // Adaptive noise floor (only update during quiet non-speaking intervals).
-        // VoiceProcessingIO often attenuates idle mic floor to -65..-50 dB.
-        let baseSpeechThreshold = max(-52.0, noiseFloorDB + 7.5)
-        if !isUserSpeaking && !isAIBusy && rmsDB < baseSpeechThreshold {
-            let clamped = max(-70.0, min(-36.0, rmsDB))
-            noiseFloorDB = noiseFloorDB * 0.95 + clamped * 0.05
+        // Initial 350ms ambient noise calibration so room noise never immediately latches VAD.
+        if calibrationRemainingMs > 0 {
+            calibrationRemainingMs -= durationMs
+            let clamped = max(-72.0, min(-28.0, rmsDB))
+            calibrationSumDB += clamped
+            calibrationSamples += 1
+            noiseFloorDB = calibrationSumDB / Float(max(1, calibrationSamples))
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastLevelReportTime >= 0.065 {
+                lastLevelReportTime = now
+                reportedLevel = max(0, min(1, (rmsDB + 68.0) / 60.0))
+                reportedFloor = noiseFloorDB
+                triggerLevel = onLevel
+            }
+            lock.unlock()
+            triggerLevel?(reportedLevel, reportedFloor)
+            return
         }
 
-        let speechThreshold = max(-52.0, noiseFloorDB + 7.5)
-        let releaseThreshold = speechThreshold - 3.0
+        // Adaptive noise floor (only update during quiet non-speaking intervals).
+        let baseSpeechThreshold = max(-46.0, noiseFloorDB + 9.0)
+        if !isUserSpeaking && !isAIBusy && rmsDB < baseSpeechThreshold {
+            let clamped = max(-70.0, min(-30.0, rmsDB))
+            noiseFloorDB = noiseFloorDB * 0.94 + clamped * 0.06
+        }
+
+        let speechThreshold = max(-46.0, noiseFloorDB + 9.0)
+        let releaseThreshold = speechThreshold - 3.5
 
         if isAIBusy {
             // Gate ASR while AI speaks to prevent echo contamination; watch for sustained barge-in.
-            let bargeInThreshold = max(-44.0, speechThreshold + sensitivity.bargeInMarginDB)
+            let bargeInThreshold = max(-40.0, speechThreshold + sensitivity.bargeInMarginDB)
             if rmsDB >= bargeInThreshold {
                 bargeInHoldAccumMs += durationMs
                 if bargeInHoldAccumMs >= sensitivity.bargeInHoldMs {
@@ -826,6 +850,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                     isUserSpeaking = true
                     bargeInHoldAccumMs = 0
                     silenceDurationMs = 0
+                    speechActiveMs = 0
                     triggerBargeIn = onBargeIn
                 }
             } else {
@@ -839,35 +864,37 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                         isUserSpeaking = true
                         silenceDurationMs = 0
                         speechOnsetMs = 0
+                        speechActiveMs = 0
                         utterancePCM16k.removeAll(keepingCapacity: true)
                         for buf in preRollBuffers {
                             appendDownsampled16kInt16(from: buf, into: &utterancePCM16k)
                         }
-                        asrTarget = recognitionRequest
-                        preRollToFlush = preRollBuffers
                         triggerSpeechStart = onSpeechStart
                     }
                 } else {
                     speechOnsetMs = max(0, speechOnsetMs - durationMs)
                 }
             } else {
+                speechActiveMs += durationMs
                 asrTarget = recognitionRequest
                 if let bufferCopy, utterancePCM16k.count < maxUtterancePCMBytes {
                     appendDownsampled16kInt16(from: bufferCopy, into: &utterancePCM16k)
                 }
                 if rmsDB < releaseThreshold {
                     silenceDurationMs += durationMs
-                    if silenceDurationMs >= endOfTurnSilenceMs {
-                        isUserSpeaking = false
-                        silenceDurationMs = 0
-                        let capturedPCM = utterancePCM16k
-                        utterancePCM16k.removeAll(keepingCapacity: true)
-                        if let onSpeechEnd {
-                            triggerSpeechEnd = (onSpeechEnd, capturedPCM)
-                        }
-                    }
                 } else {
                     silenceDurationMs = 0
+                }
+                // End turn on sustained silence, or safety cap (15s) to prevent ambient-noise deadlock.
+                if silenceDurationMs >= endOfTurnSilenceMs || speechActiveMs >= 15_000.0 {
+                    isUserSpeaking = false
+                    silenceDurationMs = 0
+                    speechActiveMs = 0
+                    let capturedPCM = utterancePCM16k
+                    utterancePCM16k.removeAll(keepingCapacity: true)
+                    if let onSpeechEnd {
+                        triggerSpeechEnd = (onSpeechEnd, capturedPCM)
+                    }
                 }
             }
         }
