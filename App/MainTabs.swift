@@ -966,6 +966,7 @@ private struct ConversationTab: View {
     @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
     @AppStorage(WebSearchSettings.modeKey) private var webSearchModeRaw = WebSearchMode.auto.rawValue
     @AppStorage("conversation.directAudioInput") private var directAudioInput = false
+    @AppStorage(IrodoriCoreMLEngine.multiSpeakerCacheEnabledKey) private var multiSpeakerCacheEnabled = false
     @State private var showModelAndMemory = false
 
     private var selectedMode: Mode {
@@ -1087,6 +1088,21 @@ private struct ConversationTab: View {
                         }
                         .disabled(speechModels.isPreparing || probe.isStandaloneBusy)
                     }
+
+                    if speechModels.synthesisEngine == .irodoriCoreML {
+                        Toggle(isOn: $multiSpeakerCacheEnabled) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("マルチ話者キャッシュ（掛け合い高速化）")
+                                    .font(.caption.weight(.medium))
+                                Text(multiSpeakerCacheEnabled
+                                     ? "ON: 最大\(IrodoriCoreMLEngine.maxCachedSpeakers)話者を保持（現在 \(speechModels.cachedCoreMLSpeakerCount)話者）"
+                                     : "OFF: 1話者固定（ANE・メモリ最優先で安定）")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(probe.isStandaloneBusy || probe.isCascadeFullDuplexActive)
+                    }
                 }
             }
 
@@ -1181,6 +1197,12 @@ private struct ConversationTab: View {
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                                 }
+                            }
+
+                            if !probe.cascadeFullDuplexTurnTelemetry.isEmpty {
+                                Label(probe.cascadeFullDuplexTurnTelemetry, systemImage: "brain.head.profile")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         .padding(10)

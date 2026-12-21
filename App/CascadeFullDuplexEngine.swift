@@ -1,4 +1,5 @@
 import AVFoundation
+import FluidAudio
 import Foundation
 import Speech
 
@@ -69,6 +70,15 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Silero neural VAD speech probability required to trigger barge-in while AI is speaking.
+    var bargeInVadThreshold: Float {
+        switch self {
+        case .low: return 0.78
+        case .medium: return 0.64
+        case .high: return 0.50
+        }
+    }
+
     static func load() -> BargeInSensitivity {
         let raw = UserDefaults.standard.string(forKey: userDefaultsKey) ?? ""
         return BargeInSensitivity(rawValue: raw) ?? .medium
@@ -96,6 +106,7 @@ final class CascadeFullDuplexAudioEngine {
     var onBargeInDetected: (() -> Void)?
     var onInputLevel: ((Float, Float) -> Void)? // (normalized 0...1, noiseFloorDB)
     var onOutputLevel: ((Float) -> Void)?       // (normalized 0...1 while AI is speaking)
+    var onTurnTelemetry: ((String) -> Void)?    // e.g. "Silero VAD • SmartTurn p=0.86 (4ms)"
 
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
@@ -108,6 +119,15 @@ final class CascadeFullDuplexAudioEngine {
     private var latestPartialText = ""
     private var recognitionGeneration: UInt64 = 0
     private var pendingFinalContinuation: CheckedContinuation<String, Never>?
+
+    private var vadManager: VadManager?
+    private var vadStreamState: VadStreamState?
+    private var neuralWarmupTask: Task<Void, Never>?
+    private var vadInferenceTask: Task<Void, Never>?
+    private var smartTurnCheckTask: Task<Void, Never>?
+    private(set) var isSileroVADActive = false
+    private(set) var isSmartTurnActive = false
+    private(set) var lastSmartTurnSummary = "準備中..."
 
     private let tapProcessor = FullDuplexTapProcessor()
     private(set) var isRunning = false
@@ -184,8 +204,56 @@ final class CascadeFullDuplexAudioEngine {
         playbackFormat = built.format
         isVoiceProcessingActive = built.vpActive
         isRunning = true
-        // Start SFSpeechRecognizer on demand when speech onset is detected so idle silence
-        // never causes background recognition timeouts or restart loops.
+
+        // Warm up Silero VAD (FluidAudio Core ML) & Smart Turn v3.2 (16.8MB Core ML) in background;
+        // audio conversation starts immediately with adaptive RMS fallback and upgrades seamlessly once ready.
+        startNeuralVADAndSmartTurnWarmup()
+    }
+
+    private func startNeuralVADAndSmartTurnWarmup() {
+        neuralWarmupTask?.cancel()
+        isSileroVADActive = false
+        isSmartTurnActive = false
+        lastSmartTurnSummary = "Silero VAD / Smart Turn 準備中..."
+        onTurnTelemetry?(lastSmartTurnSummary)
+
+        neuralWarmupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let manager = try await VadManager(config: VadConfig(defaultThreshold: 0.5))
+                guard !Task.isCancelled, self.isRunning else { return }
+                let state = await manager.makeStreamState()
+                self.vadManager = manager
+                self.vadStreamState = state
+                self.isSileroVADActive = true
+                self.tapProcessor.setNeuralVADAvailable(true)
+            } catch {
+                self.isSileroVADActive = false
+                self.tapProcessor.setNeuralVADAvailable(false)
+            }
+
+            do {
+                try await SmartTurnCoreMLEngine.shared.ensureLoaded { [weak self] status in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isRunning else { return }
+                        self.lastSmartTurnSummary = status
+                        self.onTurnTelemetry?(status)
+                    }
+                }
+                guard !Task.isCancelled, self.isRunning else { return }
+                self.isSmartTurnActive = true
+                self.tapProcessor.setSmartTurnAvailable(true)
+            } catch {
+                self.isSmartTurnActive = false
+                self.tapProcessor.setSmartTurnAvailable(false)
+            }
+
+            guard !Task.isCancelled, self.isRunning else { return }
+            let vadTag = self.isSileroVADActive ? "Silero VAD" : "RMS VAD"
+            let turnTag = self.isSmartTurnActive ? "SmartTurn v3.2" : "無音タイマー"
+            self.lastSmartTurnSummary = "\(vadTag) ・ \(turnTag)"
+            self.onTurnTelemetry?(self.lastSmartTurnSummary)
+        }
     }
 
     private func buildAndStartEngine(
@@ -258,6 +326,16 @@ final class CascadeFullDuplexAudioEngine {
                 Task { @MainActor [weak self] in
                     self?.onInputLevel?(level, floorDB)
                 }
+            },
+            onVADChunk16k: { [weak self] chunk in
+                Task { @MainActor [weak self] in
+                    self?.enqueueSileroVADChunk(chunk)
+                }
+            },
+            onSmartTurnCheck: { [weak self] trailing8s in
+                Task { @MainActor [weak self] in
+                    self?.runSmartTurnCheck(samples16k: trailing8s)
+                }
             }
         )
 
@@ -282,7 +360,16 @@ final class CascadeFullDuplexAudioEngine {
         isRunning = false
         isVoiceProcessingActive = false
         isUsingAppleLiveASR = false
+        isSileroVADActive = false
+        isSmartTurnActive = false
         activeASRModeLabel = "停止中"
+        neuralWarmupTask?.cancel()
+        neuralWarmupTask = nil
+        vadInferenceTask?.cancel()
+        vadInferenceTask = nil
+        smartTurnCheckTask?.cancel()
+        smartTurnCheckTask = nil
+        vadStreamState = nil
         stopPlaybackImmediately()
         cancelRecognitionSession()
 
@@ -368,6 +455,47 @@ final class CascadeFullDuplexAudioEngine {
         let pcm = tapProcessor.forceEndSpeechAndExtractPCM()
         Task { @MainActor [weak self] in
             await self?.handleDetectedSpeechEnd(capturedPCM16k: pcm)
+        }
+    }
+
+    private func enqueueSileroVADChunk(_ chunk: [Float]) {
+        guard isRunning, isSileroVADActive, let manager = vadManager, let state = vadStreamState else { return }
+        // Avoid piling up tasks if ANE is momentarily busy.
+        if vadInferenceTask != nil { return }
+        vadInferenceTask = Task { @MainActor [weak self] in
+            defer { self?.vadInferenceTask = nil }
+            do {
+                let result = try await manager.processStreamingChunk(chunk, state: state)
+                guard let self, self.isRunning else { return }
+                self.vadStreamState = result.state
+                self.tapProcessor.updateNeuralVAD(probability: result.probability)
+            } catch {
+                // Keep previous probability on transient error.
+            }
+        }
+    }
+
+    private func runSmartTurnCheck(samples16k: [Float]) {
+        guard isRunning, isSmartTurnActive else { return }
+        smartTurnCheckTask?.cancel()
+        smartTurnCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let res = try await SmartTurnCoreMLEngine.shared.predictCompletion(samples16k: samples16k)
+                guard !Task.isCancelled, self.isRunning else { return }
+                let vadTag = self.isSileroVADActive ? "Silero VAD" : "RMS VAD"
+                let verdict = res.probability >= 0.65 ? "完了" : "継続"
+                let summary = String(format: "%@ ・ SmartTurn %@ (p=%.2f, %.1fms)", vadTag, verdict, res.probability, res.elapsedMs)
+                self.lastSmartTurnSummary = summary
+                self.onTurnTelemetry?(summary)
+                if res.probability >= 0.65 {
+                    if let pcm = self.tapProcessor.commitTurnIfStillPaused() {
+                        await self.handleDetectedSpeechEnd(capturedPCM16k: pcm)
+                    }
+                }
+            } catch {
+                // Fallback gracefully to silence timer.
+            }
         }
     }
 
@@ -631,6 +759,14 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var bargeInHoldAccumMs: Double = 0
     private var lastLevelReportTime: TimeInterval = 0
 
+    // Neural VAD (Silero via FluidAudio) & Smart Turn v3.2 state
+    private var neuralVADAvailable = false
+    private var latestNeuralSpeechProb: Float = 0
+    private var smartTurnAvailable = false
+    private var smartTurnTriggeredForPause = false
+    private var vadAccumulator16k: [Float] = []
+    private var ringBuffer8s16k: [Float] = [] // Trailing 8s (128,000 samples) for Smart Turn v3.2
+
     private var preRollBuffers: [AVAudioPCMBuffer] = []
     private var preRollDurationMs: Double = 0
     private let maxPreRollMs: Double = 450.0
@@ -645,6 +781,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var onSpeechEnd: (@Sendable (Data) -> Void)?
     private var onBargeIn: (@Sendable () -> Void)?
     private var onLevel: (@Sendable (Float, Float) -> Void)?
+    private var onVADChunk16k: (@Sendable ([Float]) -> Void)?
+    private var onSmartTurnCheck: (@Sendable ([Float]) -> Void)?
 
     var isAIBusySnapshot: Bool {
         lock.lock()
@@ -658,7 +796,9 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         onSpeechStart: @escaping @Sendable () -> Void,
         onSpeechEnd: @escaping @Sendable (Data) -> Void,
         onBargeIn: @escaping @Sendable () -> Void,
-        onLevel: @escaping @Sendable (Float, Float) -> Void
+        onLevel: @escaping @Sendable (Float, Float) -> Void,
+        onVADChunk16k: @escaping @Sendable ([Float]) -> Void,
+        onSmartTurnCheck: @escaping @Sendable ([Float]) -> Void
     ) {
         lock.lock()
         defer { lock.unlock() }
@@ -668,6 +808,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.onSpeechEnd = onSpeechEnd
         self.onBargeIn = onBargeIn
         self.onLevel = onLevel
+        self.onVADChunk16k = onVADChunk16k
+        self.onSmartTurnCheck = onSmartTurnCheck
         self.isAIBusy = false
         self.isUserSpeaking = false
         self.noiseFloorDB = -50.0
@@ -678,9 +820,48 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.speechActiveMs = 0
         self.silenceDurationMs = 0
         self.bargeInHoldAccumMs = 0
+        self.neuralVADAvailable = false
+        self.latestNeuralSpeechProb = 0
+        self.smartTurnAvailable = false
+        self.smartTurnTriggeredForPause = false
+        self.vadAccumulator16k.removeAll(keepingCapacity: false)
+        self.ringBuffer8s16k.removeAll(keepingCapacity: false)
         self.preRollBuffers.removeAll()
         self.preRollDurationMs = 0
         self.utterancePCM16k.removeAll(keepingCapacity: false)
+    }
+
+    func setNeuralVADAvailable(_ available: Bool) {
+        lock.lock()
+        neuralVADAvailable = available
+        if !available { latestNeuralSpeechProb = 0 }
+        lock.unlock()
+    }
+
+    func updateNeuralVAD(probability: Float) {
+        lock.lock()
+        latestNeuralSpeechProb = probability
+        lock.unlock()
+    }
+
+    func setSmartTurnAvailable(_ available: Bool) {
+        lock.lock()
+        smartTurnAvailable = available
+        lock.unlock()
+    }
+
+    /// Called when Smart Turn v3.2 predicts turn completion during a pause; commits immediately if user hasn't resumed.
+    func commitTurnIfStillPaused() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isUserSpeaking && silenceDurationMs >= 200.0 else { return nil }
+        isUserSpeaking = false
+        silenceDurationMs = 0
+        speechActiveMs = 0
+        smartTurnTriggeredForPause = false
+        let pcm = utterancePCM16k
+        utterancePCM16k.removeAll(keepingCapacity: true)
+        return pcm
     }
 
     func reset() {
@@ -793,13 +974,33 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         var triggerSpeechEnd: ((@Sendable (Data) -> Void), Data)?
         var triggerBargeIn: (@Sendable () -> Void)?
         var triggerLevel: (@Sendable (Float, Float) -> Void)?
+        var triggerVADChunk: ((@Sendable ([Float]) -> Void), [Float])?
+        var triggerSmartTurn: ((@Sendable ([Float]) -> Void), [Float])?
         var reportedLevel: Float = 0
         var reportedFloor: Float = -58
         var asrTarget: SFSpeechAudioBufferRecognitionRequest?
         var preRollToFlush: [AVAudioPCMBuffer] = []
 
+        let float16kSamples: [Float] = bufferCopy.map { downsampleTo16kFloat32(from: $0) } ?? []
+
         lock.lock()
         let durationMs = (Double(frameLength) / sampleRate) * 1000.0
+
+        // Feed 16 kHz Float32 ring buffer (trailing 8s for Smart Turn v3.2) and 4096-sample Silero VAD chunks.
+        if !float16kSamples.isEmpty {
+            ringBuffer8s16k.append(contentsOf: float16kSamples)
+            if ringBuffer8s16k.count > SmartTurnCoreMLEngine.windowSamples {
+                ringBuffer8s16k.removeFirst(ringBuffer8s16k.count - SmartTurnCoreMLEngine.windowSamples)
+            }
+            if neuralVADAvailable, let onVADChunk16k {
+                vadAccumulator16k.append(contentsOf: float16kSamples)
+                if vadAccumulator16k.count >= VadManager.chunkSize {
+                    let chunk = Array(vadAccumulator16k.prefix(VadManager.chunkSize))
+                    vadAccumulator16k.removeFirst(VadManager.chunkSize)
+                    triggerVADChunk = (onVADChunk16k, chunk)
+                }
+            }
+        }
 
         // Maintain pre-roll ring buffer (last ~450ms).
         if let bufferCopy {
@@ -840,10 +1041,25 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let speechThreshold = max(-46.0, noiseFloorDB + 9.0)
         let releaseThreshold = speechThreshold - 3.5
 
+        // Prefer Silero neural VAD when available (immune to fluctuating ambient noise),
+        // with a minimal RMS floor (-56 dB) to reject digital silence.
+        let isSpeechDetected: Bool
+        let isSilenceDetected: Bool
+        let isBargeInDetected: Bool
+        if neuralVADAvailable {
+            isSpeechDetected = (latestNeuralSpeechProb >= 0.50) && (rmsDB >= -56.0)
+            isSilenceDetected = (latestNeuralSpeechProb < 0.32) || (rmsDB < -58.0)
+            isBargeInDetected = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold) && (rmsDB >= -46.0)
+        } else {
+            isSpeechDetected = (rmsDB >= speechThreshold)
+            isSilenceDetected = (rmsDB < releaseThreshold)
+            let bargeInThreshold = max(-40.0, speechThreshold + sensitivity.bargeInMarginDB)
+            isBargeInDetected = (rmsDB >= bargeInThreshold)
+        }
+
         if isAIBusy {
             // Gate ASR while AI speaks to prevent echo contamination; watch for sustained barge-in.
-            let bargeInThreshold = max(-40.0, speechThreshold + sensitivity.bargeInMarginDB)
-            if rmsDB >= bargeInThreshold {
+            if isBargeInDetected {
                 bargeInHoldAccumMs += durationMs
                 if bargeInHoldAccumMs >= sensitivity.bargeInHoldMs {
                     isAIBusy = false
@@ -851,6 +1067,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                     bargeInHoldAccumMs = 0
                     silenceDurationMs = 0
                     speechActiveMs = 0
+                    smartTurnTriggeredForPause = false
                     triggerBargeIn = onBargeIn
                 }
             } else {
@@ -858,13 +1075,14 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             }
         } else {
             if !isUserSpeaking {
-                if rmsDB >= speechThreshold {
+                if isSpeechDetected {
                     speechOnsetMs += durationMs
                     if speechOnsetMs >= 80.0 {
                         isUserSpeaking = true
                         silenceDurationMs = 0
                         speechOnsetMs = 0
                         speechActiveMs = 0
+                        smartTurnTriggeredForPause = false
                         utterancePCM16k.removeAll(keepingCapacity: true)
                         for buf in preRollBuffers {
                             appendDownsampled16kInt16(from: buf, into: &utterancePCM16k)
@@ -880,16 +1098,28 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 if let bufferCopy, utterancePCM16k.count < maxUtterancePCMBytes {
                     appendDownsampled16kInt16(from: bufferCopy, into: &utterancePCM16k)
                 }
-                if rmsDB < releaseThreshold {
+                if isSilenceDetected {
                     silenceDurationMs += durationMs
+                    // At 300ms pause, ask Smart Turn v3.2 (~4ms) whether the turn is semantically/prosodically complete.
+                    if smartTurnAvailable,
+                       !smartTurnTriggeredForPause,
+                       silenceDurationMs >= 300.0,
+                       speechActiveMs >= 350.0,
+                       let onSmartTurnCheck {
+                        smartTurnTriggeredForPause = true
+                        triggerSmartTurn = (onSmartTurnCheck, ringBuffer8s16k)
+                    }
                 } else {
                     silenceDurationMs = 0
+                    smartTurnTriggeredForPause = false
                 }
-                // End turn on sustained silence, or safety cap (15s) to prevent ambient-noise deadlock.
-                if silenceDurationMs >= endOfTurnSilenceMs || speechActiveMs >= 15_000.0 {
+                // Fallback end-of-turn timeout (slightly longer when Smart Turn says "still thinking").
+                let effectiveSilenceTimeout = smartTurnAvailable ? (endOfTurnSilenceMs + 500.0) : endOfTurnSilenceMs
+                if silenceDurationMs >= effectiveSilenceTimeout || speechActiveMs >= 15_000.0 {
                     isUserSpeaking = false
                     silenceDurationMs = 0
                     speechActiveMs = 0
+                    smartTurnTriggeredForPause = false
                     let capturedPCM = utterancePCM16k
                     utterancePCM16k.removeAll(keepingCapacity: true)
                     if let onSpeechEnd {
@@ -920,11 +1150,35 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         }
 
         triggerSpeechStart?()
+        if let (vadHandler, chunk) = triggerVADChunk {
+            vadHandler(chunk)
+        }
+        if let (turnHandler, window) = triggerSmartTurn {
+            turnHandler(window)
+        }
         if let (handler, pcm) = triggerSpeechEnd {
             handler(pcm)
         }
         triggerBargeIn?()
         triggerLevel?(reportedLevel, reportedFloor)
+    }
+
+    private func downsampleTo16kFloat32(from buffer: AVAudioPCMBuffer) -> [Float] {
+        let frameLength = Int(buffer.frameLength)
+        guard frameLength > 0, let src = buffer.floatChannelData?[0] else { return [] }
+        let srcRate = buffer.format.sampleRate
+        guard srcRate >= 8_000 else { return [] }
+        let ratio = srcRate / 16_000.0
+        let outCount = max(1, Int(Double(frameLength) / ratio))
+        var out = [Float](repeating: 0, count: outCount)
+        for i in 0..<outCount {
+            let pos = Double(i) * ratio
+            let idx = min(frameLength - 1, Int(pos))
+            let nextIdx = min(frameLength - 1, idx + 1)
+            let frac = Float(pos - Double(idx))
+            out[i] = max(-1.0, min(1.0, src[idx] * (1.0 - frac) + src[nextIdx] * frac))
+        }
+        return out
     }
 
     private func computeRMS(buffer: AVAudioPCMBuffer) -> Float {

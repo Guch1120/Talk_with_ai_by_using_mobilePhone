@@ -371,6 +371,18 @@ actor DuckDuckGoSearchClient {
             return .success([weatherHit])
         }
 
+        // Direct free Japanese news lookup via Google News RSS (zero API keys, real headlines & timestamps).
+        if let newsHits = await FreeHybridSearchHelper.fetchGoogleNewsIfApplicable(for: trimmed, maxResults: maxResults),
+           !newsHits.isEmpty {
+            return .success(newsHits)
+        }
+
+        // Direct free Japanese Wikipedia lookup for encyclopedic / "とは" / person / work queries.
+        if let wikiHits = await FreeHybridSearchHelper.fetchWikipediaIfApplicable(for: trimmed, maxResults: min(3, maxResults)),
+           !wikiHits.isEmpty {
+            return .success(wikiHits)
+        }
+
         let now = Date()
         if let blockedUntil, blockedUntil > now {
             let sec = max(1, Int(ceil(blockedUntil.timeIntervalSince(now))))
@@ -743,5 +755,146 @@ enum OpenMeteoWeatherHelper {
         case 96, 99: return "ひょうを伴う雷雨"
         default: return "天候コード\(code)"
         }
+    }
+}
+
+/// Zero-API-key, completely free purpose-built search sources (Google News RSS + Japanese Wikipedia)
+/// that deliver structured, up-to-date facts without rate-limit API keys.
+enum FreeHybridSearchHelper {
+    private static let newsKeywords = [
+        "ニュース", "速報", "最新", "話題", "時事", "発表", "発売", "事件", "事故",
+        "選挙", "試合", "結果", "ランキング", "トレンド", "今日", "昨日", "今週", "news", "latest"
+    ]
+
+    private static let wikiKeywords = [
+        "とは", "って何", "ってなに", "意味", "誰", "だれ", "人物", "歴史",
+        "あらすじ", "由来", "特徴", "出身", "仕組み", "wiki"
+    ]
+
+    static func fetchGoogleNewsIfApplicable(for query: String, maxResults: Int) async -> [WebSearchHit]? {
+        let lower = query.lowercased()
+        guard newsKeywords.contains(where: { lower.contains($0) }) else { return nil }
+
+        var components = URLComponents(string: "https://news.google.com/rss/search")
+        components?.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "hl", value: "ja"),
+            URLQueryItem(name: "gl", value: "JP"),
+            URLQueryItem(name: "ceid", value: "JP:ja")
+        ]
+        guard let url = components?.url else { return nil }
+
+        var req = URLRequest(url: url, timeoutInterval: 6)
+        req.setValue("TalkWithAI/1.0", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            let xml = String(decoding: data, as: UTF8.self)
+            let items = parseRSSItems(xml: xml, maxResults: maxResults)
+            return items.isEmpty ? nil : items
+        } catch {
+            return nil
+        }
+    }
+
+    static func fetchWikipediaIfApplicable(for query: String, maxResults: Int) async -> [WebSearchHit]? {
+        let lower = query.lowercased()
+        guard wikiKeywords.contains(where: { lower.contains($0) }) else { return nil }
+
+        // Strip trailing question words so Wikipedia search hits the exact article title.
+        var cleanQuery = query
+        for suffix in ["とは何ですか", "とはなんですか", "とは？", "とは?", "とは", "って何", "ってなに", "の意味", "について教えて", "教えて"] {
+            cleanQuery = cleanQuery.replacingOccurrences(of: suffix, with: "")
+        }
+        cleanQuery = cleanQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanQuery.isEmpty else { return nil }
+
+        var searchComp = URLComponents(string: "https://ja.wikipedia.org/w/api.php")
+        searchComp?.queryItems = [
+            URLQueryItem(name: "action", value: "query"),
+            URLQueryItem(name: "generator", value: "search"),
+            URLQueryItem(name: "gsrsearch", value: cleanQuery),
+            URLQueryItem(name: "gsrlimit", value: String(max(1, min(3, maxResults)))),
+            URLQueryItem(name: "prop", value: "extracts|info"),
+            URLQueryItem(name: "exintro", value: "1"),
+            URLQueryItem(name: "explaintext", value: "1"),
+            URLQueryItem(name: "exchars", value: "360"),
+            URLQueryItem(name: "inprop", value: "url"),
+            URLQueryItem(name: "format", value: "json")
+        ]
+        guard let url = searchComp?.url else { return nil }
+
+        var req = URLRequest(url: url, timeoutInterval: 6)
+        req.setValue("TalkWithAI/1.0 (iOS on-device voice assistant)", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let queryObj = json["query"] as? [String: Any],
+                  let pages = queryObj["pages"] as? [String: [String: Any]] else {
+                return nil
+            }
+            let sorted = pages.values.sorted {
+                (($0["index"] as? Int) ?? 99) < (($1["index"] as? Int) ?? 99)
+            }
+            var hits: [WebSearchHit] = []
+            for page in sorted.prefix(maxResults) {
+                let title = (page["title"] as? String) ?? ""
+                let extract = ((page["extract"] as? String) ?? "")
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let fullurl = (page["fullurl"] as? String) ?? "https://ja.wikipedia.org/"
+                guard !title.isEmpty, !extract.isEmpty else { continue }
+                hits.append(WebSearchHit(
+                    title: "\(title)（Wikipedia）",
+                    url: fullurl,
+                    snippet: extract,
+                    pageExcerpt: nil
+                ))
+            }
+            return hits.isEmpty ? nil : hits
+        } catch {
+            return nil
+        }
+    }
+
+    private static func parseRSSItems(xml: String, maxResults: Int) -> [WebSearchHit] {
+        guard let itemRegex = try? NSRegularExpression(pattern: "<item>([\\s\\S]*?)</item>", options: []) else {
+            return []
+        }
+        let nsXML = xml as NSString
+        let matches = itemRegex.matches(in: xml, range: NSRange(location: 0, length: nsXML.length))
+        var hits: [WebSearchHit] = []
+
+        func extractTag(_ tag: String, from block: String) -> String {
+            guard let regex = try? NSRegularExpression(pattern: "<\(tag)[^>]*>([\\s\\S]*?)</\(tag)>", options: []),
+                  let m = regex.firstMatch(in: block, range: NSRange(location: 0, length: (block as NSString).length)),
+                  let r = Range(m.range(at: 1), in: block) else {
+                return ""
+            }
+            return String(block[r])
+                .replacingOccurrences(of: "<![CDATA[", with: "")
+                .replacingOccurrences(of: "]]>", with: "")
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        for m in matches.prefix(maxResults) {
+            guard let range = Range(m.range(at: 1), in: xml) else { continue }
+            let block = String(xml[range])
+            let title = extractTag("title", from: block)
+            let link = extractTag("link", from: block)
+            let pubDate = extractTag("pubDate", from: block)
+            let source = extractTag("source", from: block)
+            guard !title.isEmpty else { continue }
+            let meta = [source, pubDate].filter { !$0.isEmpty }.joined(separator: " / ")
+            hits.append(WebSearchHit(
+                title: title,
+                url: link.isEmpty ? "https://news.google.com/" : link,
+                snippet: meta.isEmpty ? title : "\(title)（\(meta)）",
+                pageExcerpt: nil
+            ))
+        }
+        return hits
     }
 }

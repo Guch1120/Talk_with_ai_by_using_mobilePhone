@@ -59,8 +59,13 @@ actor IrodoriCoreMLEngine {
     static let activeModelKindKey = "irodori.coreml.activeKind"
     static let useFastDecoderKey = "irodori.coreml.useFastDecoder"
     static let compactMemoryKey = "irodori.coreml.compactMemory"
+    static let multiSpeakerCacheEnabledKey = "irodori.coreml.multiSpeakerCacheEnabled"
     static let autoLockedWavURL = rootDirectory.appending(path: "auto_locked_coreml_voice.wav")
     static let autoLockedSignatureKey = "irodori.coreml.autoLockedSignature"
+
+    static var isMultiSpeakerCacheEnabled: Bool {
+        UserDefaults.standard.bool(forKey: multiSpeakerCacheEnabledKey)
+    }
 
     let store: IrodoriV5ModelStore
 
@@ -180,12 +185,11 @@ actor IrodoriCoreMLEngine {
     }
 
     private func evictIfNeeded(keeping key: String) async {
-        // Under memory pressure (e.g. while an LLM is also resident), keep only 1 cached speaker
-        // so Core ML / ANE always has headroom to build execution plans (style_condition, DiT, etc.).
+        // Respect user's multi-speaker cache toggle; default is 1 speaker (maximum ANE/memory stability).
+        // Under memory pressure (e.g. while an LLM is also resident), also cap to 1 speaker automatically.
         let availableBytes = Int64(os_proc_available_memory())
-        let dynamicLimit: Int = (availableBytes > 0 && availableBytes < 2_500 * 1_048_576)
-            ? 1
-            : Self.maxCachedSpeakers
+        let allowMulti = Self.isMultiSpeakerCacheEnabled && !(availableBytes > 0 && availableBytes < 2_500 * 1_048_576)
+        let dynamicLimit: Int = allowMulti ? Self.maxCachedSpeakers : 1
         while enginesByRefKey.count > dynamicLimit {
             guard let oldest = engineLRU.first(where: { $0 != key }) else { break }
             engineLRU.removeAll { $0 == oldest }

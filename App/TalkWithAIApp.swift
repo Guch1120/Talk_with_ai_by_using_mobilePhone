@@ -103,6 +103,7 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var cascadeFullDuplexAECActive = false
     @Published private(set) var cascadeFullDuplexBargeInCount = 0
     @Published private(set) var cascadeFullDuplexASRMode = "未起動"
+    @Published private(set) var cascadeFullDuplexTurnTelemetry = ""
     @Published private(set) var cascadeFullDuplexLastError: String?
     @Published private(set) var playbackAudioLevel: Float = 0
     @Published private(set) var isPlayingTTSAudio = false
@@ -1172,6 +1173,10 @@ final class AudioProbe: ObservableObject {
             self.playbackAudioLevel = level
             self.isPlayingTTSAudio = level > 0.015
         }
+        cascadeFullDuplexEngine.onTurnTelemetry = { [weak self] summary in
+            guard let self else { return }
+            self.cascadeFullDuplexTurnTelemetry = summary
+        }
 
         do {
             let preferAppleLiveASR = (speechModels.transcriptionModel == nil && !useDirectAudioInput)
@@ -1202,6 +1207,7 @@ final class AudioProbe: ObservableObject {
         isCascadeFullDuplexActive = false
         cascadeFullDuplexAECActive = false
         cascadeFullDuplexASRMode = "停止中"
+        cascadeFullDuplexTurnTelemetry = ""
         cascadeFullDuplexState = .idle
         cascadeFullDuplexInputLevel = 0
         cascadeFullDuplexActiveUserText = nil
@@ -1739,6 +1745,9 @@ final class AudioProbe: ObservableObject {
                 "state": cascadeFullDuplexState.rawValue,
                 "aec_active": cascadeFullDuplexAECActive,
                 "asr_mode": cascadeFullDuplexASRMode,
+                "turn_telemetry": cascadeFullDuplexTurnTelemetry,
+                "silero_vad_active": cascadeFullDuplexEngine.isSileroVADActive,
+                "smart_turn_active": cascadeFullDuplexEngine.isSmartTurnActive,
                 "input_level": cascadeFullDuplexInputLevel,
                 "noise_floor_db": cascadeFullDuplexNoiseFloorDB,
                 "barge_in_count": cascadeFullDuplexBargeInCount,
