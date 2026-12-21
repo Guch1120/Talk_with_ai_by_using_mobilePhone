@@ -1280,6 +1280,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             }
         }
 
+        let dynamicDelta = sensitivity.bargeInEchoDeltaDB
         if isAIBusy {
             aiBusyElapsedMs += durationMs
             // Ignore initial 400ms speaker startup transient while hardware AEC converges,
