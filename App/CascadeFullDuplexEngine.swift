@@ -73,12 +73,22 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
     }
 
     /// Silero neural VAD speech probability required to trigger barge-in while AI is speaking.
-    /// Tuned lower than raw speech onset because VoiceProcessingIO AEC ducks mic gain during playback.
+    /// Tuned lower than raw speech onset because VoiceProcessingIO AEC ducks/filters mic signal during playback.
     var bargeInVadThreshold: Float {
         switch self {
-        case .low: return 0.60
-        case .medium: return 0.45
-        case .high: return 0.32
+        case .low: return 0.45
+        case .medium: return 0.30
+        case .high: return 0.20
+        }
+    }
+
+    /// Extra dB above the live AI-playback echo floor to trigger energy-based barge-in even if
+    /// AEC spectral distortion lowers Silero VAD probability.
+    var bargeInEchoDeltaDB: Float {
+        switch self {
+        case .low: return 12.0
+        case .medium: return 8.0
+        case .high: return 5.0
         }
     }
 
@@ -138,6 +148,9 @@ final class CascadeFullDuplexAudioEngine {
     private(set) var isSmartTurnActive = false
     private(set) var lastSmartTurnSummary = "準備中..."
     var tapCallbackCount: Int { tapProcessor.tapCallbackCountSnapshot }
+    var debugDiagnostics: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float) {
+        tapProcessor.debugDiagnosticsSnapshot
+    }
 
     private let tapProcessor = FullDuplexTapProcessor()
     private(set) var isRunning = false
@@ -864,7 +877,9 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var isAIBusy = false
     private var isUserSpeaking = false
     private var noiseFloorDB: Float = -50.0
-    private var calibrationRemainingMs: Double = 350.0
+    private var aiEchoFloorDB: Float = -52.0
+    private var latestRMSDB: Float = -60.0
+    private var calibrationRemainingMs: Double = 200.0
     private var calibrationSamples = 0
     private var calibrationSumDB: Float = 0
     private var speechOnsetMs: Double = 0
@@ -878,6 +893,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return tapCallbackCount
+    }
+
+    var debugDiagnosticsSnapshot: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (latestRMSDB, latestNeuralSpeechProb, aiEchoFloorDB)
     }
 
     // Neural VAD (Silero via FluidAudio) & Smart Turn v3.2 state
@@ -937,7 +958,9 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.isAIBusy = false
         self.isUserSpeaking = false
         self.noiseFloorDB = -50.0
-        self.calibrationRemainingMs = 350.0
+        self.aiEchoFloorDB = -52.0
+        self.latestRMSDB = -60.0
+        self.calibrationRemainingMs = 200.0
         self.calibrationSamples = 0
         self.calibrationSumDB = 0
         self.speechOnsetMs = 0
@@ -1023,6 +1046,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             self.speechOnsetMs = 0
             self.silenceDurationMs = 0
             self.bargeInHoldAccumMs = 0
+            // Reset AI echo floor to current ambient noise floor so energy-based barge-in adapts quickly.
+            self.aiEchoFloorDB = self.noiseFloorDB
             self.utterancePCM16k.removeAll(keepingCapacity: true)
         }
         lock.unlock()
@@ -1130,6 +1155,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
 
         lock.lock()
         tapCallbackCount += 1
+        latestRMSDB = rmsDB
         let durationMs = (Double(frameLength) / sampleRate) * 1000.0
 
         // Feed 16 kHz Float32 ring buffer (trailing 8s for Smart Turn v3.2) and 4096-sample Silero VAD chunks.
@@ -1190,21 +1216,31 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let speechThreshold = max(-46.0, noiseFloorDB + 9.0)
         let releaseThreshold = speechThreshold - 3.5
 
+        // Track live echo floor while AI is speaking (slow upward/downward EMA) so sudden user speech
+        // above residual speaker echo always triggers barge-in even if AEC spectral shaping drops Silero prob.
+        if isAIBusy {
+            let clampedEcho = max(-68.0, min(-28.0, rmsDB))
+            if rmsDB < aiEchoFloorDB + sensitivity.bargeInEchoDeltaDB {
+                aiEchoFloorDB = aiEchoFloorDB * 0.92 + clampedEcho * 0.08
+            }
+        }
+
         // Prefer Silero neural VAD when available (immune to fluctuating ambient noise),
-        // with a minimal RMS floor (-56 dB) to reject digital silence.
+        // and combine Silero OR energy-above-echo-floor for reliable barge-in under AEC ducking.
         let isSpeechDetected: Bool
         let isSilenceDetected: Bool
         let isBargeInDetected: Bool
+        let energyBargeInThreshold = max(-42.0, aiEchoFloorDB + sensitivity.bargeInEchoDeltaDB)
+        let energyBargeIn = (rmsDB >= energyBargeInThreshold)
         if neuralVADAvailable {
             isSpeechDetected = (latestNeuralSpeechProb >= 0.50) && (rmsDB >= -56.0)
             isSilenceDetected = (latestNeuralSpeechProb < 0.32) || (rmsDB < -58.0)
-            // Keep RMS floor at -56 dB for barge-in too, since VoiceProcessingIO AEC ducks mic gain during AI playback.
-            isBargeInDetected = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold) && (rmsDB >= -56.0)
+            let neuralBargeIn = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold) && (rmsDB >= -56.0)
+            isBargeInDetected = neuralBargeIn || energyBargeIn
         } else {
             isSpeechDetected = (rmsDB >= speechThreshold)
             isSilenceDetected = (rmsDB < releaseThreshold)
-            let bargeInThreshold = max(-48.0, speechThreshold + sensitivity.bargeInMarginDB)
-            isBargeInDetected = (rmsDB >= bargeInThreshold)
+            isBargeInDetected = energyBargeIn
         }
 
         if isAIBusy {

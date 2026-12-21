@@ -1211,6 +1211,14 @@ final class AudioProbe: ObservableObject {
             cascadeFullDuplexASRMode = cascadeFullDuplexEngine.activeASRModeLabel
             cascadeFullDuplexState = .calibrating
             standaloneStatus = cascadeFullDuplexState.displayLabel
+
+            // Hard safety timeout: never stay stuck in `.calibrating` beyond 1.0s.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1000))
+                guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexState == .calibrating else { return }
+                self.cascadeFullDuplexState = .listening
+                self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+            }
         } catch {
             isCascadeFullDuplexActive = false
             cascadeFullDuplexAECActive = false
@@ -1405,13 +1413,19 @@ final class AudioProbe: ObservableObject {
         defer { llmTask.cancel() }
 
         var firstAudioSeconds: Double?
+        var firstLLMPhraseSeconds: Double?
+        var firstTTSSynthesisSeconds: Double?
         let playbackTask = Task { @MainActor in
             for await item in waveStream {
                 try Task.checkCancellation()
                 if firstAudioSeconds == nil {
                     let ttfa = ProcessInfo.processInfo.systemUptime - turnStart
                     firstAudioSeconds = ttfa
-                    self.lastLatencySummary = String(format: "初声 %.2f秒（全二重）", ttfa)
+                    if let llmSec = firstLLMPhraseSeconds, let ttsSec = firstTTSSynthesisSeconds {
+                        self.lastLatencySummary = String(format: "LLM %.2fs ・ TTS %.2fs ・ 初声 %.2fs（全二重）", llmSec, ttsSec, ttfa)
+                    } else {
+                        self.lastLatencySummary = String(format: "初声 %.2f秒（全二重）", ttfa)
+                    }
                 }
                 self.cascadeFullDuplexState = .aiSpeaking
                 self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
@@ -1485,7 +1499,14 @@ final class AudioProbe: ObservableObject {
                     let chunk = pendingIrodoriText
                     pendingIrodoriText = ""
                     emittedFirstIrodoriChunk = true
+                    if firstLLMPhraseSeconds == nil {
+                        firstLLMPhraseSeconds = ProcessInfo.processInfo.systemUptime - turnStart
+                    }
+                    let ttsStart = ProcessInfo.processInfo.systemUptime
                     let wav = try await synthesizeTurn(chunk, emotion: activeEmotion)
+                    if firstTTSSynthesisSeconds == nil {
+                        firstTTSSynthesisSeconds = ProcessInfo.processInfo.systemUptime - ttsStart
+                    }
                     try Task.checkCancellation()
                     let displayChunk = SpeechTextPreprocessor.cleanForDisplay(chunk)
                     waveContinuation.yield((wav: wav, emotion: activeEmotion, displayChunk: displayChunk))
@@ -1525,7 +1546,11 @@ final class AudioProbe: ObservableObject {
 
         let totalSeconds = ProcessInfo.processInfo.systemUptime - turnStart
         if let ttfa = firstAudioSeconds {
-            lastLatencySummary = String(format: "初声 %.2f秒 ・ 全体 %.2f秒（全二重）", ttfa, totalSeconds)
+            if let llmSec = firstLLMPhraseSeconds, let ttsSec = firstTTSSynthesisSeconds {
+                lastLatencySummary = String(format: "LLM %.2fs ・ TTS %.2fs ・ 初声 %.2fs ・ 全体 %.2fs", llmSec, ttsSec, ttfa, totalSeconds)
+            } else {
+                lastLatencySummary = String(format: "初声 %.2f秒 ・ 全体 %.2f秒（全二重）", ttfa, totalSeconds)
+            }
         } else {
             lastLatencySummary = String(format: "全体 %.2f秒（全二重）", totalSeconds)
         }
@@ -1770,6 +1795,9 @@ final class AudioProbe: ObservableObject {
                 "silero_vad_active": cascadeFullDuplexEngine.isSileroVADActive,
                 "smart_turn_active": cascadeFullDuplexEngine.isSmartTurnActive,
                 "tap_callback_count": cascadeFullDuplexEngine.tapCallbackCount,
+                "latest_rms_db": cascadeFullDuplexEngine.debugDiagnostics.rmsDB,
+                "latest_silero_prob": cascadeFullDuplexEngine.debugDiagnostics.sileroProb,
+                "ai_echo_floor_db": cascadeFullDuplexEngine.debugDiagnostics.echoFloorDB,
                 "input_level": cascadeFullDuplexInputLevel,
                 "noise_floor_db": cascadeFullDuplexNoiseFloorDB,
                 "barge_in_count": cascadeFullDuplexBargeInCount,

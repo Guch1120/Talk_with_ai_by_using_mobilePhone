@@ -1091,6 +1091,16 @@ private struct ConversationTab: View {
                     }
 
                     if speechModels.synthesisEngine == .irodoriCoreML {
+                        HStack {
+                            Label("TTSモデル", systemImage: "cpu")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(IrodoriCoreMLEngine.displayName(for: speechModels.activeCoreMLModel))\(speechModels.useCoreMLFastDecoder ? " + Fast 24kHz" : " + 標準 48kHz")")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+
                         Toggle(isOn: $multiSpeakerCacheEnabled) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("マルチ話者キャッシュ（掛け合い高速化）")
