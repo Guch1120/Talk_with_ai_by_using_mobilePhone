@@ -1201,6 +1201,12 @@ final class AudioProbe: ObservableObject {
             self.cascadeFullDuplexState = .userSpeaking
             self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
         }
+        cascadeFullDuplexEngine.onUserSpeechDiscarded = { [weak self] in
+            guard let self, self.isCascadeFullDuplexActive, !self.isStandaloneBusy else { return }
+            self.cascadeFullDuplexState = .listening
+            self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+            self.scheduleProactiveCheck()
+        }
         cascadeFullDuplexEngine.onBackchannelWindow = { [weak self] in
             guard let self,
                   self.isCascadeFullDuplexActive,
@@ -1399,6 +1405,7 @@ final class AudioProbe: ObservableObject {
                 self.cascadeFullDuplexEngine.setAIBusy(false)
                 self.cascadeFullDuplexState = .listening
                 self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                self.cascadeFullDuplexEngine.resetSileroStateIfNeeded()
                 self.triggerPrefixWarmup()
                 self.scheduleProactiveCheck()
             } catch is CancellationError {
@@ -1467,11 +1474,25 @@ final class AudioProbe: ObservableObject {
         standaloneStatus = "自発発話を検討中（割り込み可）..."
 
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+        let hour = Calendar.current.component(.hour, from: Date())
+        let timeOfDayJA: String = switch hour {
+        case 5..<11: "朝"
+        case 11..<17: "昼"
+        case 17..<22: "夕方・夜"
+        default: "深夜"
+        }
+        let jaAngles = [
+            "直前の話題から連想するちょっとした疑問や別の切り口を1つ投げかけてください。",
+            "今は\(timeOfDayJA)なので、時間帯に合うちょっとした雑談や面白い豆知識を1文だけ話してみてください。",
+            "相手が思わず答えやすい軽い質問（最近のマイブーム、好きな食べ物、気になっていること等）を1つ聞いてみてください。",
+            "あなたのキャラクターらしいちょっとした独り言や、ふと思いついた面白い話を1文だけ話しかけてください。"
+        ]
+        let angle = jaAngles.randomElement() ?? jaAngles[0]
         let proactivePrompt: String
         if language == "en" {
-            proactivePrompt = "(It has been quiet for about \(idleSeconds) seconds. Start a brief, warm 1-sentence remark or gentle question fitting your character and recent context. Output [SILENT] only if speaking now would clearly interrupt.)"
+            proactivePrompt = "(It has been quiet for about \(idleSeconds) seconds. Bring up a fresh, interesting 1-sentence remark or lighthearted question fitting your character. Do not repeat earlier greetings. Output [SILENT] only if speaking now would clearly interrupt.)"
         } else {
-            proactivePrompt = "（相手と約\(idleSeconds)秒間静かな時間が続いています。直前の会話の流れやあなたのキャラクターを踏まえ、自然で優しい短い一言（1文）を話しかけてください。どうしても話しかけるべきでない場合だけ「[SILENT]」と出力してください。）"
+            proactivePrompt = "（約\(idleSeconds)秒間静かな時間が続いています。\(angle) ※直前の自分の発言と同じ表現や「ゆっくりしていってね」等の定型挨拶は繰り返さず、1〜2文で自然に話しかけてください。どうしても話しかけるべきでない場合だけ「[SILENT]」と出力してください。）"
         }
 
         cascadeFullDuplexTurnTask = Task { @MainActor [weak self] in

@@ -123,6 +123,7 @@ final class CascadeFullDuplexAudioEngine {
     var onPartialTranscript: ((String) -> Void)?
     var onCalibrationFinished: (() -> Void)?
     var onUserSpeechStarted: (() -> Void)?
+    var onUserSpeechDiscarded: (() -> Void)?
     var onUserUtteranceReady: ((FullDuplexUtterance) -> Void)?
     var onBackchannelWindow: (() -> Void)?
     var onBargeInDetected: (() -> Void)?
@@ -136,6 +137,7 @@ final class CascadeFullDuplexAudioEngine {
     private var inputSinkNode: AVAudioSinkNode?
     private var playbackFormat: AVAudioFormat?
     private let playbackQueueBuffer = DuplexAudioPlaybackQueue()
+    private var playbackEpoch: UInt64 = 0
     private var playbackMeterTask: Task<Void, Never>?
     private var inputWatchdogTask: Task<Void, Never>?
     private let captureQueue = DispatchQueue(label: "cascade.fullduplex.capture", qos: .userInitiated)
@@ -502,8 +504,10 @@ final class CascadeFullDuplexAudioEngine {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    /// Immediately halts any playing TTS audio (<10ms) without stopping the audio engine or AEC.
+    /// Immediately halts any playing TTS audio (<10ms) without stopping the audio engine or AEC,
+    /// and bumps `playbackEpoch` so any late-arriving TTS chunk from a cancelled turn is dropped.
     func stopPlaybackImmediately() {
+        playbackEpoch &+= 1
         playbackMeterTask?.cancel()
         playbackMeterTask = nil
         playbackQueueBuffer.clear()
@@ -513,6 +517,8 @@ final class CascadeFullDuplexAudioEngine {
     /// Plays a WAV chunk through the persistent VoiceProcessingIO AVAudioSourceNode so hardware AEC
     /// uses this playback stream as its echo-cancellation reference.
     func playWAVChunk(_ wavData: Data, emotion: SpeechEmotion = .neutral) async throws {
+        try Task.checkCancellation()
+        let startEpoch = playbackEpoch
         guard isRunning,
               let engine,
               let targetFormat = playbackFormat else {
@@ -532,6 +538,12 @@ final class CascadeFullDuplexAudioEngine {
             bufferToPlay = converted
         } else {
             throw ConversationError.message("再生フォーマットへの変換に失敗しました")
+        }
+
+        // Re-check cancellation and epoch right before enqueueing so barge-in never leaks a trailing chunk.
+        try Task.checkCancellation()
+        guard startEpoch == playbackEpoch, isRunning else {
+            throw CancellationError()
         }
 
         let frameCount = Int(bufferToPlay.frameLength)
@@ -683,19 +695,33 @@ final class CascadeFullDuplexAudioEngine {
                 onUserUtteranceReady?(.text(finalText))
                 return
             }
-            // If Apple Live ASR returned empty despite real audio (>250ms), fall back to PCM recognition.
-            if capturedPCM16k.count >= 8_000 {
+            // If Apple Live ASR returned empty despite real audio (>200ms), fall back to PCM recognition.
+            if capturedPCM16k.count >= 6_400 {
                 onUserUtteranceReady?(.pcm16k(capturedPCM16k))
                 return
             }
             tapProcessor.markSpeechIdle()
+            resetSileroStateIfNeeded()
+            onUserSpeechDiscarded?()
         } else {
-            // Local ASR mode (WhisperKit / FluidAudio): require at least ~220ms of audio.
-            guard capturedPCM16k.count >= 7_000 else {
+            // Local ASR mode (WhisperKit / FluidAudio): require at least ~200ms of audio.
+            guard capturedPCM16k.count >= 6_400 else {
                 tapProcessor.markSpeechIdle()
+                resetSileroStateIfNeeded()
+                onUserSpeechDiscarded?()
                 return
             }
             onUserUtteranceReady?(.pcm16k(capturedPCM16k))
+        }
+    }
+
+    /// Resets Silero VAD's internal RNN hidden state between turns to prevent long-session drift.
+    func resetSileroStateIfNeeded() {
+        guard isSileroVADActive, let manager = vadManager else { return }
+        Task { @MainActor [weak self] in
+            let fresh = await manager.makeStreamState()
+            guard let self, self.isRunning else { return }
+            self.vadStreamState = fresh
         }
     }
 
