@@ -105,6 +105,7 @@ enum LLMSamplingPreset: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct LLMGenerationSettings: Sendable, Equatable {
+    static let autoContextSizeKey = "llm.autoContextSize"
     static let contextSizeTokensKey = "llm.contextSizeTokens"
     static let thinkingEnabledKey = "llm.thinkingEnabled"
     static let thinkingBudgetTokensKey = "llm.thinkingBudgetTokens"
@@ -117,9 +118,28 @@ struct LLMGenerationSettings: Sendable, Equatable {
 
     static let defaultContextSizeTokens = 2048
     static let contextSizeOptions = [1024, 2048, 4096, 8192]
-    static let defaultMaxResponseTokens = 192
+    static let defaultMaxResponseTokens = 256
     static let defaultThinkingBudgetTokens = 384
 
+    /// Computes a safe, responsive context window based on device RAM and remaining Jetsam headroom.
+    static func recommendedContextSize(
+        availableBytes: Int64 = Int64(os_proc_available_memory()),
+        physicalBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        let gb: Int64 = 1_073_741_824
+        if physicalBytes >= UInt64(8 * gb) && availableBytes >= Int64(2.2 * Double(gb)) {
+            return 8192
+        }
+        if physicalBytes >= UInt64(6 * gb) && availableBytes >= Int64(1.1 * Double(gb)) {
+            return 4096
+        }
+        if availableBytes >= Int64(0.6 * Double(gb)) {
+            return 2048
+        }
+        return 1024
+    }
+
+    let autoContextSize: Bool
     let contextSizeTokens: Int
     let thinkingEnabled: Bool
     let thinkingBudgetTokens: Int
@@ -132,8 +152,10 @@ struct LLMGenerationSettings: Sendable, Equatable {
 
     static func load(from defaults: UserDefaults = .standard) -> LLMGenerationSettings {
         let preset = LLMSamplingPreset.natural.values
+        let autoCtx = defaults.object(forKey: autoContextSizeKey) as? Bool ?? true
         let rawCtx = defaults.object(forKey: contextSizeTokensKey) as? Int ?? defaultContextSizeTokens
-        let ctxSize = contextSizeOptions.contains(rawCtx) ? rawCtx : min(8192, max(1024, rawCtx))
+        let manualCtx = contextSizeOptions.contains(rawCtx) ? rawCtx : min(8192, max(1024, rawCtx))
+        let ctxSize = autoCtx ? recommendedContextSize() : manualCtx
         let thinking = defaults.object(forKey: thinkingEnabledKey) as? Bool ?? false
         let rawThinkBudget = defaults.object(forKey: thinkingBudgetTokensKey) as? Int ?? defaultThinkingBudgetTokens
         let thinkBudget = min(2048, max(128, rawThinkBudget))
@@ -145,6 +167,7 @@ struct LLMGenerationSettings: Sendable, Equatable {
         let minP = defaults.object(forKey: minPKey) as? Double ?? preset.minP
         let repeatPenalty = defaults.object(forKey: repeatPenaltyKey) as? Double ?? preset.repeatPenalty
         return LLMGenerationSettings(
+            autoContextSize: autoCtx,
             contextSizeTokens: ctxSize,
             thinkingEnabled: thinking,
             thinkingBudgetTokens: thinkBudget,
@@ -1069,9 +1092,11 @@ private final class GGUFSession: @unchecked Sendable {
         let settings = LLMGenerationSettings.load()
         let effectiveThinking = forceDisableThinking ? false : settings.thinkingEnabled
         let rawLimit = maxTokensOverride ?? settings.effectiveGenerationLimit
-        let generationLimit = min(contextSize - 256, max(16, rawLimit))
-        let budget = contextSize - generationLimit
-        var tokens = [llama_token](repeating: 0, count: budget)
+        // Dynamic budget: always reserve at least a minimum reply window, allow prompt (including
+        // web search snippets) to use remaining context, and give all leftover context to generation.
+        let minOutputReserve = min(max(64, rawLimit), max(96, min(384, contextSize / 4)))
+        let maxInputBudget = max(256, contextSize - minOutputReserve)
+        var tokens = [llama_token](repeating: 0, count: maxInputBudget)
         var promptCount: Int32 = 0
         for dropped in 0...history.count {
             let prompt = formatPrompt(
@@ -1080,13 +1105,30 @@ private final class GGUFSession: @unchecked Sendable {
                 history: history.dropFirst(dropped),
                 thinkingEnabled: effectiveThinking
             )
-            promptCount = llama_tokenize(vocabulary, prompt, Int32(prompt.utf8.count), &tokens, Int32(budget), true, true)
+            promptCount = llama_tokenize(vocabulary, prompt, Int32(prompt.utf8.count), &tokens, Int32(maxInputBudget), true, true)
             if promptCount > 0 { break }
+        }
+        // If still over budget (e.g. long web search snippets), progressively trim user payload so it never fails silently.
+        if promptCount <= 0 && user.count > 160 {
+            for ratio in [0.75, 0.55, 0.35, 0.2] {
+                let keepLen = max(120, Int(Double(user.count) * ratio))
+                let trimmedUser = String(user.prefix(keepLen)) + "\n…（コンテキスト長に合わせて検索・入力の一部を自動省略しました）"
+                let prompt = formatPrompt(
+                    system: system,
+                    user: trimmedUser,
+                    history: ArraySlice<ConversationTurn>(),
+                    thinkingEnabled: effectiveThinking
+                )
+                promptCount = llama_tokenize(vocabulary, prompt, Int32(prompt.utf8.count), &tokens, Int32(maxInputBudget), true, true)
+                if promptCount > 0 { break }
+            }
         }
         guard promptCount > 0 else {
             throw ConversationError.message("入力が長すぎます。システムプロンプトやメモリを短くしてください")
         }
         let promptTokens = Array(tokens.prefix(Int(promptCount)))
+        let remainingContext = max(32, contextSize - promptTokens.count)
+        let generationLimit = min(remainingContext, max(16, rawLimit))
         let memory = llama_get_memory(context)
         var reused = 0
         let maxReusable = max(0, promptTokens.count - 1)
@@ -1341,13 +1383,17 @@ private final class GGUFSession: @unchecked Sendable {
         var lastPartialLength = 0
         var lastPartialTime: TimeInterval = 0
         var detectedToolCall = false
+        var hitEOG = false
         for _ in 0..<generationLimit {
             if Task.isCancelled {
                 cachedTokens.removeAll()
                 throw CancellationError()
             }
             let token = llama_sampler_sample(sampler, context, -1)
-            if llama_vocab_is_eog(vocabulary, token) { break }
+            if llama_vocab_is_eog(vocabulary, token) {
+                hitEOG = true
+                break
+            }
             generatedTokens.append(token)
             var piece = [CChar](repeating: 0, count: 256)
             let count = llama_token_to_piece(vocabulary, token, &piece, 256, 0, includeSpecialTokens)
@@ -1419,7 +1465,8 @@ private final class GGUFSession: @unchecked Sendable {
         }
 
         let raw = String(decoding: bytes, as: UTF8.self)
-        let response = Self.stripThinking(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        let hitTokenLimit = !hitEOG && generatedTokens.count >= generationLimit
+        var response = Self.stripThinking(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         let isToolOutput = detectedToolCall || (toolTriggerLiteral.map { response.contains($0) } ?? false)
         if !isToolOutput {
             if let onPartialText, !response.isEmpty {
@@ -1430,10 +1477,16 @@ private final class GGUFSession: @unchecked Sendable {
                 let tail = String(response[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !tail.isEmpty { onPhrase(tail) }
             }
+            if hitTokenLimit, !response.isEmpty, toolTriggerLiteral == nil, grammar == nil {
+                let spokenNotice = "出力トークンの上限に達したため、ここで区切りました。"
+                onPhrase?(spokenNotice)
+                response += "\n（出力トークン上限 \(generationLimit) に達したため途中で終了しました）"
+                onPartialText?(response)
+            }
         }
         if response.isEmpty {
-            if Self.hasOpenThinkingBlock(raw) {
-                throw ConversationError.message("思考が長すぎて回答まで到達しませんでした。応答上限トークンを増やすか思考モードをオフにしてください")
+            if Self.hasOpenThinkingBlock(raw) || hitTokenLimit {
+                throw ConversationError.message("出力トークン数の上限（\(generationLimit)）に達したため、応答を完了できませんでした。応答上限トークンを増やすか思考モードをオフにしてください")
             }
             throw ConversationError.message("LLMの応答が空です")
         }

@@ -54,18 +54,18 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
     /// to avoid residual speaker echo triggering false barge-in.
     var bargeInMarginDB: Float {
         switch self {
-        case .low: return 11.0
-        case .medium: return 7.0
-        case .high: return 3.0
+        case .low: return 10.0
+        case .medium: return 6.0
+        case .high: return 2.5
         }
     }
 
     /// Continuous speech duration (ms) required to confirm barge-in.
     var bargeInHoldMs: Double {
         switch self {
-        case .low: return 320.0
-        case .medium: return 240.0
-        case .high: return 170.0
+        case .low: return 300.0
+        case .medium: return 220.0
+        case .high: return 150.0
         }
     }
 
@@ -73,6 +73,14 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
         let raw = UserDefaults.standard.string(forKey: userDefaultsKey) ?? ""
         return BargeInSensitivity(rawValue: raw) ?? .medium
     }
+}
+
+/// Captured user utterance from the full-duplex engine: either live-recognized text
+/// (Apple on-device SFSpeechRecognizer) or raw 16 kHz mono Int16 PCM for local ASR
+/// (WhisperKit / FluidAudio / fallback).
+enum FullDuplexUtterance: Sendable {
+    case text(String)
+    case pcm16k(Data)
 }
 
 /// Persistent single-AVAudioEngine full-duplex audio I/O with hardware AEC (VoiceProcessingIO),
@@ -84,10 +92,9 @@ final class CascadeFullDuplexAudioEngine {
 
     var onPartialTranscript: ((String) -> Void)?
     var onUserSpeechStarted: (() -> Void)?
-    var onUserSpeechEnded: ((String) -> Void)?
+    var onUserUtteranceReady: ((FullDuplexUtterance) -> Void)?
     var onBargeInDetected: (() -> Void)?
     var onInputLevel: ((Float, Float) -> Void)? // (normalized 0...1, noiseFloorDB)
-    var onEngineError: ((String) -> Void)?
 
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
@@ -100,10 +107,13 @@ final class CascadeFullDuplexAudioEngine {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var latestPartialText = ""
     private var recognitionGeneration: UInt64 = 0
+    private var pendingFinalContinuation: CheckedContinuation<String, Never>?
 
     private let tapProcessor = FullDuplexTapProcessor()
     private(set) var isRunning = false
     private(set) var isVoiceProcessingActive = false
+    private(set) var isUsingAppleLiveASR = false
+    private(set) var activeASRModeLabel = "未起動"
 
     private var localeIdentifier: String {
         UserDefaults.standard.string(forKey: "conversation.language") == "en" ? "en-US" : "ja-JP"
@@ -122,6 +132,7 @@ final class CascadeFullDuplexAudioEngine {
     }
 
     func start(
+        preferAppleLiveASR: Bool,
         sensitivity: BargeInSensitivity,
         endOfTurnSilenceMs: Double
     ) async throws {
@@ -130,13 +141,24 @@ final class CascadeFullDuplexAudioEngine {
         guard await AVAudioApplication.requestRecordPermission() else {
             throw ConversationError.message("iPhoneの設定でマイクを許可してください")
         }
-        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
-              let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier)),
-              speechRecognizer.isAvailable,
-              speechRecognizer.supportsOnDeviceRecognition else {
-            throw ConversationError.message("オンデバイス音声認識（SFSpeechRecognizer）を利用できません")
+
+        // Try Apple on-device live ASR if preferred; automatically request permission if undetermined,
+        // and gracefully fall back to 16 kHz PCM capture (WhisperKit / FluidAudio / offline ASR) otherwise.
+        var resolvedRecognizer: SFSpeechRecognizer?
+        if preferAppleLiveASR {
+            if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+                _ = await ConversationSpeech.authorize()
+            }
+            if SFSpeechRecognizer.authorizationStatus() == .authorized,
+               let candidate = SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier)),
+               candidate.isAvailable,
+               candidate.supportsOnDeviceRecognition {
+                resolvedRecognizer = candidate
+            }
         }
-        recognizer = speechRecognizer
+        recognizer = resolvedRecognizer
+        isUsingAppleLiveASR = (resolvedRecognizer != nil)
+        activeASRModeLabel = isUsingAppleLiveASR ? "Apple Live ASR" : "ローカルASR (PCM)"
 
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
@@ -175,15 +197,10 @@ final class CascadeFullDuplexAudioEngine {
         audioEngine.attach(player)
         audioEngine.attach(timePitch)
         audioEngine.connect(player, to: timePitch, format: fixedPlaybackFormat)
-        audioEngine.connect(timePitch, to: audioEngine.mainMixerNode, format: fixedPlaybackFormat)
-
-        let tapFormat = inputNode.outputFormat(forBus: 0)
-        guard tapFormat.sampleRate > 0, tapFormat.channelCount > 0 else {
-            throw ConversationError.message("マイク入力フォーマットを取得できません")
-        }
+        // Use `format: nil` into mainMixerNode so VoiceProcessingIO output bus format negotiates safely.
+        audioEngine.connect(timePitch, to: audioEngine.mainMixerNode, format: nil)
 
         tapProcessor.configure(
-            sampleRate: tapFormat.sampleRate,
             sensitivity: sensitivity,
             endOfTurnSilenceMs: endOfTurnSilenceMs,
             onSpeechStart: { [weak self] in
@@ -191,9 +208,9 @@ final class CascadeFullDuplexAudioEngine {
                     self?.onUserSpeechStarted?()
                 }
             },
-            onSpeechEnd: { [weak self] in
+            onSpeechEnd: { [weak self] pcm16k in
                 Task { @MainActor [weak self] in
-                    self?.handleDetectedSpeechEnd()
+                    await self?.handleDetectedSpeechEnd(capturedPCM16k: pcm16k)
                 }
             },
             onBargeIn: { [weak self] in
@@ -209,7 +226,8 @@ final class CascadeFullDuplexAudioEngine {
         )
 
         let processor = tapProcessor
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { buffer, _ in
+        // Passing `format: nil` avoids VoiceProcessingIO hardware format mismatch exceptions on multi-mic iPhones.
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
             processor.process(buffer: buffer)
         }
 
@@ -222,12 +240,16 @@ final class CascadeFullDuplexAudioEngine {
         playbackFormat = fixedPlaybackFormat
         isRunning = true
 
-        startFreshRecognitionSession(flushPreRoll: false)
+        if isUsingAppleLiveASR {
+            startFreshRecognitionSession(flushPreRoll: false)
+        }
     }
 
     func stop() {
         isRunning = false
         isVoiceProcessingActive = false
+        isUsingAppleLiveASR = false
+        activeASRModeLabel = "停止中"
         stopPlaybackImmediately()
         cancelRecognitionSession()
 
@@ -313,31 +335,76 @@ final class CascadeFullDuplexAudioEngine {
     /// Manually commits the current utterance (useful in noisy environments).
     func commitCurrentUtteranceNow() {
         guard isRunning else { return }
-        tapProcessor.forceEndSpeech()
-        handleDetectedSpeechEnd()
+        let pcm = tapProcessor.forceEndSpeechAndExtractPCM()
+        Task { @MainActor [weak self] in
+            await self?.handleDetectedSpeechEnd(capturedPCM16k: pcm)
+        }
     }
 
     private func handleDetectedBargeIn() {
         guard isRunning else { return }
         stopPlaybackImmediately()
-        // Re-arm ASR with pre-roll audio so the very first syllables of the interruption are preserved.
-        startFreshRecognitionSession(flushPreRoll: true)
+        if isUsingAppleLiveASR {
+            // Re-arm ASR with pre-roll audio so the very first syllables of the interruption are preserved.
+            startFreshRecognitionSession(flushPreRoll: true)
+        } else {
+            tapProcessor.beginUtteranceFromPreRoll()
+        }
         onBargeInDetected?()
     }
 
-    private func handleDetectedSpeechEnd() {
+    private func handleDetectedSpeechEnd(capturedPCM16k: Data) async {
         guard isRunning else { return }
-        let captured = latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !captured.isEmpty else {
-            // False alarm (breath/noise with no recognized words): stay listening cleanly.
+
+        if isUsingAppleLiveASR {
+            // Give SFSpeechRecognizer a brief grace window (up to 350ms) to flush trailing words.
+            var text = latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty {
+                recognitionRequest?.endAudio()
+                text = await waitForFinalRecognition(timeoutMs: 350)
+            }
+            let finalText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            latestPartialText = ""
+            startFreshRecognitionSession(flushPreRoll: false)
+
+            if !finalText.isEmpty {
+                onUserUtteranceReady?(.text(finalText))
+                return
+            }
+            // If Apple Live ASR returned empty despite real audio (>250ms), fall back to PCM recognition.
+            if capturedPCM16k.count >= 8_000 {
+                onUserUtteranceReady?(.pcm16k(capturedPCM16k))
+                return
+            }
             tapProcessor.markSpeechIdle()
-            return
+        } else {
+            // Local ASR mode (WhisperKit / FluidAudio): require at least ~220ms of audio.
+            guard capturedPCM16k.count >= 7_000 else {
+                tapProcessor.markSpeechIdle()
+                return
+            }
+            onUserUtteranceReady?(.pcm16k(capturedPCM16k))
         }
-        // End current ASR request and spin up a fresh one for the next turn (or upcoming barge-in).
-        let finalText = captured
-        latestPartialText = ""
-        startFreshRecognitionSession(flushPreRoll: false)
-        onUserSpeechEnded?(finalText)
+    }
+
+    private func waitForFinalRecognition(timeoutMs: Int) async -> String {
+        let initial = latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !initial.isEmpty { return initial }
+        return await withCheckedContinuation { continuation in
+            pendingFinalContinuation = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                guard let self else { return }
+                self.resolvePendingFinal(with: self.latestPartialText)
+            }
+        }
+    }
+
+    private func resolvePendingFinal(with text: String) {
+        if let cont = pendingFinalContinuation {
+            pendingFinalContinuation = nil
+            cont.resume(returning: text)
+        }
     }
 
     private func startFreshRecognitionSession(flushPreRoll: Bool) {
@@ -367,12 +434,23 @@ final class CascadeFullDuplexAudioEngine {
                     if !text.isEmpty {
                         self.latestPartialText = text
                         self.onPartialTranscript?(text)
+                        if self.pendingFinalContinuation != nil {
+                            self.resolvePendingFinal(with: text)
+                        }
+                    }
+                    if result.isFinal {
+                        self.resolvePendingFinal(with: self.latestPartialText)
                     }
                 }
                 if error != nil {
-                    // SFSpeechRecognizer periodically expires (~60s) or resets on silence; silently re-arm.
-                    if self.isRunning && !self.tapProcessor.isAIBusySnapshot {
-                        self.startFreshRecognitionSession(flushPreRoll: false)
+                    self.resolvePendingFinal(with: self.latestPartialText)
+                    // Only re-arm if not actively waiting on end-of-speech; avoid tight restart loops.
+                    if self.isRunning && !self.tapProcessor.isAIBusySnapshot && self.latestPartialText.isEmpty {
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            guard let self, self.isRunning, self.recognitionGeneration == generation else { return }
+                            self.startFreshRecognitionSession(flushPreRoll: false)
+                        }
                     }
                 }
             }
@@ -380,6 +458,7 @@ final class CascadeFullDuplexAudioEngine {
     }
 
     private func cancelRecognitionSession() {
+        resolvePendingFinal(with: latestPartialText)
         tapProcessor.setRecognitionRequest(nil, flushPreRoll: false)
         recognitionRequest?.endAudio()
         recognitionRequest = nil
@@ -503,17 +582,16 @@ final class CascadeFullDuplexAudioEngine {
 }
 
 /// Real-time audio tap processor running off the main thread.
-/// Handles adaptive noise-floor tracking, pre-roll ring buffering, speech onset/offset,
-/// and continuous-energy barge-in detection while AI is speaking.
+/// Handles adaptive noise-floor tracking, pre-roll ring buffering, 16 kHz mono PCM capture
+/// (for WhisperKit / FluidAudio / fallback ASR), speech onset/offset, and barge-in detection.
 private final class FullDuplexTapProcessor: @unchecked Sendable {
     private let lock = NSLock()
-    private var sampleRate: Double = 48_000
     private var sensitivity: BargeInSensitivity = .medium
     private var endOfTurnSilenceMs: Double = 850.0
 
     private var isAIBusy = false
     private var isUserSpeaking = false
-    private var noiseFloorDB: Float = -50.0
+    private var noiseFloorDB: Float = -58.0
     private var speechOnsetMs: Double = 0
     private var silenceDurationMs: Double = 0
     private var bargeInHoldAccumMs: Double = 0
@@ -523,10 +601,14 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var preRollDurationMs: Double = 0
     private let maxPreRollMs: Double = 450.0
 
+    // Accumulated 16 kHz mono Int16 PCM for the current utterance (max ~30s = 960 KB).
+    private var utterancePCM16k = Data()
+    private let maxUtterancePCMBytes = 960_000
+
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
 
     private var onSpeechStart: (@Sendable () -> Void)?
-    private var onSpeechEnd: (@Sendable () -> Void)?
+    private var onSpeechEnd: (@Sendable (Data) -> Void)?
     private var onBargeIn: (@Sendable () -> Void)?
     private var onLevel: (@Sendable (Float, Float) -> Void)?
 
@@ -537,17 +619,15 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     }
 
     func configure(
-        sampleRate: Double,
         sensitivity: BargeInSensitivity,
         endOfTurnSilenceMs: Double,
         onSpeechStart: @escaping @Sendable () -> Void,
-        onSpeechEnd: @escaping @Sendable () -> Void,
+        onSpeechEnd: @escaping @Sendable (Data) -> Void,
         onBargeIn: @escaping @Sendable () -> Void,
         onLevel: @escaping @Sendable (Float, Float) -> Void
     ) {
         lock.lock()
         defer { lock.unlock() }
-        self.sampleRate = max(8_000, sampleRate)
         self.sensitivity = sensitivity
         self.endOfTurnSilenceMs = max(300, min(2500, endOfTurnSilenceMs))
         self.onSpeechStart = onSpeechStart
@@ -556,12 +636,13 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.onLevel = onLevel
         self.isAIBusy = false
         self.isUserSpeaking = false
-        self.noiseFloorDB = -50.0
+        self.noiseFloorDB = -58.0
         self.speechOnsetMs = 0
         self.silenceDurationMs = 0
         self.bargeInHoldAccumMs = 0
         self.preRollBuffers.removeAll()
         self.preRollDurationMs = 0
+        self.utterancePCM16k.removeAll(keepingCapacity: false)
     }
 
     func reset() {
@@ -570,6 +651,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         recognitionRequest = nil
         preRollBuffers.removeAll()
         preRollDurationMs = 0
+        utterancePCM16k.removeAll(keepingCapacity: false)
         isAIBusy = false
         isUserSpeaking = false
         speechOnsetMs = 0
@@ -597,6 +679,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             self.speechOnsetMs = 0
             self.silenceDurationMs = 0
             self.bargeInHoldAccumMs = 0
+            self.utterancePCM16k.removeAll(keepingCapacity: true)
         }
         lock.unlock()
     }
@@ -606,14 +689,32 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         isUserSpeaking = false
         speechOnsetMs = 0
         silenceDurationMs = 0
+        utterancePCM16k.removeAll(keepingCapacity: true)
         lock.unlock()
     }
 
-    func forceEndSpeech() {
+    func forceEndSpeechAndExtractPCM() -> Data {
         lock.lock()
         isUserSpeaking = false
         speechOnsetMs = 0
         silenceDurationMs = 0
+        let pcm = utterancePCM16k
+        utterancePCM16k.removeAll(keepingCapacity: true)
+        lock.unlock()
+        return pcm
+    }
+
+    func beginUtteranceFromPreRoll() {
+        lock.lock()
+        self.isAIBusy = false
+        self.isUserSpeaking = true
+        self.silenceDurationMs = 0
+        self.speechOnsetMs = 0
+        self.bargeInHoldAccumMs = 0
+        self.utterancePCM16k.removeAll(keepingCapacity: true)
+        for buf in preRollBuffers {
+            appendDownsampled16kInt16(from: buf, into: &utterancePCM16k)
+        }
         lock.unlock()
     }
 
@@ -627,6 +728,10 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             self.silenceDurationMs = 0
             self.speechOnsetMs = 0
             self.bargeInHoldAccumMs = 0
+            self.utterancePCM16k.removeAll(keepingCapacity: true)
+            for buf in preRollBuffers {
+                appendDownsampled16kInt16(from: buf, into: &utterancePCM16k)
+            }
         }
         lock.unlock()
 
@@ -639,24 +744,19 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
 
     func process(buffer: AVAudioPCMBuffer) {
         let frameLength = Int(buffer.frameLength)
-        guard frameLength > 0, let channelData = buffer.floatChannelData?[0] else { return }
+        guard frameLength > 0 else { return }
 
-        var sumSquares: Float = 0
-        for i in 0..<frameLength {
-            let s = channelData[i]
-            sumSquares += s * s
-        }
-        let rms = sqrtf(sumSquares / Float(frameLength))
+        let rms = computeRMS(buffer: buffer)
         let rmsDB: Float = rms > 1e-6 ? 20.0 * log10f(rms) : -120.0
-
-        let bufferCopy = copyBuffer(buffer)
+        let sampleRate = max(8_000.0, buffer.format.sampleRate)
+        let bufferCopy = copyMonoFloat32Buffer(buffer)
 
         var triggerSpeechStart: (@Sendable () -> Void)?
-        var triggerSpeechEnd: (@Sendable () -> Void)?
+        var triggerSpeechEnd: ((@Sendable (Data) -> Void), Data)?
         var triggerBargeIn: (@Sendable () -> Void)?
         var triggerLevel: (@Sendable (Float, Float) -> Void)?
         var reportedLevel: Float = 0
-        var reportedFloor: Float = -50
+        var reportedFloor: Float = -58
         var asrTarget: SFSpeechAudioBufferRecognitionRequest?
         var preRollToFlush: [AVAudioPCMBuffer] = []
 
@@ -669,23 +769,24 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             preRollDurationMs += durationMs
             while preRollDurationMs > maxPreRollMs, preRollBuffers.count > 1 {
                 let removed = preRollBuffers.removeFirst()
-                preRollDurationMs -= (Double(removed.frameLength) / sampleRate) * 1000.0
+                preRollDurationMs -= (Double(removed.frameLength) / max(8_000.0, removed.format.sampleRate)) * 1000.0
             }
         }
 
         // Adaptive noise floor (only update during quiet non-speaking intervals).
-        let baseSpeechThreshold = max(-42.0, noiseFloorDB + 10.0)
+        // VoiceProcessingIO often attenuates idle mic floor to -65..-50 dB.
+        let baseSpeechThreshold = max(-52.0, noiseFloorDB + 7.5)
         if !isUserSpeaking && !isAIBusy && rmsDB < baseSpeechThreshold {
-            let clamped = max(-62.0, min(-34.0, rmsDB))
-            noiseFloorDB = noiseFloorDB * 0.96 + clamped * 0.04
+            let clamped = max(-70.0, min(-36.0, rmsDB))
+            noiseFloorDB = noiseFloorDB * 0.95 + clamped * 0.05
         }
 
-        let speechThreshold = max(-42.0, noiseFloorDB + 10.0)
+        let speechThreshold = max(-52.0, noiseFloorDB + 7.5)
         let releaseThreshold = speechThreshold - 3.0
 
         if isAIBusy {
             // Gate ASR while AI speaks to prevent echo contamination; watch for sustained barge-in.
-            let bargeInThreshold = max(-36.0, speechThreshold + sensitivity.bargeInMarginDB)
+            let bargeInThreshold = max(-44.0, speechThreshold + sensitivity.bargeInMarginDB)
             if rmsDB >= bargeInThreshold {
                 bargeInHoldAccumMs += durationMs
                 if bargeInHoldAccumMs >= sensitivity.bargeInHoldMs {
@@ -702,10 +803,14 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             if !isUserSpeaking {
                 if rmsDB >= speechThreshold {
                     speechOnsetMs += durationMs
-                    if speechOnsetMs >= 90.0 {
+                    if speechOnsetMs >= 80.0 {
                         isUserSpeaking = true
                         silenceDurationMs = 0
                         speechOnsetMs = 0
+                        utterancePCM16k.removeAll(keepingCapacity: true)
+                        for buf in preRollBuffers {
+                            appendDownsampled16kInt16(from: buf, into: &utterancePCM16k)
+                        }
                         asrTarget = recognitionRequest
                         preRollToFlush = preRollBuffers
                         triggerSpeechStart = onSpeechStart
@@ -715,12 +820,19 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 }
             } else {
                 asrTarget = recognitionRequest
+                if let bufferCopy, utterancePCM16k.count < maxUtterancePCMBytes {
+                    appendDownsampled16kInt16(from: bufferCopy, into: &utterancePCM16k)
+                }
                 if rmsDB < releaseThreshold {
                     silenceDurationMs += durationMs
                     if silenceDurationMs >= endOfTurnSilenceMs {
                         isUserSpeaking = false
                         silenceDurationMs = 0
-                        triggerSpeechEnd = onSpeechEnd
+                        let capturedPCM = utterancePCM16k
+                        utterancePCM16k.removeAll(keepingCapacity: true)
+                        if let onSpeechEnd {
+                            triggerSpeechEnd = (onSpeechEnd, capturedPCM)
+                        }
                     }
                 } else {
                     silenceDurationMs = 0
@@ -731,8 +843,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         if now - lastLevelReportTime >= 0.065 {
             lastLevelReportTime = now
-            // Normalize -60dB...0dB into 0...1
-            reportedLevel = max(0, min(1, (rmsDB + 60.0) / 50.0))
+            // Normalize -68dB...-8dB into 0...1 so VoiceProcessingIO levels display clearly.
+            reportedLevel = max(0, min(1, (rmsDB + 68.0) / 60.0))
             reportedFloor = noiseFloorDB
             triggerLevel = onLevel
         }
@@ -743,31 +855,91 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 for buf in preRollToFlush {
                     asrTarget.append(buf)
                 }
-            } else {
-                asrTarget.append(buffer)
+            } else if let bufferCopy {
+                asrTarget.append(bufferCopy)
             }
         }
 
         triggerSpeechStart?()
-        triggerSpeechEnd?()
+        if let (handler, pcm) = triggerSpeechEnd {
+            handler(pcm)
+        }
         triggerBargeIn?()
         triggerLevel?(reportedLevel, reportedFloor)
     }
 
-    private func copyBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard let copy = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
+    private func computeRMS(buffer: AVAudioPCMBuffer) -> Float {
+        let frameLength = Int(buffer.frameLength)
+        guard frameLength > 0 else { return 0 }
+        var sumSquares: Float = 0
+        if let ch = buffer.floatChannelData?[0] {
+            for i in 0..<frameLength {
+                let s = ch[i]
+                sumSquares += s * s
+            }
+        } else if let ch = buffer.int16ChannelData?[0] {
+            for i in 0..<frameLength {
+                let s = Float(ch[i]) / 32768.0
+                sumSquares += s * s
+            }
+        }
+        return sqrtf(sumSquares / Float(frameLength))
+    }
+
+    /// Always normalizes tapped mic buffers to mono Float32 so SFSpeechRecognizer and PCM capture
+    /// never choke on multi-channel VoiceProcessingIO layouts.
+    private func copyMonoFloat32Buffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frameLength = Int(source.frameLength)
+        guard frameLength > 0,
+              let monoFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: source.format.sampleRate,
+                channels: 1,
+                interleaved: false
+              ),
+              let copy = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: source.frameLength),
+              let dst = copy.floatChannelData?[0] else {
             return nil
         }
         copy.frameLength = source.frameLength
-        let channelCount = Int(source.format.channelCount)
-        let frameLength = Int(source.frameLength)
-        if let src = source.floatChannelData, let dst = copy.floatChannelData {
-            for ch in 0..<channelCount {
-                dst[ch].update(from: src[ch], count: frameLength)
+        if let src = source.floatChannelData?[0] {
+            dst.update(from: src, count: frameLength)
+            return copy
+        }
+        if let src = source.int16ChannelData?[0] {
+            for i in 0..<frameLength {
+                dst[i] = Float(src[i]) / 32768.0
             }
             return copy
         }
         return nil
+    }
+
+    /// Fast linear-interpolated downsampler from any sample rate to 16 kHz mono Int16 PCM.
+    private func appendDownsampled16kInt16(from buffer: AVAudioPCMBuffer, into out: inout Data) {
+        let frameLength = Int(buffer.frameLength)
+        guard frameLength > 0, let src = buffer.floatChannelData?[0] else { return }
+        let srcRate = buffer.format.sampleRate
+        guard srcRate >= 8_000 else { return }
+
+        let targetRate = 16_000.0
+        let ratio = srcRate / targetRate
+        let outCount = max(1, Int(Double(frameLength) / ratio))
+        var samples = [Int16](repeating: 0, count: outCount)
+        for i in 0..<outCount {
+            let pos = Double(i) * ratio
+            let idx = min(frameLength - 1, Int(pos))
+            let nextIdx = min(frameLength - 1, idx + 1)
+            let frac = Float(pos - Double(idx))
+            let val = src[idx] * (1.0 - frac) + src[nextIdx] * frac
+            let clamped = max(-1.0, min(1.0, val))
+            samples[i] = Int16(clamped * 32767.0).littleEndian
+        }
+        samples.withUnsafeBufferPointer { ptr in
+            if let base = ptr.baseAddress {
+                out.append(UnsafeBufferPointer(start: base, count: outCount))
+            }
+        }
     }
 }
 

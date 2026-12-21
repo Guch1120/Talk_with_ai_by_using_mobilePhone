@@ -178,6 +178,7 @@ struct MainTabs: View {
 
 struct LLMInferenceSettingsContent: View {
     var includeThinkingToggle: Bool = true
+    @AppStorage(LLMGenerationSettings.autoContextSizeKey) private var autoContextSize = true
     @AppStorage(LLMGenerationSettings.contextSizeTokensKey) private var contextSizeTokens = LLMGenerationSettings.defaultContextSizeTokens
     @AppStorage(LLMGenerationSettings.thinkingEnabledKey) private var thinkingEnabled = false
     @AppStorage(LLMGenerationSettings.thinkingBudgetTokensKey) private var thinkingBudgetTokens = LLMGenerationSettings.defaultThinkingBudgetTokens
@@ -189,9 +190,14 @@ struct LLMInferenceSettingsContent: View {
     @AppStorage(LLMGenerationSettings.repeatPenaltyKey) private var repeatPenalty = LLMSamplingPreset.natural.values.repeatPenalty
     @State private var showSamplerDetails = false
 
+    private var effectiveContextSize: Int {
+        autoContextSize ? LLMGenerationSettings.recommendedContextSize() : contextSizeTokens
+    }
+
     private var currentSettings: LLMGenerationSettings {
         LLMGenerationSettings(
-            contextSizeTokens: contextSizeTokens,
+            autoContextSize: autoContextSize,
+            contextSizeTokens: effectiveContextSize,
             thinkingEnabled: thinkingEnabled,
             thinkingBudgetTokens: thinkingBudgetTokens,
             maxResponseTokens: maxResponseTokens,
@@ -215,23 +221,28 @@ struct LLMInferenceSettingsContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
+                Toggle("コンテキスト長を端末・空きメモリで自動調整", isOn: $autoContextSize)
+                    .font(.subheadline)
+
                 HStack {
                     Text("コンテキストサイズ (n_ctx)")
                         .font(.subheadline)
                     Spacer()
-                    Text("\(contextSizeTokens) トークン")
+                    Text(autoContextSize ? "自動（現在目安 \(effectiveContextSize)）" : "\(contextSizeTokens) トークン")
                         .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(autoContextSize ? .teal : .secondary)
                 }
 
-                Picker("コンテキストサイズ", selection: $contextSizeTokens) {
-                    ForEach(LLMGenerationSettings.contextSizeOptions, id: \.self) { size in
-                        Text("\(size)").tag(size)
+                if !autoContextSize {
+                    Picker("コンテキストサイズ", selection: $contextSizeTokens) {
+                        ForEach(LLMGenerationSettings.contextSizeOptions, id: \.self) { size in
+                            Text("\(size)").tag(size)
+                        }
                     }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
 
-                Text("大きいほど長い会話履歴や思考枠を確保できますが、KVキャッシュのメモリ消費が増えます（次回LLMロード時に反映）。空きメモリ不足時はロード時に自動で安全なサイズへ調整されます。")
+                Text("自動ONでは端末RAMと空きメモリに応じて 2048〜8192 を自動選択し、Web検索時も入力と出力のトークン枠を動的に配分します（次回LLMロード時に反映）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -1148,6 +1159,10 @@ private struct ConversationTab: View {
                                     text: "割り込み \(probe.cascadeFullDuplexBargeInCount)回",
                                     color: probe.cascadeFullDuplexBargeInCount > 0 ? .pink : .secondary
                                 )
+                                StatusBadge(
+                                    text: probe.cascadeFullDuplexASRMode,
+                                    color: .blue
+                                )
                                 Spacer()
                                 if probe.cascadeFullDuplexState == .userSpeaking {
                                     Button {
@@ -1190,6 +1205,12 @@ private struct ConversationTab: View {
                             }
                             .buttonStyle(.bordered)
                         }
+                    }
+
+                    if let fdErr = probe.cascadeFullDuplexLastError, !fdErr.isEmpty {
+                        Label(fdErr, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
 
                     // Compact Full-Duplex tuning controls

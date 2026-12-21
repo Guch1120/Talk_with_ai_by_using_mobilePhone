@@ -101,6 +101,8 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var cascadeFullDuplexNoiseFloorDB: Float = -50
     @Published private(set) var cascadeFullDuplexAECActive = false
     @Published private(set) var cascadeFullDuplexBargeInCount = 0
+    @Published private(set) var cascadeFullDuplexASRMode = "未起動"
+    @Published private(set) var cascadeFullDuplexLastError: String?
     @Published var cascadeFullDuplexBargeInSensitivity: BargeInSensitivity = BargeInSensitivity.load() {
         didSet {
             UserDefaults.standard.set(cascadeFullDuplexBargeInSensitivity.rawValue, forKey: BargeInSensitivity.userDefaultsKey)
@@ -787,7 +789,11 @@ final class AudioProbe: ObservableObject {
                 speech.cancelLiveRecognition()
                 speech.stopDirectSpeech()
                 standaloneAudio.endStreamingPlayback()
-                standaloneStatus = Task.isCancelled ? "停止しました" : error.localizedDescription
+                let msg = Task.isCancelled ? "停止しました" : error.localizedDescription
+                standaloneStatus = msg
+                if !Task.isCancelled {
+                    await speakLimitOrErrorNoticeIfNeeded(errorMessage: msg, useFullDuplexEngine: false)
+                }
             }
         }
     }
@@ -1116,6 +1122,7 @@ final class AudioProbe: ObservableObject {
         cascadeFullDuplexBargeInCount = 0
         cascadeFullDuplexActiveUserText = nil
         cascadeFullDuplexSpokenSoFar = ""
+        cascadeFullDuplexLastError = nil
         transcript = ""
 
         cascadeFullDuplexEngine.onPartialTranscript = { [weak self] partial in
@@ -1127,9 +1134,9 @@ final class AudioProbe: ObservableObject {
             self.cascadeFullDuplexState = .userSpeaking
             self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
         }
-        cascadeFullDuplexEngine.onUserSpeechEnded = { [weak self] recognizedText in
+        cascadeFullDuplexEngine.onUserUtteranceReady = { [weak self] utterance in
             guard let self, self.isCascadeFullDuplexActive else { return }
-            self.handleCascadeFullDuplexUtterance(recognizedText)
+            self.handleCascadeFullDuplexUtterance(utterance)
         }
         cascadeFullDuplexEngine.onBargeInDetected = { [weak self] in
             guard let self, self.isCascadeFullDuplexActive else { return }
@@ -1142,17 +1149,22 @@ final class AudioProbe: ObservableObject {
         }
 
         do {
+            let preferAppleLiveASR = (speechModels.transcriptionModel == nil && !useDirectAudioInput)
             try await cascadeFullDuplexEngine.start(
+                preferAppleLiveASR: preferAppleLiveASR,
                 sensitivity: cascadeFullDuplexBargeInSensitivity,
                 endOfTurnSilenceMs: cascadeFullDuplexSilenceMs
             )
             isCascadeFullDuplexActive = true
             cascadeFullDuplexAECActive = cascadeFullDuplexEngine.isVoiceProcessingActive
+            cascadeFullDuplexASRMode = cascadeFullDuplexEngine.activeASRModeLabel
             cascadeFullDuplexState = .listening
             standaloneStatus = cascadeFullDuplexState.displayLabel
         } catch {
             isCascadeFullDuplexActive = false
             cascadeFullDuplexAECActive = false
+            cascadeFullDuplexASRMode = "エラー"
+            cascadeFullDuplexLastError = error.localizedDescription
             cascadeFullDuplexState = .idle
             standaloneStatus = error.localizedDescription
         }
@@ -1164,6 +1176,7 @@ final class AudioProbe: ObservableObject {
         cascadeFullDuplexEngine.stop()
         isCascadeFullDuplexActive = false
         cascadeFullDuplexAECActive = false
+        cascadeFullDuplexASRMode = "停止中"
         cascadeFullDuplexState = .idle
         cascadeFullDuplexInputLevel = 0
         cascadeFullDuplexActiveUserText = nil
@@ -1211,14 +1224,13 @@ final class AudioProbe: ObservableObject {
         }
     }
 
-    private func handleCascadeFullDuplexUtterance(_ recognizedText: String) {
-        let trimmed = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, isCascadeFullDuplexActive else { return }
+    private func handleCascadeFullDuplexUtterance(_ utterance: FullDuplexUtterance) {
+        guard isCascadeFullDuplexActive else { return }
 
         cascadeFullDuplexTurnTask?.cancel()
         cascadeFullDuplexEngine.setAIBusy(true)
-        cascadeFullDuplexActiveUserText = trimmed
         cascadeFullDuplexSpokenSoFar = ""
+        cascadeFullDuplexLastError = nil
         isStandaloneBusy = true
         cascadeFullDuplexState = .aiThinking
         standaloneStatus = cascadeFullDuplexState.displayLabel
@@ -1226,7 +1238,24 @@ final class AudioProbe: ObservableObject {
         cascadeFullDuplexTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await self.runCascadeFullDuplexTurn(userText: trimmed)
+                let resolvedText: String
+                switch utterance {
+                case .text(let t):
+                    resolvedText = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                case .pcm16k(let pcm):
+                    self.standaloneStatus = "音声を認識中..."
+                    resolvedText = try await self.recognizeTurn(pcm).trimmingCharacters(in: .whitespacesAndNewlines)
+                    try Task.checkCancellation()
+                }
+                guard !resolvedText.isEmpty else {
+                    self.isStandaloneBusy = false
+                    self.cascadeFullDuplexEngine.setAIBusy(false)
+                    self.cascadeFullDuplexState = .listening
+                    self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                    return
+                }
+                self.cascadeFullDuplexActiveUserText = resolvedText
+                try await self.runCascadeFullDuplexTurn(userText: resolvedText)
                 guard !Task.isCancelled, self.isCascadeFullDuplexActive else { return }
                 self.cascadeFullDuplexActiveUserText = nil
                 self.cascadeFullDuplexSpokenSoFar = ""
@@ -1239,13 +1268,43 @@ final class AudioProbe: ObservableObject {
                 // Interrupted by barge-in or user stop; state already transitioned cleanly.
             } catch {
                 guard self.isCascadeFullDuplexActive else { return }
+                let msg = error.localizedDescription
+                self.cascadeFullDuplexLastError = msg
                 self.cascadeFullDuplexActiveUserText = nil
                 self.cascadeFullDuplexSpokenSoFar = ""
+                self.standaloneStatus = "エラー: \(msg)"
+                await self.speakLimitOrErrorNoticeIfNeeded(errorMessage: msg, useFullDuplexEngine: true)
+                guard self.isCascadeFullDuplexActive else { return }
                 self.isStandaloneBusy = false
                 self.cascadeFullDuplexEngine.setAIBusy(false)
                 self.cascadeFullDuplexState = .listening
-                self.standaloneStatus = "エラー: \(error.localizedDescription)"
+                self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
             }
+        }
+    }
+
+    /// Speaks a short, clear TTS notice when generation stops due to token/context limits
+    /// so users never mistake a limit error for slow inference.
+    private func speakLimitOrErrorNoticeIfNeeded(errorMessage: String, useFullDuplexEngine: Bool) async {
+        let spokenNotice: String?
+        if errorMessage.contains("出力トークン") || errorMessage.contains("思考が長すぎて") {
+            spokenNotice = "出力トークン数の上限に達したため、応答を完了できませんでした。設定から上限を増やすか、思考モードをオフにしてみてください。"
+        } else if errorMessage.contains("入力が長すぎ") {
+            spokenNotice = "入力が長すぎて応答できませんでした。システムプロンプトや履歴を短くしてみてください。"
+        } else {
+            spokenNotice = nil
+        }
+        guard let spokenNotice else { return }
+        reply = "⚠️ \(errorMessage)"
+        do {
+            let wav = try await synthesizeTurn(spokenNotice, emotion: .gentle)
+            if useFullDuplexEngine, isCascadeFullDuplexActive {
+                try await cascadeFullDuplexEngine.playWAVChunk(wav, emotion: .neutral)
+            } else {
+                try await standaloneAudio.play(wav, emotion: .neutral)
+            }
+        } catch {
+            // If TTS also fails, the visual error banner remains visible.
         }
     }
 
@@ -1637,6 +1696,28 @@ final class AudioProbe: ObservableObject {
                 "cached_speakers": speechModels.cachedCoreMLSpeakerCount,
                 "max_cached_speakers": IrodoriCoreMLEngine.maxCachedSpeakers,
                 "references": speechModels.irodoriReferenceItems.map { ["name": $0.name, "duration_seconds": $0.durationSeconds] },
+            ]
+            let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                on: connection
+            )
+
+        case ("GET", "/api/fullduplex/status"):
+            let payload: [String: Any] = [
+                "active": isCascadeFullDuplexActive,
+                "state": cascadeFullDuplexState.rawValue,
+                "aec_active": cascadeFullDuplexAECActive,
+                "asr_mode": cascadeFullDuplexASRMode,
+                "input_level": cascadeFullDuplexInputLevel,
+                "noise_floor_db": cascadeFullDuplexNoiseFloorDB,
+                "barge_in_count": cascadeFullDuplexBargeInCount,
+                "standalone_status": standaloneStatus,
+                "last_error": cascadeFullDuplexLastError ?? "",
+                "transcript": transcript,
+                "reply": reply,
+                "loaded_context_size": loadedContextSize ?? 0,
+                "recommended_context_size": LLMGenerationSettings.recommendedContextSize(),
             ]
             let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
             sendHTTPAndClose(
