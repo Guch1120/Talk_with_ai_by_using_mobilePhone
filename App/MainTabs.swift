@@ -2798,7 +2798,7 @@ private struct MultiSpeakerSlotsView: View {
 
     private func normalizedSlotIDs() -> [String] {
         var ids = slotIDs
-        let available = speechModels.irodoriReferenceItems.map(\.id)
+        let available = speechModels.irodoriReferenceItems.map { $0.id.uuidString }
         while ids.count < slotCount {
             let fallback = available.first(where: { !ids.contains($0) }) ?? available.first ?? ""
             ids.append(fallback)
@@ -2807,7 +2807,7 @@ private struct MultiSpeakerSlotsView: View {
     }
 
     private func item(for id: String) -> IrodoriReferenceItem? {
-        speechModels.irodoriReferenceItems.first(where: { $0.id == id })
+        speechModels.irodoriReferenceItems.first(where: { $0.id.uuidString == id })
     }
 
     var body: some View {
@@ -2816,7 +2816,7 @@ private struct MultiSpeakerSlotsView: View {
             ForEach(0..<slotCount, id: \.self) { index in
                 let assignedID = currentSlots[index]
                 let assignedItem = item(for: assignedID)
-                let isActive = (speechModels.activeIrodoriReferenceID == assignedID) && UserDefaults.standard.bool(forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+                let isActive = (speechModels.activeIrodoriReferenceID?.uuidString == assignedID) && UserDefaults.standard.bool(forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
 
                 HStack(spacing: 8) {
                     Button {
@@ -2841,12 +2841,12 @@ private struct MultiSpeakerSlotsView: View {
                         ForEach(speechModels.irodoriReferenceItems) { candidate in
                             Button {
                                 var updated = normalizedSlotIDs()
-                                updated[index] = candidate.id
+                                updated[index] = candidate.id.uuidString
                                 slotIDs = updated
                                 IrodoriCoreMLEngine.saveSpeakerSlotIDs(updated)
                                 Task { await speechModels.selectIrodoriReference(candidate) }
                             } label: {
-                                if candidate.id == assignedID {
+                                if candidate.id.uuidString == assignedID {
                                     Label(candidate.name, systemImage: "checkmark")
                                 } else {
                                     Text(candidate.name)

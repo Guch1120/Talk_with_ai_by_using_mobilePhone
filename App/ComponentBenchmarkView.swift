@@ -613,7 +613,7 @@ struct ComponentBenchmarkView: View {
                     Button {
                         let slotIDs = IrodoriCoreMLEngine.loadSpeakerSlotIDs()
                         let slotNames = slotIDs.compactMap { id in
-                            speechModels.irodoriReferenceItems.first(where: { $0.id == id })?.name
+                            speechModels.irodoriReferenceItems.first(where: { $0.id.uuidString == id })?.name
                         }
                         let fallbackNames = speechModels.irodoriReferenceItems.map(\.name)
                         let s1 = slotNames.first ?? fallbackNames.first ?? ""
