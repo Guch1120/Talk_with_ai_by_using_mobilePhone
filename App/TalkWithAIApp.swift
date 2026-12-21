@@ -962,6 +962,23 @@ final class AudioProbe: ObservableObject {
             var emittedFirstIrodoriChunk = false
             let sentenceEndings: Set<Character> = ["。", "！", "？", "!", "?", "\n"]
 
+            func hasUnclosedIrodoriTag(_ s: String) -> Bool {
+                // Check unclosed '[' ... ']'
+                var bracketDepth = 0
+                for ch in s {
+                    if ch == "[" { bracketDepth += 1 }
+                    else if ch == "]" { bracketDepth = max(0, bracketDepth - 1) }
+                }
+                if bracketDepth > 0 { return true }
+                // Check unclosed '<scope>...</scope>'
+                for scope in IrodoriV5Scope.allCases {
+                    let opens = s.components(separatedBy: scope.open).count - 1
+                    let closes = s.components(separatedBy: scope.close).count - 1
+                    if opens > closes { return true }
+                }
+                return false
+            }
+
             for await phrase in phraseStream {
                 try Task.checkCancellation()
                 let prepared = SpeechTextPreprocessor.prepareWithEmotion(
@@ -975,14 +992,26 @@ final class AudioProbe: ObservableObject {
                 }
                 guard !prepared.spokenText.isEmpty else { continue }
 
-                if isIrodori {
+                if isIrodoriNativeEmotion {
                     pendingIrodoriText += prepared.spokenText
-                    let endsSentence = pendingIrodoriText.last.map { sentenceEndings.contains($0) } ?? false
+                    // Never send tag-only chunks (e.g. "[warm, smiling tone]") or split/unclosed tags to TTS,
+                    // which otherwise cause a low-frequency "bwaan" noise artifact at utterance start.
+                    let plainText = SpeechTextPreprocessor.stripIrodoriMarkup(pendingIrodoriText)
+                    if plainText.isEmpty || hasUnclosedIrodoriTag(pendingIrodoriText) {
+                        continue
+                    }
+                    let endsSentence = plainText.last.map { sentenceEndings.contains($0) } ?? false
                     let shouldFlush: Bool
-                    if !emittedFirstIrodoriChunk {
-                        shouldFlush = (endsSentence && pendingIrodoriText.count >= 12) || pendingIrodoriText.count >= 36
+                    if isIrodori {
+                        // GGUF speech.cpp: coalesce larger chunks for fixed ~2s diffusion overhead.
+                        if !emittedFirstIrodoriChunk {
+                            shouldFlush = (endsSentence && plainText.count >= 12) || plainText.count >= 36
+                        } else {
+                            shouldFlush = (endsSentence && plainText.count >= 75) || plainText.count >= 110
+                        }
                     } else {
-                        shouldFlush = (endsSentence && pendingIrodoriText.count >= 75) || pendingIrodoriText.count >= 110
+                        // Core ML (35-60ms): flush promptly once a valid spoken phrase is complete.
+                        shouldFlush = (endsSentence && plainText.count >= 4) || plainText.count >= 24
                     }
                     if shouldFlush {
                         let chunk = pendingIrodoriText
@@ -998,11 +1027,15 @@ final class AudioProbe: ObservableObject {
                     waveContinuation.yield((wav: wav, emotion: activeEmotion, isFiller: false))
                 }
             }
-            if isIrodori, !pendingIrodoriText.isEmpty {
-                try Task.checkCancellation()
-                let wav = try await synthesizeTurn(pendingIrodoriText, emotion: activeEmotion)
-                try Task.checkCancellation()
-                waveContinuation.yield((wav: wav, emotion: activeEmotion, isFiller: false))
+            if isIrodoriNativeEmotion, !pendingIrodoriText.isEmpty {
+                let remainingPlain = SpeechTextPreprocessor.stripIrodoriMarkup(pendingIrodoriText)
+                if !remainingPlain.isEmpty {
+                    let safeChunk = hasUnclosedIrodoriTag(pendingIrodoriText) ? remainingPlain : pendingIrodoriText
+                    try Task.checkCancellation()
+                    let wav = try await synthesizeTurn(safeChunk, emotion: activeEmotion)
+                    try Task.checkCancellation()
+                    waveContinuation.yield((wav: wav, emotion: activeEmotion, isFiller: false))
+                }
             }
             waveContinuation.finish()
             try await playbackTask.value

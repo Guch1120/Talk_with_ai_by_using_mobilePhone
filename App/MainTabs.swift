@@ -1013,6 +1013,58 @@ private struct ConversationTab: View {
                 }
             }
 
+            if (speechModels.synthesisEngine == .irodoriCoreML || speechModels.synthesisEngine == .irodoriV5),
+               !speechModels.irodoriReferenceItems.isEmpty {
+                Section {
+                    let useRef = UserDefaults.standard.bool(forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+                    let activeName: String = {
+                        guard useRef,
+                              let activeID = speechModels.activeIrodoriReferenceID,
+                              let item = speechModels.irodoriReferenceItems.first(where: { $0.id == activeID }) else {
+                            return "標準ボイス（参照OFF）"
+                        }
+                        return item.name
+                    }()
+                    HStack {
+                        Label("声（参照音声）", systemImage: "waveform")
+                            .font(.subheadline)
+                        Spacer()
+                        Menu {
+                            Button {
+                                UserDefaults.standard.set(false, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+                                speechModels.refreshInstalled()
+                            } label: {
+                                if !useRef {
+                                    Label("標準ボイス（参照OFF）", systemImage: "checkmark")
+                                } else {
+                                    Text("標準ボイス（参照OFF）")
+                                }
+                            }
+                            Divider()
+                            ForEach(speechModels.irodoriReferenceItems) { item in
+                                Button {
+                                    Task { await speechModels.selectIrodoriReference(item) }
+                                } label: {
+                                    if useRef && speechModels.activeIrodoriReferenceID == item.id {
+                                        Label(item.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(item.name)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(activeName)
+                                    .font(.subheadline.weight(.semibold))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                            }
+                        }
+                        .disabled(speechModels.isPreparing || probe.isStandaloneBusy)
+                    }
+                }
+            }
+
             if !probe.useDirectAudioInput && speechModels.transcriptionModel == nil && probe.speechAuthorization != .authorized {
                 SpeechPermissionSection(probe: probe)
             }
