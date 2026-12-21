@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import IrodoriTTSV5
 import Network
 import Speech
 import SwiftUI
@@ -1875,20 +1876,23 @@ final class AudioProbe: ObservableObject {
     ) async throws -> TTSPresetRunResult {
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let totalStart = ProcessInfo.processInfo.systemUptime
+        let targetKind = IrodoriV5ModelKind(rawValue: preset.modelKind) ?? .pdd2
 
-        // Phase 1: Model / Decoder switch & preload (measured separately from pure synthesis).
-        onPhase?("モデル切替・事前ロード中…")
-        let loadStart = ProcessInfo.processInfo.systemUptime
-        UserDefaults.standard.set(preset.modelKind, forKey: IrodoriCoreMLEngine.activeModelKindKey)
-        UserDefaults.standard.set(preset.useFastDecoder, forKey: IrodoriCoreMLEngine.useFastDecoderKey)
         UserDefaults.standard.set(preset.useReferenceVoice, forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
         speechModels.refreshInstalled()
 
-        if speechModels.synthesisEngine != .irodoriCoreML {
-            await speechModels.prepareSynthesis(.irodoriCoreML)
+        let stageText: (IrodoriV5PreloadStage) -> String = { stage in
+            switch stage {
+            case .preparing: return "モデルロード中…（セッション初期化）"
+            case .reference: return "モデルロード中…（参照音声エンコード）"
+            case .style: return "モデルロード中…（スタイル準備）"
+            case .text: return "モデルロード中…（テキスト ANE 準備）"
+            case .generation: return "モデルロード中…（DiT 拡散モデル準備）"
+            case .decoder: return "モデルロード中…（デコーダ準備）"
+            }
         }
-        var loadMs = (ProcessInfo.processInfo.systemUptime - loadStart) * 1000.0
 
+        var loadMs = 0.0
         var refMs = 0.0
         var ditMs = 0.0
         var decMs = 0.0
@@ -1905,6 +1909,21 @@ final class AudioProbe: ObservableObject {
             let prepared = SpeechTextPreprocessor.prepareWithEmotion(trimmed, language: language, preserveIrodoriMarkup: true)
             let target = prepared.spokenText.isEmpty ? trimmed : prepared.spokenText
             let refURL = preset.useReferenceVoice ? speechModels.referenceURL(named: preset.singleSpeakerName) : nil
+
+            // Phase 1: Actual model / decoder load & ANE warmup
+            onPhase?("モデルロード中…")
+            let loadStart = ProcessInfo.processInfo.systemUptime
+            try await speechModels.ensureCoreMLLoaded(
+                kind: targetKind,
+                useFastDecoder: preset.useFastDecoder,
+                referenceURLOverride: refURL
+            ) { stage in
+                let label = stageText(stage)
+                Task { @MainActor in onPhase?(label) }
+            }
+            loadMs += (ProcessInfo.processInfo.systemUptime - loadStart) * 1000.0
+
+            // Phase 2: Pure speech synthesis only
             onPhase?("音声合成中…")
             let callStart = ProcessInfo.processInfo.systemUptime
             guard let wave = try await speechModels.synthesize(target, emotion: prepared.emotion, referenceURLOverride: refURL) else {
@@ -1913,9 +1932,7 @@ final class AudioProbe: ObservableObject {
             let callMs = (ProcessInfo.processInfo.systemUptime - callStart) * 1000.0
             waves.append(wave)
             if let detail = speechModels.lastCoreMLMetricsDetail {
-                // Any wall time in `synthesize` beyond pure synthesis (e.g. model switch / ANE warmup) counts as load time.
-                let extraLoad = max(0, callMs - detail.synthesisMS)
-                loadMs += max(detail.loadMS, extraLoad)
+                loadMs += detail.loadMS
                 refMs += detail.referenceMS
                 ditMs += detail.ditMS
                 decMs += detail.decoderMS
@@ -1933,10 +1950,23 @@ final class AudioProbe: ObservableObject {
             var parts: [String] = []
             for (idx, line) in validLines.enumerated() {
                 let spLabel = line.speakerName.isEmpty ? "話者" : line.speakerName
-                onPhase?("音声合成中… (\(idx + 1)/\(validLines.count) · \(spLabel))")
                 let prepared = SpeechTextPreprocessor.prepareWithEmotion(line.text, language: language, preserveIrodoriMarkup: true)
                 let target = prepared.spokenText.isEmpty ? line.text : prepared.spokenText
                 let refURL = preset.useReferenceVoice ? speechModels.referenceURL(named: line.speakerName) : nil
+
+                onPhase?("モデルロード中… (\(spLabel))")
+                let loadStart = ProcessInfo.processInfo.systemUptime
+                try await speechModels.ensureCoreMLLoaded(
+                    kind: targetKind,
+                    useFastDecoder: preset.useFastDecoder,
+                    referenceURLOverride: refURL
+                ) { stage in
+                    let label = "\(stageText(stage)) (\(spLabel))"
+                    Task { @MainActor in onPhase?(label) }
+                }
+                loadMs += (ProcessInfo.processInfo.systemUptime - loadStart) * 1000.0
+
+                onPhase?("音声合成中… (\(idx + 1)/\(validLines.count) · \(spLabel))")
                 let callStart = ProcessInfo.processInfo.systemUptime
                 guard let wave = try await speechModels.synthesize(target, emotion: prepared.emotion, referenceURLOverride: refURL) else {
                     throw ConversationError.message("掛け合い音声の合成に失敗しました")
@@ -1945,8 +1975,7 @@ final class AudioProbe: ObservableObject {
                 waves.append(wave)
                 parts.append("\(spLabel): \(target)")
                 if let detail = speechModels.lastCoreMLMetricsDetail {
-                    let extraLoad = max(0, callMs - detail.synthesisMS)
-                    loadMs += max(detail.loadMS, extraLoad)
+                    loadMs += detail.loadMS
                     refMs += detail.referenceMS
                     ditMs += detail.ditMS
                     decMs += detail.decoderMS
@@ -1960,6 +1989,7 @@ final class AudioProbe: ObservableObject {
         }
 
         let totalMs = max(loadMs + synthMs, (ProcessInfo.processInfo.systemUptime - totalStart) * 1000.0)
+        let waveform = TTSWaveformExtractor.extractBars(from: waves)
         onPhase?("再生中…")
         for wave in waves {
             try await standaloneAudio.play(wave, emotion: .neutral)
@@ -1973,14 +2003,15 @@ final class AudioProbe: ObservableObject {
             decMs: decMs,
             synthMs: synthMs,
             totalMs: totalMs,
-            audioSeconds: audioSeconds
+            audioSeconds: audioSeconds,
+            waveform: waveform
         )
     }
 
     func runTTSDialogueBenchmark(
         lines: [TTSBenchmarkPreset.DialogueLine],
         playAudio: Bool = true
-    ) async throws -> (summaryText: String, wavBytes: Int, elapsedMs: Double) {
+    ) async throws -> (summaryText: String, wavBytes: Int, elapsedMs: Double, waveform: [Float]) {
         let validLines = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !validLines.isEmpty else {
             throw ConversationError.message("掛け合い台本にセリフを入力してください")
@@ -2008,15 +2039,16 @@ final class AudioProbe: ObservableObject {
             summaryParts.append("\(speakerLabel): \(target)")
         }
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+        let waveform = TTSWaveformExtractor.extractBars(from: waves)
         if playAudio {
             for wave in waves {
                 try await standaloneAudio.play(wave, emotion: .neutral)
             }
         }
-        return (summaryParts.joined(separator: "\n"), totalBytes, elapsedMs)
+        return (summaryParts.joined(separator: "\n"), totalBytes, elapsedMs, waveform)
     }
 
-    func runTTSBenchmark(text: String, playAudio: Bool = true) async throws -> (spokenText: String, wavBytes: Int, elapsedMs: Double) {
+    func runTTSBenchmark(text: String, playAudio: Bool = true) async throws -> (spokenText: String, wavBytes: Int, elapsedMs: Double, waveform: [Float]) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ConversationError.message("読み上げるテキストを入力してください")
@@ -2033,12 +2065,13 @@ final class AudioProbe: ObservableObject {
             wave = try await speech.synthesize(target, emotion: prepared.emotion)
         }
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+        let waveform = TTSWaveformExtractor.extractBars(from: [wave])
         if playAudio {
             let isIrodoriNativeEmotion = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
             let playEmotion: SpeechEmotion = isIrodoriNativeEmotion ? .neutral : prepared.emotion
             try await standaloneAudio.play(wave, emotion: playEmotion)
         }
-        return (target, wave.count, elapsedMs)
+        return (target, wave.count, elapsedMs, waveform)
     }
 
     private func startStreaming(_ connection: NWConnection) {

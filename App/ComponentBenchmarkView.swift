@@ -56,6 +56,7 @@ struct ComponentBenchmarkView: View {
     @State private var ttsSpokenText = ""
     @State private var ttsElapsedMs: Double?
     @State private var ttsWavBytes: Int?
+    @State private var ttsWaveform: [Float] = []
     @State private var ttsError: String?
     @State private var importingIrodoriRefVoice = false
     @StateObject private var ttsPresetStore = TTSBenchmarkPresetStore()
@@ -840,6 +841,9 @@ struct ComponentBenchmarkView: View {
                             }
                         }
                     }
+                    if !ttsWaveform.isEmpty {
+                        TTSMiniWaveformView(bars: ttsWaveform)
+                    }
                     Text("読み上げ前処理後:")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -1023,7 +1027,8 @@ struct ComponentBenchmarkView: View {
             }
             ttsPresetResults[preset.id] = result
             ttsSpokenText = result.spokenText
-            ttsElapsedMs = result.totalMs
+            ttsElapsedMs = result.synthMs
+            ttsWaveform = result.waveform
         } catch {
             ttsError = error.localizedDescription
         }
@@ -1040,6 +1045,7 @@ struct ComponentBenchmarkView: View {
                 ttsSpokenText = result.summaryText
                 ttsElapsedMs = result.elapsedMs
                 ttsWavBytes = result.wavBytes
+                ttsWaveform = result.waveform
             } else {
                 let text = ttsEditorController.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else {
@@ -1050,6 +1056,7 @@ struct ComponentBenchmarkView: View {
                 ttsSpokenText = result.spokenText
                 ttsElapsedMs = result.elapsedMs
                 ttsWavBytes = result.wavBytes
+                ttsWaveform = result.waveform
             }
         } catch {
             ttsError = error.localizedDescription

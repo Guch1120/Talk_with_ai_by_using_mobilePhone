@@ -2,6 +2,73 @@ import Foundation
 import IrodoriTTSV5
 import SwiftUI
 
+enum TTSWaveformExtractor {
+    /// Downsamples one or more 16-bit PCM WAV buffers into `barCount` normalized peak amplitudes (0...1).
+    static func extractBars(from wavs: [Data], barCount: Int = 48) -> [Float] {
+        guard barCount > 0 else { return [] }
+        var allSamples: [Float] = []
+        for wav in wavs {
+            guard wav.count > 44 else { continue }
+            // Find "data" chunk offset (usually byte 36..44, but scan safely).
+            var dataOffset = 44
+            if let range = wav.range(of: Data("data".utf8)), range.upperBound + 4 <= wav.count {
+                dataOffset = range.upperBound + 4
+            }
+            let sampleCount = (wav.count - dataOffset) / 2
+            guard sampleCount > 0 else { continue }
+            allSamples.reserveCapacity(allSamples.count + sampleCount)
+            wav.withUnsafeBytes { raw in
+                let base = raw.baseAddress!.advanced(by: dataOffset)
+                for i in 0..<sampleCount {
+                    let s = base.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                    allSamples.append(abs(Float(Int16(littleEndian: s)) / 32768.0))
+                }
+            }
+        }
+        guard !allSamples.isEmpty else { return [] }
+        let step = max(1, allSamples.count / barCount)
+        var bars: [Float] = []
+        bars.reserveCapacity(barCount)
+        for i in 0..<barCount {
+            let start = i * step
+            if start >= allSamples.count {
+                bars.append(0.05)
+                continue
+            }
+            let end = min(allSamples.count, start + step)
+            var peak: Float = 0
+            for j in start..<end {
+                if allSamples[j] > peak { peak = allSamples[j] }
+            }
+            bars.append(peak)
+        }
+        let maxPeak = max(0.05, bars.max() ?? 1.0)
+        return bars.map { max(0.06, min(1.0, $0 / maxPeak)) }
+    }
+}
+
+struct TTSMiniWaveformView: View {
+    let bars: [Float]
+
+    var body: some View {
+        if !bars.isEmpty {
+            HStack(alignment: .center, spacing: 2) {
+                ForEach(Array(bars.enumerated()), id: \.offset) { _, value in
+                    Capsule()
+                        .fill(Color.accentColor.opacity(0.35 + Double(value) * 0.65))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: max(3, CGFloat(value) * 24))
+                }
+            }
+            .frame(height: 26)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color(.systemBackground).opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 struct TTSPresetRunResult: Sendable, Equatable {
     let modelSummary: String
     let spokenText: String
@@ -12,6 +79,7 @@ struct TTSPresetRunResult: Sendable, Equatable {
     let synthMs: Double
     let totalMs: Double
     let audioSeconds: Double
+    let waveform: [Float]
 
     var synthRTF: Double {
         audioSeconds > 0 ? (synthMs / 1000.0) / audioSeconds : 0
@@ -34,15 +102,16 @@ struct TTSPresetBreakdownBar: View {
         let otherFrac = max(0, 1.0 - loadFrac - refFrac - ditFrac - decFrac)
 
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text(String(format: "合計 %.0f ms", result.totalMs))
                     .font(.caption.monospacedDigit().weight(.semibold))
-                Text(String(format: "ロード %.0f ms", result.loadMs))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.orange)
-                Text(String(format: "合成 %.0f ms (RTF %.3f)", result.synthMs, result.synthRTF))
-                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(String(format: "合成 %.0f ms · RTF %.3f", result.synthMs, result.synthRTF))
+                    .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.green)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
 
             GeometryReader { geo in
@@ -67,17 +136,26 @@ struct TTSPresetBreakdownBar: View {
             }
             .frame(height: 8)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 legendDot(.orange, String(format: "ロード %.0fms", result.loadMs))
                 if result.refMs >= 1 {
                     legendDot(.purple, String(format: "参照 %.0fms", result.refMs))
                 }
-                legendDot(.blue, String(format: "DiT %.0fms", result.ditMs))
-                legendDot(.green, String(format: "Dec %.0fms", result.decMs))
-                Spacer()
+                Spacer(minLength: 4)
                 Text(String(format: "音声 %.2fs", result.audioSeconds))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 10) {
+                legendDot(.blue, String(format: "DiT %.0fms", result.ditMs))
+                legendDot(.green, String(format: "Dec %.0fms", result.decMs))
+                Spacer()
+            }
+
+            if !result.waveform.isEmpty {
+                TTSMiniWaveformView(bars: result.waveform)
             }
         }
         .padding(8)
@@ -90,6 +168,7 @@ struct TTSPresetBreakdownBar: View {
             Text(label)
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 }

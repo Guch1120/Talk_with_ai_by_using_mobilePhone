@@ -1201,6 +1201,32 @@ final class SpeechModelStore: ObservableObject {
         return nil
     }
 
+    /// Ensures the specified Core ML model & decoder are loaded and warmed up before synthesis,
+    /// reporting stage progress so UI accurately distinguishes "model loading" from "synthesizing".
+    func ensureCoreMLLoaded(
+        kind: IrodoriV5ModelKind,
+        useFastDecoder: Bool,
+        referenceURLOverride: URL? = nil,
+        onStage: (@Sendable (IrodoriV5PreloadStage) -> Void)? = nil
+    ) async throws {
+        UserDefaults.standard.set(kind.rawValue, forKey: IrodoriCoreMLEngine.activeModelKindKey)
+        UserDefaults.standard.set(useFastDecoder, forKey: IrodoriCoreMLEngine.useFastDecoderKey)
+        activeCoreMLModel = kind
+        useCoreMLFastDecoder = useFastDecoder
+        synthesisEngine = .irodoriCoreML
+        UserDefaults.standard.set(SynthesisEngine.irodoriCoreML.rawValue, forKey: "tts.engine")
+        let wantFast = useFastDecoder && isCoreMLFastDecoderInstalled
+        try await irodoriCoreMLEngine.loadAndWarmup(
+            kind: kind,
+            useFastDecoder: wantFast,
+            referenceURLOverride: referenceURLOverride,
+            onStage: onStage
+        )
+        isIrodoriCoreMLLoaded = true
+        isTTSLoaded = true
+        cachedCoreMLSpeakerCount = await irodoriCoreMLEngine.cachedSpeakerCount()
+    }
+
     func synthesize(
         _ text: String,
         emotion: SpeechEmotion = .neutral,
