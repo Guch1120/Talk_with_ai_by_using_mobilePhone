@@ -94,6 +94,33 @@ final class AudioProbe: ObservableObject {
     private var fillerAudioCache: [String: Data] = [:]
     @Published private(set) var isRunning = false
 
+    // MARK: - Cascade Full-Duplex (Step 1: VoiceProcessingIO AEC + Barge-In)
+    @Published private(set) var isCascadeFullDuplexActive = false
+    @Published private(set) var cascadeFullDuplexState: CascadeFullDuplexState = .idle
+    @Published private(set) var cascadeFullDuplexInputLevel: Float = 0
+    @Published private(set) var cascadeFullDuplexNoiseFloorDB: Float = -50
+    @Published private(set) var cascadeFullDuplexAECActive = false
+    @Published private(set) var cascadeFullDuplexBargeInCount = 0
+    @Published var cascadeFullDuplexBargeInSensitivity: BargeInSensitivity = BargeInSensitivity.load() {
+        didSet {
+            UserDefaults.standard.set(cascadeFullDuplexBargeInSensitivity.rawValue, forKey: BargeInSensitivity.userDefaultsKey)
+            cascadeFullDuplexEngine.updateSensitivity(cascadeFullDuplexBargeInSensitivity)
+        }
+    }
+    @Published var cascadeFullDuplexSilenceMs: Double = {
+        let saved = UserDefaults.standard.double(forKey: CascadeFullDuplexAudioEngine.endOfTurnSilenceMsKey)
+        return saved >= 300 ? saved : CascadeFullDuplexAudioEngine.defaultEndOfTurnSilenceMs
+    }() {
+        didSet {
+            UserDefaults.standard.set(cascadeFullDuplexSilenceMs, forKey: CascadeFullDuplexAudioEngine.endOfTurnSilenceMsKey)
+            cascadeFullDuplexEngine.updateEndOfTurnSilenceMs(cascadeFullDuplexSilenceMs)
+        }
+    }
+    private let cascadeFullDuplexEngine = CascadeFullDuplexAudioEngine()
+    private var cascadeFullDuplexTurnTask: Task<Void, Never>?
+    private var cascadeFullDuplexActiveUserText: String?
+    private var cascadeFullDuplexSpokenSoFar = ""
+
     @Published private(set) var modelStatus = FileManager.default.fileExists(
         atPath: LocalLanguageModel.modelURL.path
     ) ? "GGUFモデルを登録済み" : "GGUFモデルが未登録"
@@ -1059,10 +1086,333 @@ final class AudioProbe: ObservableObject {
     }
 
     func cancelStandalonePlayback() {
+        if isCascadeFullDuplexActive {
+            stopCascadeFullDuplex()
+            return
+        }
         standaloneTask?.cancel()
         speech.cancelLiveRecognition()
         speech.stopDirectSpeech()
         standaloneAudio.endStreamingPlayback()
+    }
+
+    // MARK: - Cascade Full-Duplex (Step 1: Hardware AEC + Continuous Listening + Barge-In)
+
+    func toggleCascadeFullDuplex() async {
+        if isCascadeFullDuplexActive {
+            stopCascadeFullDuplex()
+        } else {
+            await startCascadeFullDuplex()
+        }
+    }
+
+    func startCascadeFullDuplex() async {
+        guard activeConnection == nil, !isStandaloneBusy, !isCascadeFullDuplexActive else { return }
+        if isRecording {
+            cancelStandalonePlayback()
+        }
+        triggerPrefixWarmup()
+
+        cascadeFullDuplexBargeInCount = 0
+        cascadeFullDuplexActiveUserText = nil
+        cascadeFullDuplexSpokenSoFar = ""
+        transcript = ""
+
+        cascadeFullDuplexEngine.onPartialTranscript = { [weak self] partial in
+            guard let self, self.isCascadeFullDuplexActive else { return }
+            self.transcript = partial
+        }
+        cascadeFullDuplexEngine.onUserSpeechStarted = { [weak self] in
+            guard let self, self.isCascadeFullDuplexActive else { return }
+            self.cascadeFullDuplexState = .userSpeaking
+            self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+        }
+        cascadeFullDuplexEngine.onUserSpeechEnded = { [weak self] recognizedText in
+            guard let self, self.isCascadeFullDuplexActive else { return }
+            self.handleCascadeFullDuplexUtterance(recognizedText)
+        }
+        cascadeFullDuplexEngine.onBargeInDetected = { [weak self] in
+            guard let self, self.isCascadeFullDuplexActive else { return }
+            self.handleCascadeFullDuplexBargeIn()
+        }
+        cascadeFullDuplexEngine.onInputLevel = { [weak self] level, floorDB in
+            guard let self, self.isCascadeFullDuplexActive else { return }
+            self.cascadeFullDuplexInputLevel = level
+            self.cascadeFullDuplexNoiseFloorDB = floorDB
+        }
+
+        do {
+            try await cascadeFullDuplexEngine.start(
+                sensitivity: cascadeFullDuplexBargeInSensitivity,
+                endOfTurnSilenceMs: cascadeFullDuplexSilenceMs
+            )
+            isCascadeFullDuplexActive = true
+            cascadeFullDuplexAECActive = cascadeFullDuplexEngine.isVoiceProcessingActive
+            cascadeFullDuplexState = .listening
+            standaloneStatus = cascadeFullDuplexState.displayLabel
+        } catch {
+            isCascadeFullDuplexActive = false
+            cascadeFullDuplexAECActive = false
+            cascadeFullDuplexState = .idle
+            standaloneStatus = error.localizedDescription
+        }
+    }
+
+    func stopCascadeFullDuplex() {
+        cascadeFullDuplexTurnTask?.cancel()
+        cascadeFullDuplexTurnTask = nil
+        cascadeFullDuplexEngine.stop()
+        isCascadeFullDuplexActive = false
+        cascadeFullDuplexAECActive = false
+        cascadeFullDuplexState = .idle
+        cascadeFullDuplexInputLevel = 0
+        cascadeFullDuplexActiveUserText = nil
+        cascadeFullDuplexSpokenSoFar = ""
+        isStandaloneBusy = false
+        standaloneStatus = "待機中"
+    }
+
+    func commitCascadeFullDuplexUtteranceNow() {
+        guard isCascadeFullDuplexActive else { return }
+        cascadeFullDuplexEngine.commitCurrentUtteranceNow()
+    }
+
+    private func handleCascadeFullDuplexBargeIn() {
+        // Cancel ongoing LLM / TTS immediately and preserve what the AI had actually spoken so far.
+        cascadeFullDuplexTurnTask?.cancel()
+        cascadeFullDuplexTurnTask = nil
+        cascadeFullDuplexEngine.stopPlaybackImmediately()
+
+        if let userText = cascadeFullDuplexActiveUserText {
+            let spoken = cascadeFullDuplexSpokenSoFar.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackPartial = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preserved = !spoken.isEmpty ? spoken : fallbackPartial
+            if !preserved.isEmpty {
+                let interruptedReply = "\(preserved)……（割り込みにより中断）"
+                reply = interruptedReply
+                history = Array((history + [ConversationTurn(user: userText, assistant: interruptedReply)]).suffix(8))
+            }
+        }
+        cascadeFullDuplexActiveUserText = nil
+        cascadeFullDuplexSpokenSoFar = ""
+        isStandaloneBusy = false
+
+        cascadeFullDuplexBargeInCount += 1
+        cascadeFullDuplexState = .bargeIn
+        standaloneStatus = cascadeFullDuplexState.displayLabel
+        transcript = ""
+
+        // Brief visual pulse for barge-in, then show active user speaking.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexState == .bargeIn else { return }
+            self.cascadeFullDuplexState = .userSpeaking
+            self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+        }
+    }
+
+    private func handleCascadeFullDuplexUtterance(_ recognizedText: String) {
+        let trimmed = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isCascadeFullDuplexActive else { return }
+
+        cascadeFullDuplexTurnTask?.cancel()
+        cascadeFullDuplexEngine.setAIBusy(true)
+        cascadeFullDuplexActiveUserText = trimmed
+        cascadeFullDuplexSpokenSoFar = ""
+        isStandaloneBusy = true
+        cascadeFullDuplexState = .aiThinking
+        standaloneStatus = cascadeFullDuplexState.displayLabel
+
+        cascadeFullDuplexTurnTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.runCascadeFullDuplexTurn(userText: trimmed)
+                guard !Task.isCancelled, self.isCascadeFullDuplexActive else { return }
+                self.cascadeFullDuplexActiveUserText = nil
+                self.cascadeFullDuplexSpokenSoFar = ""
+                self.isStandaloneBusy = false
+                self.cascadeFullDuplexEngine.setAIBusy(false)
+                self.cascadeFullDuplexState = .listening
+                self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                self.triggerPrefixWarmup()
+            } catch is CancellationError {
+                // Interrupted by barge-in or user stop; state already transitioned cleanly.
+            } catch {
+                guard self.isCascadeFullDuplexActive else { return }
+                self.cascadeFullDuplexActiveUserText = nil
+                self.cascadeFullDuplexSpokenSoFar = ""
+                self.isStandaloneBusy = false
+                self.cascadeFullDuplexEngine.setAIBusy(false)
+                self.cascadeFullDuplexState = .listening
+                self.standaloneStatus = "エラー: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func runCascadeFullDuplexTurn(userText: String) async throws {
+        let turnStart = ProcessInfo.processInfo.systemUptime
+        transcript = userText
+        reply = ""
+        lastWebSearchOutcome = nil
+        lastLatencySummary = nil
+        lastDetectedEmotion = .neutral
+
+        let system = systemPrompt()
+        let currentHistory = history
+        let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+        let isIrodoriGGUF = (speechModels.synthesisEngine == .irodoriV5)
+        let isIrodoriNativeEmotion = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
+
+        let (phraseStream, phraseContinuation) = AsyncStream<String>.makeStream()
+        let (waveStream, waveContinuation) = AsyncStream<(wav: Data, emotion: SpeechEmotion, displayChunk: String)>.makeStream()
+
+        let llmTask = Task { () async throws -> (reply: String, outcome: WebSearchOutcome?) in
+            defer { phraseContinuation.finish() }
+            return try await languageModel.replyWithWebSearch(
+                to: userText,
+                system: system,
+                history: currentHistory,
+                onStatus: { [weak self] message in
+                    Task { @MainActor in
+                        guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexState == .aiThinking else { return }
+                        self.standaloneStatus = "\(message)（割り込み可）"
+                    }
+                },
+                onPartialText: { [weak self] partial in
+                    let display = SpeechTextPreprocessor.cleanForDisplay(partial)
+                    guard !display.isEmpty else { return }
+                    Task { @MainActor in
+                        guard let self, !Task.isCancelled else { return }
+                        self.reply = display
+                    }
+                },
+                onPhrase: { phrase in
+                    phraseContinuation.yield(phrase)
+                }
+            )
+        }
+        defer { llmTask.cancel() }
+
+        var firstAudioSeconds: Double?
+        let playbackTask = Task { @MainActor in
+            for await item in waveStream {
+                try Task.checkCancellation()
+                if firstAudioSeconds == nil {
+                    let ttfa = ProcessInfo.processInfo.systemUptime - turnStart
+                    firstAudioSeconds = ttfa
+                    self.lastLatencySummary = String(format: "初声 %.2f秒（全二重）", ttfa)
+                }
+                self.cascadeFullDuplexState = .aiSpeaking
+                self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                if !item.displayChunk.isEmpty {
+                    self.cascadeFullDuplexSpokenSoFar += item.displayChunk
+                }
+                try await self.cascadeFullDuplexEngine.playWAVChunk(
+                    item.wav,
+                    emotion: isIrodoriNativeEmotion ? .neutral : item.emotion
+                )
+            }
+        }
+        defer { playbackTask.cancel() }
+
+        var activeEmotion: SpeechEmotion = .neutral
+        var pendingIrodoriText = ""
+        var emittedFirstIrodoriChunk = false
+        let sentenceEndings: Set<Character> = ["。", "！", "？", "!", "?", "\n"]
+
+        func hasUnclosedIrodoriTag(_ s: String) -> Bool {
+            var bracketDepth = 0
+            for ch in s {
+                if ch == "[" { bracketDepth += 1 }
+                else if ch == "]" { bracketDepth = max(0, bracketDepth - 1) }
+            }
+            if bracketDepth > 0 { return true }
+            for scope in IrodoriV5Scope.allCases {
+                let opens = s.components(separatedBy: scope.open).count - 1
+                let closes = s.components(separatedBy: scope.close).count - 1
+                if opens > closes { return true }
+            }
+            return false
+        }
+
+        for await phrase in phraseStream {
+            try Task.checkCancellation()
+            let prepared = SpeechTextPreprocessor.prepareWithEmotion(
+                phrase,
+                language: language,
+                preserveIrodoriMarkup: isIrodoriNativeEmotion
+            )
+            if prepared.emotion != .neutral {
+                activeEmotion = prepared.emotion
+                lastDetectedEmotion = activeEmotion
+            }
+            guard !prepared.spokenText.isEmpty else { continue }
+
+            if isIrodoriNativeEmotion {
+                pendingIrodoriText += prepared.spokenText
+                let plainText = SpeechTextPreprocessor.stripIrodoriMarkup(pendingIrodoriText)
+                if plainText.isEmpty || hasUnclosedIrodoriTag(pendingIrodoriText) {
+                    continue
+                }
+                let endsSentence = plainText.last.map { sentenceEndings.contains($0) } ?? false
+                let shouldFlush: Bool
+                if isIrodoriGGUF {
+                    if !emittedFirstIrodoriChunk {
+                        shouldFlush = (endsSentence && plainText.count >= 12) || plainText.count >= 36
+                    } else {
+                        shouldFlush = (endsSentence && plainText.count >= 75) || plainText.count >= 110
+                    }
+                } else {
+                    shouldFlush = (endsSentence && plainText.count >= 4) || plainText.count >= 24
+                }
+                if shouldFlush {
+                    let chunk = pendingIrodoriText
+                    pendingIrodoriText = ""
+                    emittedFirstIrodoriChunk = true
+                    let wav = try await synthesizeTurn(chunk, emotion: activeEmotion)
+                    try Task.checkCancellation()
+                    let displayChunk = SpeechTextPreprocessor.cleanForDisplay(chunk)
+                    waveContinuation.yield((wav: wav, emotion: activeEmotion, displayChunk: displayChunk))
+                }
+            } else {
+                // Route all TTS engines (including built-in Apple TTS) through WAV -> VoiceProcessingIO
+                // so hardware AEC cancels AI speech cleanly for barge-in.
+                let wav = try await synthesizeTurn(prepared.spokenText, emotion: activeEmotion)
+                try Task.checkCancellation()
+                waveContinuation.yield((wav: wav, emotion: activeEmotion, displayChunk: prepared.spokenText))
+            }
+        }
+
+        if isIrodoriNativeEmotion, !pendingIrodoriText.isEmpty {
+            let remainingPlain = SpeechTextPreprocessor.stripIrodoriMarkup(pendingIrodoriText)
+            if !remainingPlain.isEmpty {
+                let safeChunk = hasUnclosedIrodoriTag(pendingIrodoriText) ? remainingPlain : pendingIrodoriText
+                try Task.checkCancellation()
+                let wav = try await synthesizeTurn(safeChunk, emotion: activeEmotion)
+                try Task.checkCancellation()
+                let displayChunk = SpeechTextPreprocessor.cleanForDisplay(safeChunk)
+                waveContinuation.yield((wav: wav, emotion: activeEmotion, displayChunk: displayChunk))
+            }
+        }
+        waveContinuation.finish()
+        try await playbackTask.value
+
+        let llmResult = try await llmTask.value
+        try Task.checkCancellation()
+        let displayReply = SpeechTextPreprocessor.cleanForDisplay(llmResult.reply)
+        let finalReply = displayReply.isEmpty ? llmResult.reply : displayReply
+        reply = finalReply
+        lastWebSearchOutcome = llmResult.outcome
+        await syncLoadedLLMState()
+        history = Array((history + [ConversationTurn(user: userText, assistant: finalReply)]).suffix(8))
+        broadcastDialogueEvent(transcript: userText, reply: finalReply, outcome: llmResult.outcome)
+
+        let totalSeconds = ProcessInfo.processInfo.systemUptime - turnStart
+        if let ttfa = firstAudioSeconds {
+            lastLatencySummary = String(format: "初声 %.2f秒 ・ 全体 %.2f秒（全二重）", ttfa, totalSeconds)
+        } else {
+            lastLatencySummary = String(format: "全体 %.2f秒（全二重）", totalSeconds)
+        }
     }
 
     func start() {

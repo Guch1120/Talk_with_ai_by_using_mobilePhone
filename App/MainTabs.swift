@@ -965,6 +965,20 @@ private struct ConversationTab: View {
         MemoryManagementMode.resolve(memoryModeRaw)
     }
 
+    private var fullDuplexIndicatorColor: Color {
+        if probe.isCascadeFullDuplexActive {
+            switch probe.cascadeFullDuplexState {
+            case .idle: return .secondary.opacity(0.4)
+            case .listening: return .green
+            case .userSpeaking: return .blue
+            case .aiThinking: return .orange
+            case .aiSpeaking: return .purple
+            case .bargeIn: return .pink
+            }
+        }
+        return probe.isRecording ? .red : (probe.isStandaloneBusy ? .orange : .secondary.opacity(0.4))
+    }
+
     var body: some View {
         List {
             Section {
@@ -974,7 +988,7 @@ private struct ConversationTab: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .disabled(probe.isStandaloneBusy || probe.isRunning || fullDuplex.isActiveSession)
+                .disabled(probe.isStandaloneBusy || probe.isRunning || probe.isCascadeFullDuplexActive || fullDuplex.isActiveSession)
             }
 
             if selectedMode == .fullDuplex {
@@ -1073,42 +1087,145 @@ private struct ConversationTab: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Circle()
-                            .fill(probe.isRecording ? Color.red : (probe.isStandaloneBusy ? Color.orange : Color.secondary.opacity(0.4)))
+                            .fill(fullDuplexIndicatorColor)
                             .frame(width: 10, height: 10)
                         Text(probe.standaloneStatus)
                             .font(.subheadline.weight(.medium))
                         Spacer()
-                        StatusBadge(
-                            text: memoryMode.shortBadge,
-                            color: memoryMode == .fastResponse ? .green : .purple
-                        )
+                        if probe.isCascadeFullDuplexActive {
+                            StatusBadge(
+                                text: probe.cascadeFullDuplexAECActive ? "AEC ON" : "AEC OFF",
+                                color: probe.cascadeFullDuplexAECActive ? .teal : .orange
+                            )
+                        } else {
+                            StatusBadge(
+                                text: memoryMode.shortBadge,
+                                color: memoryMode == .fastResponse ? .green : .purple
+                            )
+                        }
                     }
 
+                    // Primary Full-Duplex Hands-Free Button (Step 1: Hardware AEC + Barge-In)
                     Button {
-                        Task { await probe.toggleStandaloneRecording() }
+                        Task { await probe.toggleCascadeFullDuplex() }
                     } label: {
                         HStack {
-                            Image(systemName: probe.isRecording ? "stop.circle.fill" : "mic.fill")
+                            Image(systemName: probe.isCascadeFullDuplexActive ? "phone.down.circle.fill" : "waveform.and.mic")
                                 .font(.title3)
-                            Text(probe.isRecording ? "録音を終えて送る" : "マイクで話す")
+                            Text(probe.isCascadeFullDuplexActive ? "全二重ハンズフリーを終了" : "全二重ハンズフリーで話す（割り込み対応）")
                                 .font(.headline)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(probe.isRecording ? .red : .accentColor)
-                    .disabled(probe.isStandaloneBusy && !probe.isRecording)
+                    .tint(probe.isCascadeFullDuplexActive ? .red : .teal)
+                    .disabled((probe.isStandaloneBusy && !probe.isCascadeFullDuplexActive) || probe.isRecording)
 
-                    if probe.isStandaloneBusy && !probe.isRecording {
-                        Button(role: .destructive) {
-                            probe.cancelStandalonePlayback()
+                    if probe.isCascadeFullDuplexActive {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(Color.secondary.opacity(0.18))
+                                        Capsule()
+                                            .fill(fullDuplexIndicatorColor)
+                                            .frame(width: max(4, geo.size.width * CGFloat(probe.cascadeFullDuplexInputLevel)))
+                                            .animation(.linear(duration: 0.06), value: probe.cascadeFullDuplexInputLevel)
+                                    }
+                                }
+                                .frame(height: 8)
+
+                                Text(String(format: "床 %.0fdB", probe.cascadeFullDuplexNoiseFloorDB))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 58, alignment: .trailing)
+                            }
+
+                            HStack(spacing: 8) {
+                                StatusBadge(
+                                    text: "割り込み \(probe.cascadeFullDuplexBargeInCount)回",
+                                    color: probe.cascadeFullDuplexBargeInCount > 0 ? .pink : .secondary
+                                )
+                                Spacer()
+                                if probe.cascadeFullDuplexState == .userSpeaking {
+                                    Button {
+                                        probe.commitCascadeFullDuplexUtteranceNow()
+                                    } label: {
+                                        Label("今すぐ送る", systemImage: "paperplane.fill")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    } else {
+                        // Manual Push-to-Talk fallback button
+                        Button {
+                            Task { await probe.toggleStandaloneRecording() }
                         } label: {
-                            Label("処理を中止", systemImage: "xmark.circle")
-                                .frame(maxWidth: .infinity)
+                            HStack {
+                                Image(systemName: probe.isRecording ? "stop.circle.fill" : "mic.fill")
+                                    .font(.title3)
+                                Text(probe.isRecording ? "録音を終えて送る" : "手動でマイク録音して話す")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
                         }
                         .buttonStyle(.bordered)
+                        .tint(probe.isRecording ? .red : .accentColor)
+                        .disabled(probe.isStandaloneBusy && !probe.isRecording)
+
+                        if probe.isStandaloneBusy && !probe.isRecording {
+                            Button(role: .destructive) {
+                                probe.cancelStandalonePlayback()
+                            } label: {
+                                Label("処理を中止", systemImage: "xmark.circle")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
+
+                    // Compact Full-Duplex tuning controls
+                    DisclosureGroup("全二重・割り込み設定") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("割り込み感度")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Picker("割り込み感度", selection: $probe.cascadeFullDuplexBargeInSensitivity) {
+                                    ForEach(BargeInSensitivity.allCases) { sens in
+                                        Text(sens.shortLabel).tag(sens)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(width: 180)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("発話終了の無音時間")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int(probe.cascadeFullDuplexSilenceMs)) ms")
+                                        .font(.caption.monospacedDigit().weight(.medium))
+                                }
+                                Slider(value: $probe.cascadeFullDuplexSilenceMs, in: 450...1500, step: 50)
+                            }
+                            Text("スピーカー再生中でもハードウェアAECでAIの声を打ち消し、話しかけると即座に割り込み停止します。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.caption.weight(.medium))
 
                     if let latency = probe.lastLatencySummary {
                         HStack(spacing: 8) {
@@ -1123,10 +1240,6 @@ private struct ConversationTab: View {
                             }
                         }
                     }
-
-                    Text("話したい長さだけ録音し、「録音を終えて送る」で送信します（高速応答モードではフレーズ単位で並列合成・即発話します）。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 2)
             }
