@@ -60,11 +60,20 @@ actor IrodoriCoreMLEngine {
     static let useFastDecoderKey = "irodori.coreml.useFastDecoder"
     static let compactMemoryKey = "irodori.coreml.compactMemory"
     static let multiSpeakerCacheEnabledKey = "irodori.coreml.multiSpeakerCacheEnabled"
+    static let speakerSlotsKey = "irodori.coreml.speakerSlotIDs"
     static let autoLockedWavURL = rootDirectory.appending(path: "auto_locked_coreml_voice.wav")
     static let autoLockedSignatureKey = "irodori.coreml.autoLockedSignature"
 
     static var isMultiSpeakerCacheEnabled: Bool {
         UserDefaults.standard.bool(forKey: multiSpeakerCacheEnabledKey)
+    }
+
+    static func loadSpeakerSlotIDs() -> [String] {
+        UserDefaults.standard.stringArray(forKey: speakerSlotsKey) ?? []
+    }
+
+    static func saveSpeakerSlotIDs(_ ids: [String]) {
+        UserDefaults.standard.set(ids, forKey: speakerSlotsKey)
     }
 
     let store: IrodoriV5ModelStore

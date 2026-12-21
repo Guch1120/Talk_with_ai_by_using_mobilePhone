@@ -49,8 +49,8 @@ struct ComponentBenchmarkView: View {
         initialText: "こんにちは。今日はとてもいい天気ですね。"
     )
     @State private var ttsDialogueLines: [TTSBenchmarkPreset.DialogueLine] = [
-        TTSBenchmarkPreset.DialogueLine(speakerName: "エウルア", text: "準備はいいかしら？"),
-        TTSBenchmarkPreset.DialogueLine(speakerName: "フリーナ", text: "ふふん、ボクに任せて！"),
+        TTSBenchmarkPreset.DialogueLine(speakerName: "", text: "こんにちは。今日の調子はどう？"),
+        TTSBenchmarkPreset.DialogueLine(speakerName: "", text: "ばっちりだよ！さっそく始めよう。"),
     ]
     @State private var isRunningTTS = false
     @State private var ttsSpokenText = ""
@@ -611,17 +611,24 @@ struct ComponentBenchmarkView: View {
 
                 HStack {
                     Button {
+                        let slotIDs = IrodoriCoreMLEngine.loadSpeakerSlotIDs()
+                        let slotNames = slotIDs.compactMap { id in
+                            speechModels.irodoriReferenceItems.first(where: { $0.id == id })?.name
+                        }
+                        let fallbackNames = speechModels.irodoriReferenceItems.map(\.name)
+                        let s1 = slotNames.first ?? fallbackNames.first ?? ""
+                        let s2 = (slotNames.count > 1 ? slotNames[1] : nil) ?? (fallbackNames.count > 1 ? fallbackNames[1] : s1)
                         editingTTSPreset = TTSBenchmarkPreset(
                             name: "新しい比較プリセット",
                             modelKind: "pdd2",
                             useFastDecoder: false,
                             useReferenceVoice: true,
                             mode: .single,
-                            singleSpeakerName: "",
+                            singleSpeakerName: s1,
                             singleText: "こんにちは。新しい比較プリセットのテストです。",
                             dialogueLines: [
-                                TTSBenchmarkPreset.DialogueLine(speakerName: "エウルア", text: "こんにちは。"),
-                                TTSBenchmarkPreset.DialogueLine(speakerName: "フリーナ", text: "やあ、元気かい？"),
+                                TTSBenchmarkPreset.DialogueLine(speakerName: s1, text: "こんにちは。"),
+                                TTSBenchmarkPreset.DialogueLine(speakerName: s2, text: "やあ、元気かい？"),
                             ]
                         )
                     } label: {

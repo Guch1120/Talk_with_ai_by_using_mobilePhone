@@ -1102,6 +1102,13 @@ private struct ConversationTab: View {
                             }
                         }
                         .disabled(probe.isStandaloneBusy || probe.isCascadeFullDuplexActive)
+
+                        if multiSpeakerCacheEnabled {
+                            MultiSpeakerSlotsView(
+                                speechModels: speechModels,
+                                isDisabled: speechModels.isPreparing || probe.isStandaloneBusy || probe.isCascadeFullDuplexActive
+                            )
+                        }
                     }
                 }
             }
@@ -2776,6 +2783,98 @@ struct DownloadStatusView: View {
 
 func modelBytes(_ count: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+}
+
+/// Multi-speaker reference slot picker shown when multi-speaker cache is enabled.
+/// Lets users assign any registered reference voice to 話者1 / 話者2 (/ 話者3) and switch with one tap.
+private struct MultiSpeakerSlotsView: View {
+    @ObservedObject var speechModels: SpeechModelStore
+    let isDisabled: Bool
+    @State private var slotIDs: [String] = IrodoriCoreMLEngine.loadSpeakerSlotIDs()
+
+    private var slotCount: Int {
+        max(2, IrodoriCoreMLEngine.maxCachedSpeakers)
+    }
+
+    private func normalizedSlotIDs() -> [String] {
+        var ids = slotIDs
+        let available = speechModels.irodoriReferenceItems.map(\.id)
+        while ids.count < slotCount {
+            let fallback = available.first(where: { !ids.contains($0) }) ?? available.first ?? ""
+            ids.append(fallback)
+        }
+        return Array(ids.prefix(slotCount))
+    }
+
+    private func item(for id: String) -> IrodoriReferenceItem? {
+        speechModels.irodoriReferenceItems.first(where: { $0.id == id })
+    }
+
+    var body: some View {
+        let currentSlots = normalizedSlotIDs()
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(0..<slotCount, id: \.self) { index in
+                let assignedID = currentSlots[index]
+                let assignedItem = item(for: assignedID)
+                let isActive = (speechModels.activeIrodoriReferenceID == assignedID) && UserDefaults.standard.bool(forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
+
+                HStack(spacing: 8) {
+                    Button {
+                        if let assignedItem {
+                            Task { await speechModels.selectIrodoriReference(assignedItem) }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(isActive ? .teal : .secondary)
+                            Text("話者\(index + 1)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isActive ? .teal : .primary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDisabled || assignedItem == nil)
+
+                    Spacer()
+
+                    Menu {
+                        ForEach(speechModels.irodoriReferenceItems) { candidate in
+                            Button {
+                                var updated = normalizedSlotIDs()
+                                updated[index] = candidate.id
+                                slotIDs = updated
+                                IrodoriCoreMLEngine.saveSpeakerSlotIDs(updated)
+                                Task { await speechModels.selectIrodoriReference(candidate) }
+                            } label: {
+                                if candidate.id == assignedID {
+                                    Label(candidate.name, systemImage: "checkmark")
+                                } else {
+                                    Text(candidate.name)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(assignedItem?.name ?? "未割当")
+                                .font(.caption.weight(.medium))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                    }
+                    .disabled(isDisabled || speechModels.irodoriReferenceItems.isEmpty)
+                }
+            }
+        }
+        .padding(.top, 4)
+        .onAppear {
+            let normalized = normalizedSlotIDs()
+            slotIDs = normalized
+            IrodoriCoreMLEngine.saveSpeakerSlotIDs(normalized)
+        }
+    }
 }
 
 /// Real-time animated waveform bar displayed persistently in the conversation tab

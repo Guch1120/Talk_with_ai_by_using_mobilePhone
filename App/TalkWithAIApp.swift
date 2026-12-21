@@ -1177,6 +1177,22 @@ final class AudioProbe: ObservableObject {
             guard let self else { return }
             self.cascadeFullDuplexTurnTelemetry = summary
         }
+        cascadeFullDuplexEngine.onWarmupProgress = { [weak self] title, detail in
+            guard let self else { return }
+            if let title {
+                if self.loadingOverlayTitle != title {
+                    self.loadingOverlayStartedAt = Date()
+                    self.loadingOverlayEstimatedSeconds = 4.0
+                }
+                self.loadingOverlayTitle = title
+                self.loadingOverlayDetail = detail
+            } else if self.loadingOverlayTitle == "全二重AIモデルを準備中" {
+                self.loadingOverlayTitle = nil
+                self.loadingOverlayDetail = nil
+                self.loadingOverlayEstimatedSeconds = nil
+                self.loadingOverlayStartedAt = nil
+            }
+        }
 
         do {
             let preferAppleLiveASR = (speechModels.transcriptionModel == nil && !useDirectAudioInput)
@@ -1748,6 +1764,7 @@ final class AudioProbe: ObservableObject {
                 "turn_telemetry": cascadeFullDuplexTurnTelemetry,
                 "silero_vad_active": cascadeFullDuplexEngine.isSileroVADActive,
                 "smart_turn_active": cascadeFullDuplexEngine.isSmartTurnActive,
+                "tap_callback_count": cascadeFullDuplexEngine.tapCallbackCount,
                 "input_level": cascadeFullDuplexInputLevel,
                 "noise_floor_db": cascadeFullDuplexNoiseFloorDB,
                 "barge_in_count": cascadeFullDuplexBargeInCount,
