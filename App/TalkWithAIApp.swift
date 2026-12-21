@@ -1488,8 +1488,17 @@ final class AudioProbe: ObservableObject {
             "あなたのキャラクターらしいちょっとした独り言や、ふと思いついた面白い話を1文だけ話しかけてください。"
         ]
         let angle = jaAngles.randomElement() ?? jaAngles[0]
+        let customProactive = (UserDefaults.standard.string(forKey: CharacterSettingsView.proactivePromptKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let longTermMemory = (UserDefaults.standard.string(forKey: "character.longTermMemory") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let proactivePrompt: String
-        if language == "en" {
+        if !customProactive.isEmpty {
+            proactivePrompt = customProactive
+                .replacingOccurrences(of: "{idle_seconds}", with: "\(idleSeconds)")
+                .replacingOccurrences(of: "{time_of_day}", with: timeOfDayJA)
+                .replacingOccurrences(of: "{long_term_memory}", with: longTermMemory.isEmpty ? "（未登録）" : longTermMemory)
+        } else if language == "en" {
             proactivePrompt = "(It has been quiet for about \(idleSeconds) seconds. Bring up a fresh, interesting 1-sentence remark or lighthearted question fitting your character. Do not repeat earlier greetings. Output [SILENT] only if speaking now would clearly interrupt.)"
         } else {
             proactivePrompt = "（約\(idleSeconds)秒間静かな時間が続いています。\(angle) ※直前の自分の発言と同じ表現や「ゆっくりしていってね」等の定型挨拶は繰り返さず、1〜2文で自然に話しかけてください。どうしても話しかけるべきでない場合だけ「[SILENT]」と出力してください。）"
