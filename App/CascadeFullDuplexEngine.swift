@@ -110,11 +110,12 @@ final class CascadeFullDuplexAudioEngine {
     var onWarmupProgress: ((String?, String?) -> Void)? // (overlayTitle, detail) nil title = hide overlay
 
     private var engine: AVAudioEngine?
-    private var playerNode: AVAudioPlayerNode?
+    private var outputSourceNode: AVAudioSourceNode?
     private var inputSinkNode: AVAudioSinkNode?
     private var playbackFormat: AVAudioFormat?
-    private var activePlaybackSignal: DuplexPlaybackSignal?
+    private let playbackQueueBuffer = DuplexAudioPlaybackQueue()
     private var playbackMeterTask: Task<Void, Never>?
+    private var inputWatchdogTask: Task<Void, Never>?
     private let captureQueue = DispatchQueue(label: "cascade.fullduplex.capture", qos: .userInitiated)
 
     private var recognizer: SFSpeechRecognizer?
@@ -189,15 +190,14 @@ final class CascadeFullDuplexAudioEngine {
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetooth]
+            options: [.defaultToSpeaker, .allowBluetoothHFP]
         )
         try? session.setPreferredIOBufferDuration(0.01)
         try session.setActive(true, options: [])
 
-        // Build and start the audio engine. First try with hardware VoiceProcessingIO (AEC);
-        // if CoreAudio rejects the graph format (-10868 / kAudioUnitErr_FormatNotSupported),
-        // retry automatically without VoiceProcessingIO so Full-Duplex still starts reliably.
-        let built: (engine: AVAudioEngine, player: AVAudioPlayerNode, sink: AVAudioSinkNode, format: AVAudioFormat, vpActive: Bool)
+        // Build and start the audio engine using the exact HaruAudio full-duplex graph
+        // (AVAudioSourceNode continuous output render + AVAudioSinkNode direct input capture).
+        let built: (engine: AVAudioEngine, source: AVAudioSourceNode, sink: AVAudioSinkNode, format: AVAudioFormat, vpActive: Bool)
         do {
             built = try buildAndStartEngine(enableVoiceProcessing: true, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
         } catch {
@@ -205,15 +205,45 @@ final class CascadeFullDuplexAudioEngine {
         }
 
         engine = built.engine
-        playerNode = built.player
+        outputSourceNode = built.source
         inputSinkNode = built.sink
         playbackFormat = built.format
         isVoiceProcessingActive = built.vpActive
         isRunning = true
 
+        // Watchdog: if hardware VoiceProcessingIO still delivers 0 input callbacks after 1.2s,
+        // automatically fall back to non-VP AVAudioEngine (keeps AVAudioSession .voiceChat AEC).
+        startInputWatchdog(sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
+
         // Warm up Silero VAD (FluidAudio Core ML) & Smart Turn v3.2 (16.8MB Core ML) in background;
         // audio conversation starts immediately with adaptive RMS fallback and upgrades seamlessly once ready.
         startNeuralVADAndSmartTurnWarmup()
+    }
+
+    private func startInputWatchdog(sensitivity: BargeInSensitivity, endOfTurnSilenceMs: Double) {
+        inputWatchdogTask?.cancel()
+        inputWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled, let self, self.isRunning else { return }
+            guard self.tapCallbackCount == 0, self.isVoiceProcessingActive else { return }
+            // Rebuild without inputNode.setVoiceProcessingEnabled(true) while keeping .voiceChat session AEC.
+            if let oldEngine = self.engine {
+                oldEngine.stop()
+                if let s = self.inputSinkNode { oldEngine.detach(s) }
+                if let src = self.outputSourceNode { oldEngine.detach(src) }
+            }
+            if let fallback = try? self.buildAndStartEngine(
+                enableVoiceProcessing: false,
+                sensitivity: sensitivity,
+                endOfTurnSilenceMs: endOfTurnSilenceMs
+            ) {
+                self.engine = fallback.engine
+                self.outputSourceNode = fallback.source
+                self.inputSinkNode = fallback.sink
+                self.playbackFormat = fallback.format
+                self.isVoiceProcessingActive = false
+            }
+        }
     }
 
     private func startNeuralVADAndSmartTurnWarmup() {
@@ -271,7 +301,7 @@ final class CascadeFullDuplexAudioEngine {
         enableVoiceProcessing: Bool,
         sensitivity: BargeInSensitivity,
         endOfTurnSilenceMs: Double
-    ) throws -> (engine: AVAudioEngine, player: AVAudioPlayerNode, sink: AVAudioSinkNode, format: AVAudioFormat, vpActive: Bool) {
+    ) throws -> (engine: AVAudioEngine, source: AVAudioSourceNode, sink: AVAudioSinkNode, format: AVAudioFormat, vpActive: Bool) {
         let audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
         var vpActive = false
@@ -279,8 +309,6 @@ final class CascadeFullDuplexAudioEngine {
         if enableVoiceProcessing {
             do {
                 try inputNode.setVoiceProcessingEnabled(true)
-                inputNode.isVoiceProcessingBypassed = false
-                inputNode.isVoiceProcessingAGCEnabled = true
                 vpActive = true
             } catch {
                 vpActive = false
@@ -292,8 +320,9 @@ final class CascadeFullDuplexAudioEngine {
             throw ConversationError.message("マイク入力フォーマットを取得できません")
         }
 
-        // Query the output/mixer sample rate AFTER VoiceProcessingIO is configured so we never
-        // trigger kAudioUnitErr_FormatNotSupported (-10868).
+        // Match HaruAudio's exact full-duplex pattern: attach a continuous AVAudioSourceNode
+        // to mainMixerNode so VoiceProcessingIO's full-duplex I/O render cycle runs immediately,
+        // pulling both playback (silence when idle) and microphone input every ~10ms.
         let mixerRate = audioEngine.mainMixerNode.outputFormat(forBus: 0).sampleRate
         let resolvedRate = (mixerRate >= 16_000 && mixerRate <= 96_000) ? mixerRate : 48_000
         guard let fixedPlaybackFormat = AVAudioFormat(
@@ -305,9 +334,21 @@ final class CascadeFullDuplexAudioEngine {
             throw ConversationError.message("再生フォーマットの初期化に失敗しました")
         }
 
-        let player = AVAudioPlayerNode()
-        audioEngine.attach(player)
-        audioEngine.connect(player, to: audioEngine.mainMixerNode, format: fixedPlaybackFormat)
+        let playbackBuf = playbackQueueBuffer
+        playbackBuf.clear()
+        let sourceNode = AVAudioSourceNode(format: fixedPlaybackFormat) { silence, _, frameCount, audioBufferList in
+            guard let buffer = UnsafeMutableAudioBufferListPointer(audioBufferList).first,
+                  let dst = buffer.mData?.assumingMemoryBound(to: Float.self),
+                  buffer.mNumberChannels == 1,
+                  buffer.mDataByteSize >= frameCount * 4 else {
+                return noErr
+            }
+            let isSilent = playbackBuf.render(into: dst, count: Int(frameCount))
+            silence.pointee = ObjCBool(isSilent)
+            return noErr
+        }
+        audioEngine.attach(sourceNode)
+        audioEngine.connect(sourceNode, to: audioEngine.mainMixerNode, format: fixedPlaybackFormat)
 
         tapProcessor.configure(
             sensitivity: sensitivity,
@@ -344,9 +385,6 @@ final class CascadeFullDuplexAudioEngine {
             }
         )
 
-        // Use AVAudioSinkNode directly connected to inputNode (same proven pattern as HaruAudio):
-        // on iOS VoiceProcessingIO, inputNode.installTap often receives 0 callbacks, whereas
-        // AVAudioSinkNode receives every hardware render callback reliably.
         let processor = tapProcessor
         let queue = captureQueue
         let captureSampleRate = inputFormat.sampleRate
@@ -389,7 +427,7 @@ final class CascadeFullDuplexAudioEngine {
             audioEngine.stop()
             throw error
         }
-        return (audioEngine, player, sinkNode, fixedPlaybackFormat, vpActive)
+        return (audioEngine, sourceNode, sinkNode, fixedPlaybackFormat, vpActive)
     }
 
     func stop() {
@@ -399,6 +437,8 @@ final class CascadeFullDuplexAudioEngine {
         isSileroVADActive = false
         isSmartTurnActive = false
         activeASRModeLabel = "停止中"
+        inputWatchdogTask?.cancel()
+        inputWatchdogTask = nil
         neuralWarmupTask?.cancel()
         neuralWarmupTask = nil
         vadInferenceTask?.cancel()
@@ -417,9 +457,12 @@ final class CascadeFullDuplexAudioEngine {
             if let sink = inputSinkNode {
                 engine.detach(sink)
             }
+            if let src = outputSourceNode {
+                engine.detach(src)
+            }
         }
         engine = nil
-        playerNode = nil
+        outputSourceNode = nil
         inputSinkNode = nil
         playbackFormat = nil
         recognizer = nil
@@ -429,23 +472,19 @@ final class CascadeFullDuplexAudioEngine {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
-    /// Immediately halts any playing TTS audio (<20ms) without stopping the audio engine or AEC.
+    /// Immediately halts any playing TTS audio (<10ms) without stopping the audio engine or AEC.
     func stopPlaybackImmediately() {
         playbackMeterTask?.cancel()
         playbackMeterTask = nil
-        playerNode?.stop()
-        playerNode?.reset()
-        activePlaybackSignal?.resumeNow()
-        activePlaybackSignal = nil
+        playbackQueueBuffer.clear()
         onOutputLevel?(0)
     }
 
-    /// Plays a WAV chunk through the persistent VoiceProcessingIO engine so hardware AEC
+    /// Plays a WAV chunk through the persistent VoiceProcessingIO AVAudioSourceNode so hardware AEC
     /// uses this playback stream as its echo-cancellation reference.
     func playWAVChunk(_ wavData: Data, emotion: SpeechEmotion = .neutral) async throws {
         guard isRunning,
               let engine,
-              let player = playerNode,
               let targetFormat = playbackFormat else {
             throw ConversationError.message("全二重オーディオエンジンが起動していません")
         }
@@ -465,10 +504,13 @@ final class CascadeFullDuplexAudioEngine {
             throw ConversationError.message("再生フォーマットへの変換に失敗しました")
         }
 
-        let signal = DuplexPlaybackSignal()
-        activePlaybackSignal = signal
+        let frameCount = Int(bufferToPlay.frameLength)
+        guard frameCount > 0, let ch = bufferToPlay.floatChannelData?[0] else { return }
+        let samples = Array(UnsafeBufferPointer(start: ch, count: frameCount))
 
-        // Precompute 50ms RMS envelope for smooth live waveform animation without installing a second tap on playerNode.
+        let signal = DuplexPlaybackSignal()
+        playbackQueueBuffer.enqueue(samples: samples, completion: signal)
+
         let envelope = Self.computeEnvelope50ms(buffer: bufferToPlay)
         playbackMeterTask?.cancel()
         playbackMeterTask = Task { @MainActor [weak self] in
@@ -479,19 +521,9 @@ final class CascadeFullDuplexAudioEngine {
             }
         }
 
-        player.scheduleBuffer(bufferToPlay, at: nil, options: []) {
-            signal.resumeNow()
-        }
-        if !player.isPlaying {
-            player.play()
-        }
-
         defer {
             playbackMeterTask?.cancel()
             playbackMeterTask = nil
-            if activePlaybackSignal === signal {
-                activePlaybackSignal = nil
-            }
             onOutputLevel?(0)
         }
 
@@ -1391,6 +1423,72 @@ private final class PlaybackLevelTracker: @unchecked Sendable {
         let db: Float = rms > 1e-6 ? 20.0 * log10f(rms) : -120.0
         let normalized = max(0, min(1, (db + 54.0) / 46.0))
         onLevel(normalized)
+    }
+}
+
+/// Lock-protected Float32 FIFO queue feeding AVAudioSourceNode's real-time render callback.
+/// Outputs silence when idle so VoiceProcessingIO's full-duplex cycle runs continuously,
+/// and supports <10ms instant barge-in cancellation via `clear()`.
+private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
+    private struct Chunk {
+        let samples: [Float]
+        var offset: Int
+        let completion: DuplexPlaybackSignal
+    }
+
+    private let lock = NSLock()
+    private var chunks: [Chunk] = []
+
+    func enqueue(samples: [Float], completion: DuplexPlaybackSignal) {
+        guard !samples.isEmpty else {
+            completion.resumeNow()
+            return
+        }
+        lock.lock()
+        chunks.append(Chunk(samples: samples, offset: 0, completion: completion))
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        let cancelled = chunks
+        chunks.removeAll()
+        lock.unlock()
+        for c in cancelled {
+            c.completion.resumeNow()
+        }
+    }
+
+    /// Renders `count` Float32 samples into `dst`. Returns `true` if the output was pure silence.
+    func render(into dst: UnsafeMutablePointer<Float>, count: Int) -> Bool {
+        var written = 0
+        var finishedSignals: [DuplexPlaybackSignal] = []
+
+        lock.lock()
+        while written < count, !chunks.isEmpty {
+            let remainingInChunk = chunks[0].samples.count - chunks[0].offset
+            let toCopy = min(count - written, remainingInChunk)
+            chunks[0].samples.withUnsafeBufferPointer { ptr in
+                if let base = ptr.baseAddress {
+                    dst.advanced(by: written).update(from: base.advanced(by: chunks[0].offset), count: toCopy)
+                }
+            }
+            written += toCopy
+            chunks[0].offset += toCopy
+            if chunks[0].offset >= chunks[0].samples.count {
+                finishedSignals.append(chunks[0].completion)
+                chunks.removeFirst()
+            }
+        }
+        lock.unlock()
+
+        if written < count {
+            dst.advanced(by: written).initialize(repeating: 0, count: count - written)
+        }
+        for sig in finishedSignals {
+            sig.resumeNow()
+        }
+        return written == 0
     }
 }
 
