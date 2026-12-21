@@ -82,7 +82,7 @@ enum SpeechTextPreprocessor {
     }
 
     static let irodoriDirectionSystemPrompt = """
-    音声合成（Irodori-TTS v5）の演技ディレクションとして、必要な場面だけ以下の英語タグを本文に自然に含められます（多用せず1〜2箇所まで、閉じタグは正確に）：
+    音声合成（Irodori-TTS v5）の演技ディレクションとして、必要な場面だけ以下の英語タグを本文に自然に含められます（多用せず1〜2箇所まで、閉じタグは正確に。タグは必ずそのまま半角英語で書き、カタカナや日本語に翻訳・音訳しないでください）：
     - 話し方（文頭に置く）: [warm, smiling tone]（にこやかに）, [cheerful, energetic]（元気に）, [gentle, reassuring]（優しく）, [playful, teasing]（からかうように）, [shy, hesitant]（照れながら）, [startled, breathy]（びっくりして）, [sad, subdued]（しょんぼり）, [calm, measured narration]（落ち着いた語り）
     - 声質・強調（語句や文を囲む）: <whisper>…</whisper>（ささやき）, <soft>…</soft>（優しく小さめ）, <slow>…</slow>（ゆっくり）, <fast>…</fast>（早口）, <emphasis>…</emphasis>（強調）
     - 息・笑い・間（途中に置く）: [soft breathy giggle]（小さく笑う）, [soft breathy chuckle]（くすっと笑う）, [soft breathy sigh]（ため息）, [brief pause]（短い間）
@@ -91,8 +91,14 @@ enum SpeechTextPreprocessor {
     private static let irodoriMarkupPattern =
         #"</?(?:whisper|soft|slow|fast|forceful|emphasis|stress)>|\[(?!n\])[a-zA-Z][a-zA-Z ,.'’!?-]*\]"#
 
+    /// Catches LLM-transliterated Japanese/katakana stage directions inside brackets
+    /// (e.g. `[カーム，メジャー，ナレーション]`, `[ソフト・ブレスぃ・チャクル]`).
+    private static let transliteratedDirectionPattern =
+        #"[\[［][^\]］]{0,40}(?:カーム|メジャー|ナレーション|ソフト|ブレス|チャクル|ギグル|サイ|ウォーム|スマイリング|トーン|チアフル|エナジェティック|ジェントル|プレイフル|シャイ|ポーズ|ウィスパー|ストレス|エンファシス)[^\]］]{0,40}[\]］]"#
+
     static func stripIrodoriMarkup(_ text: String) -> String {
         text.replacingOccurrences(of: irodoriMarkupPattern, with: "", options: .regularExpression)
+            .replacingOccurrences(of: transliteratedDirectionPattern, with: "", options: .regularExpression)
             .replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -130,10 +136,15 @@ enum SpeechTextPreprocessor {
         }
 
         var cleaned = stripMarkdown(working)
+        cleaned = cleaned.replacingOccurrences(of: transliteratedDirectionPattern, with: "", options: .regularExpression)
         cleaned = stripStageDirectionsAndKaomoji(cleaned)
         cleaned = stripEmojis(cleaned)
         if language == "ja" {
-            cleaned = convertEnglishToKatakana(cleaned)
+            // Do not katakana-convert unclosed/split English stage-direction fragments like "[calm, measured".
+            let hasBracketFragment = cleaned.contains("[") || cleaned.contains("]") || cleaned.contains("<") || cleaned.contains(">")
+            if !hasBracketFragment {
+                cleaned = convertEnglishToKatakana(cleaned)
+            }
         }
         for (idx, tag) in savedTags.enumerated() {
             cleaned = cleaned.replacingOccurrences(of: "\u{E000}\(idx)\u{E001}", with: tag)

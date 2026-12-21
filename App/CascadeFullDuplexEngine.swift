@@ -63,30 +63,30 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Continuous speech duration (ms) required to confirm energy-based barge-in.
+    /// Continuous speech duration (ms) required to confirm barge-in (prevents self-echo triggers).
     var bargeInHoldMs: Double {
         switch self {
-        case .low: return 150.0
-        case .medium: return 90.0
-        case .high: return 50.0
+        case .low: return 220.0
+        case .medium: return 150.0
+        case .high: return 100.0
         }
     }
 
-    /// Silero neural VAD speech probability required to trigger immediate barge-in while AI is speaking.
+    /// Silero neural VAD speech probability required (alongside echo-floor energy check) for barge-in.
     var bargeInVadThreshold: Float {
         switch self {
-        case .low: return 0.48
-        case .medium: return 0.34
-        case .high: return 0.22
+        case .low: return 0.58
+        case .medium: return 0.45
+        case .high: return 0.32
         }
     }
 
-    /// Extra dB above the live AI-playback echo floor to trigger energy-based barge-in.
+    /// Extra dB above the live AI-playback echo floor required to trigger barge-in.
     var bargeInEchoDeltaDB: Float {
         switch self {
-        case .low: return 10.0
-        case .medium: return 6.5
-        case .high: return 4.0
+        case .low: return 12.0
+        case .medium: return 8.5
+        case .high: return 6.0
         }
     }
 
@@ -569,7 +569,8 @@ final class CascadeFullDuplexAudioEngine {
 
     /// Plays a short cached backchannel clip softly without interrupting ASR or claiming the turn.
     func playBackchannelWAV(_ wavData: Data, gain: Float = 0.72) {
-        guard isRunning, let targetFormat = playbackFormat else { return }
+        // Never overlap a backchannel onto AI's own TTS response.
+        guard isRunning, !tapProcessor.isAIBusySnapshot, let targetFormat = playbackFormat else { return }
         guard let decoded = Self.decodeWAVToFloat32Buffer(wavData) else { return }
         let bufferToPlay: AVAudioPCMBuffer
         if abs(decoded.format.sampleRate - targetFormat.sampleRate) < 1.0 &&
@@ -924,6 +925,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var speechActiveMs: Double = 0
     private var silenceDurationMs: Double = 0
     private var bargeInHoldAccumMs: Double = 0
+    private var aiBusyElapsedMs: Double = 0
+    private let aiPlaybackEchoGuardMs: Double = 400.0
     private var lastLevelReportTime: TimeInterval = 0
     private var tapCallbackCount: Int = 0
 
@@ -1092,6 +1095,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             self.speechOnsetMs = 0
             self.silenceDurationMs = 0
             self.bargeInHoldAccumMs = 0
+            self.aiBusyElapsedMs = 0
             // Reset AI echo floor to current ambient noise floor so energy-based barge-in adapts quickly.
             self.aiEchoFloorDB = self.noiseFloorDB
             self.utterancePCM16k.removeAll(keepingCapacity: true)
@@ -1215,10 +1219,10 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 if vadAccumulator16k.count >= VadManager.chunkSize {
                     let rawChunk = Array(vadAccumulator16k.prefix(VadManager.chunkSize))
                     vadAccumulator16k.removeFirst(VadManager.chunkSize)
-                    // Apply gentle auto-gain to Silero input because iOS VoiceProcessingIO often
-                    // outputs quiet -70..-50 dB signals where raw Silero probabilities drop.
-                    let boostedChunk = applySoftGainForVAD(rawChunk)
-                    triggerVADChunk = (onVADChunk16k, boostedChunk)
+                    // IMPORTANT: Never boost Silero input while AI is speaking, or faint residual AEC echo
+                    // gets amplified 8x and triggers self-barge-in on the AI's own voice!
+                    let vadChunk = isAIBusy ? rawChunk : applySoftGainForVAD(rawChunk)
+                    triggerVADChunk = (onVADChunk16k, vadChunk)
                 }
             }
         }
@@ -1276,49 +1280,50 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             }
         }
 
-        // Track live echo floor while AI is speaking (slow EMA) so sudden user speech above residual
-        // speaker echo triggers barge-in naturally without shouting.
-        let dynamicDelta = sensitivity.bargeInEchoDeltaDB
         if isAIBusy {
-            let clampedEcho = max(-76.0, min(-28.0, rmsDB))
+            aiBusyElapsedMs += durationMs
+            // Ignore initial 400ms speaker startup transient while hardware AEC converges,
+            // and calibrate the live echo floor quickly during this guard window.
+            let clampedEcho = max(-76.0, min(-24.0, rmsDB))
+            if aiBusyElapsedMs <= aiPlaybackEchoGuardMs {
+                aiEchoFloorDB = max(aiEchoFloorDB, clampedEcho)
+                bargeInHoldAccumMs = 0
+                lock.unlock()
+                triggerLevel?(reportedLevel, reportedFloor)
+                return
+            }
             if rmsDB < aiEchoFloorDB + dynamicDelta {
                 aiEchoFloorDB = aiEchoFloorDB * 0.90 + clampedEcho * 0.10
             }
         }
 
-        // Dynamic barge-in threshold: interpolate between live AI echo floor and learned user voice level.
+        // Dynamic barge-in threshold: require energy clearly above the live AI echo floor
+        // AND either neural VAD confirmation or a stronger (+4 dB extra) energy spike,
+        // held for `bargeInHoldMs` so TTS self-echo never self-interrupts.
         let baseEchoThresh = aiEchoFloorDB + dynamicDelta
         let learnedInterpThresh: Float = hasLearnedUserSpeech
             ? (aiEchoFloorDB + max(dynamicDelta, (userSpeechRefDB - aiEchoFloorDB) * sensitivity.bargeInUserLevelRatio))
             : baseEchoThresh
-        let energyBargeInThreshold = max(-62.0, min(baseEchoThresh + 6.0, learnedInterpThresh))
-        let energyBargeIn = (rmsDB >= energyBargeInThreshold)
+        let energyBargeInThreshold = max(-58.0, min(baseEchoThresh + 6.0, learnedInterpThresh))
+        let aboveEchoFloor = (rmsDB >= energyBargeInThreshold)
+        let strongEnergySpike = (rmsDB >= energyBargeInThreshold + 4.0)
 
         let isSpeechDetected: Bool
         let isSilenceDetected: Bool
-        let neuralBargeIn: Bool
+        let bargeInConditionMet: Bool
         if neuralVADAvailable {
             isSpeechDetected = (latestNeuralSpeechProb >= 0.45) && (rmsDB >= -66.0)
             isSilenceDetected = (latestNeuralSpeechProb < 0.28) || (rmsDB < -68.0)
-            neuralBargeIn = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold) && (rmsDB >= -64.0)
+            let neuralConfirmed = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold)
+            bargeInConditionMet = (aboveEchoFloor && neuralConfirmed) || strongEnergySpike
         } else {
             isSpeechDetected = (rmsDB >= speechThreshold)
             isSilenceDetected = (rmsDB < releaseThreshold)
-            neuralBargeIn = false
+            bargeInConditionMet = aboveEchoFloor
         }
 
         if isAIBusy {
-            // Neural VAD already integrates 256ms of audio, so trigger barge-in immediately when it fires;
-            // for energy-only spikes above echo floor, require a brief hold (50-150ms) to reject clicks.
-            if neuralBargeIn {
-                isAIBusy = false
-                isUserSpeaking = true
-                bargeInHoldAccumMs = 0
-                silenceDurationMs = 0
-                speechActiveMs = 0
-                smartTurnTriggeredForPause = false
-                triggerBargeIn = onBargeIn
-            } else if energyBargeIn {
+            if bargeInConditionMet {
                 bargeInHoldAccumMs += durationMs
                 if bargeInHoldAccumMs >= sensitivity.bargeInHoldMs {
                     isAIBusy = false

@@ -157,6 +157,7 @@ final class AudioProbe: ObservableObject {
     }
     private let cascadeFullDuplexEngine = CascadeFullDuplexAudioEngine()
     private var cascadeFullDuplexTurnTask: Task<Void, Never>?
+    private var cascadeFullDuplexTurnGeneration: UInt64 = 0
     private var cascadeFullDuplexActiveUserText: String?
     private var cascadeFullDuplexSpokenSoFar = ""
 
@@ -1201,7 +1202,11 @@ final class AudioProbe: ObservableObject {
             self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
         }
         cascadeFullDuplexEngine.onBackchannelWindow = { [weak self] in
-            guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexBackchannelEnabled else { return }
+            guard let self,
+                  self.isCascadeFullDuplexActive,
+                  self.cascadeFullDuplexBackchannelEnabled,
+                  self.cascadeFullDuplexState == .userSpeaking,
+                  !self.isStandaloneBusy else { return }
             if let clip = self.backchannelEngine.selectClip(for: self.transcript) {
                 self.cascadeFullDuplexEngine.playBackchannelWAV(clip.wavData)
                 self.cascadeFullDuplexLastBackchannel = clip.text
@@ -1347,6 +1352,8 @@ final class AudioProbe: ObservableObject {
         guard isCascadeFullDuplexActive else { return }
 
         cascadeFullDuplexTurnTask?.cancel()
+        cascadeFullDuplexTurnGeneration &+= 1
+        let myGen = cascadeFullDuplexTurnGeneration
         cascadeFullDuplexEngine.setAIBusy(true)
         cascadeFullDuplexSpokenSoFar = ""
         cascadeFullDuplexLastError = nil
@@ -1356,6 +1363,16 @@ final class AudioProbe: ObservableObject {
 
         cascadeFullDuplexTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.cascadeFullDuplexTurnGeneration == myGen, self.isCascadeFullDuplexActive {
+                    self.isStandaloneBusy = false
+                    if self.cascadeFullDuplexState == .aiThinking || self.cascadeFullDuplexState == .aiSpeaking {
+                        self.cascadeFullDuplexEngine.setAIBusy(false)
+                        self.cascadeFullDuplexState = .listening
+                        self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                    }
+                }
+            }
             do {
                 let resolvedText: String
                 switch utterance {
@@ -1452,9 +1469,9 @@ final class AudioProbe: ObservableObject {
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let proactivePrompt: String
         if language == "en" {
-            proactivePrompt = "(It has been quiet for about \(idleSeconds) seconds. Based on the recent conversation and your character, if it feels natural to speak up, say something brief and friendly in 1-2 sentences. If it is better to stay quiet, output only [SILENT].)"
+            proactivePrompt = "(It has been quiet for about \(idleSeconds) seconds. Start a brief, warm 1-sentence remark or gentle question fitting your character and recent context. Output [SILENT] only if speaking now would clearly interrupt.)"
         } else {
-            proactivePrompt = "（現在、相手と約\(idleSeconds)秒間静かな時間が続いています。直前の会話の流れやあなたのキャラクターを踏まえ、自然に話しかけるのが良さそうなら1〜2文で短く話しかけてください。今はそっとしておくべきなら「[SILENT]」とだけ出力してください。）"
+            proactivePrompt = "（相手と約\(idleSeconds)秒間静かな時間が続いています。直前の会話の流れやあなたのキャラクターを踏まえ、自然で優しい短い一言（1文）を話しかけてください。どうしても話しかけるべきでない場合だけ「[SILENT]」と出力してください。）"
         }
 
         cascadeFullDuplexTurnTask = Task { @MainActor [weak self] in

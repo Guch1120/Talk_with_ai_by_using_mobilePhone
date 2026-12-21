@@ -1545,6 +1545,10 @@ private final class GGUFSession: @unchecked Sendable {
         var offset = 0
         var mutableTokens = tokens
         while offset < mutableTokens.count {
+            if Task.isCancelled {
+                cachedTokens.removeAll()
+                throw CancellationError()
+            }
             let length = min(Int(batchSize), mutableTokens.count - offset)
             var batch = mutableTokens.withUnsafeMutableBufferPointer { buffer in
                 llama_batch_get_one(buffer.baseAddress! + offset, Int32(length))
