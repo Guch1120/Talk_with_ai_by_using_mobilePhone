@@ -8,6 +8,7 @@ import Speech
 /// can plug directly into this state machine.
 enum CascadeFullDuplexState: String, Sendable {
     case idle
+    case calibrating
     case listening
     case userSpeaking
     case aiThinking
@@ -17,7 +18,8 @@ enum CascadeFullDuplexState: String, Sendable {
     var displayLabel: String {
         switch self {
         case .idle: return "停止中"
-        case .listening: return "聞き取り待機中（AEC有効）"
+        case .calibrating: return "環境音を計測中（少しお待ちください）..."
+        case .listening: return "聞き取り待機中（話しかけてください）"
         case .userSpeaking: return "あなたの発話を聞き取り中..."
         case .aiThinking: return "応答を生成中（割り込み可）"
         case .aiSpeaking: return "AI発話中（話しかけると割り込み）"
@@ -64,18 +66,19 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
     /// Continuous speech duration (ms) required to confirm barge-in.
     var bargeInHoldMs: Double {
         switch self {
-        case .low: return 300.0
-        case .medium: return 220.0
-        case .high: return 150.0
+        case .low: return 220.0
+        case .medium: return 150.0
+        case .high: return 100.0
         }
     }
 
     /// Silero neural VAD speech probability required to trigger barge-in while AI is speaking.
+    /// Tuned lower than raw speech onset because VoiceProcessingIO AEC ducks mic gain during playback.
     var bargeInVadThreshold: Float {
         switch self {
-        case .low: return 0.78
-        case .medium: return 0.64
-        case .high: return 0.50
+        case .low: return 0.60
+        case .medium: return 0.45
+        case .high: return 0.32
         }
     }
 
@@ -101,6 +104,7 @@ final class CascadeFullDuplexAudioEngine {
     static let defaultEndOfTurnSilenceMs: Double = 850.0
 
     var onPartialTranscript: ((String) -> Void)?
+    var onCalibrationFinished: (() -> Void)?
     var onUserSpeechStarted: (() -> Void)?
     var onUserUtteranceReady: ((FullDuplexUtterance) -> Void)?
     var onBargeInDetected: (() -> Void)?
@@ -353,6 +357,11 @@ final class CascadeFullDuplexAudioEngine {
         tapProcessor.configure(
             sensitivity: sensitivity,
             endOfTurnSilenceMs: endOfTurnSilenceMs,
+            onCalibrationDone: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.onCalibrationFinished?()
+                }
+            },
             onSpeechStart: { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.handleDetectedSpeechStart()
@@ -611,12 +620,11 @@ final class CascadeFullDuplexAudioEngine {
         guard isRunning else { return }
 
         if isUsingAppleLiveASR {
-            // Signal end of utterance and give SFSpeechRecognizer up to 400ms to flush trailing words.
+            // Always signal endAudio and wait for SFSpeechRecognizer's `isFinal` rescoring
+            // (up to 420ms, matching standard ConversationSpeech accuracy) rather than cutting off
+            // on the first partial hypothesis.
             recognitionRequest?.endAudio()
-            var text = latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.isEmpty {
-                text = await waitForFinalRecognition(timeoutMs: 400)
-            }
+            let text = await waitForFinalRecognition(timeoutMs: 420)
             let finalText = text.trimmingCharacters(in: .whitespacesAndNewlines)
             latestPartialText = ""
             cancelRecognitionSession()
@@ -642,8 +650,6 @@ final class CascadeFullDuplexAudioEngine {
     }
 
     private func waitForFinalRecognition(timeoutMs: Int) async -> String {
-        let initial = latestPartialText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !initial.isEmpty { return initial }
         return await withCheckedContinuation { continuation in
             pendingFinalContinuation = continuation
             Task { @MainActor [weak self] in
@@ -668,6 +674,7 @@ final class CascadeFullDuplexAudioEngine {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
+        request.taskHint = .dictation
         if #available(iOS 16.0, *) {
             request.addsPunctuation = true
         }
@@ -688,9 +695,6 @@ final class CascadeFullDuplexAudioEngine {
                     if !text.isEmpty {
                         self.latestPartialText = text
                         self.onPartialTranscript?(text)
-                        if self.pendingFinalContinuation != nil {
-                            self.resolvePendingFinal(with: text)
-                        }
                     }
                     if result.isFinal {
                         self.resolvePendingFinal(with: self.latestPartialText)
@@ -894,6 +898,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
 
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
 
+    private var onCalibrationDone: (@Sendable () -> Void)?
     private var onSpeechStart: (@Sendable () -> Void)?
     private var onSpeechEnd: (@Sendable (Data) -> Void)?
     private var onBargeIn: (@Sendable () -> Void)?
@@ -910,6 +915,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     func configure(
         sensitivity: BargeInSensitivity,
         endOfTurnSilenceMs: Double,
+        onCalibrationDone: @escaping @Sendable () -> Void,
         onSpeechStart: @escaping @Sendable () -> Void,
         onSpeechEnd: @escaping @Sendable (Data) -> Void,
         onBargeIn: @escaping @Sendable () -> Void,
@@ -921,6 +927,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         defer { lock.unlock() }
         self.sensitivity = sensitivity
         self.endOfTurnSilenceMs = max(300, min(2500, endOfTurnSilenceMs))
+        self.onCalibrationDone = onCalibrationDone
         self.onSpeechStart = onSpeechStart
         self.onSpeechEnd = onSpeechEnd
         self.onBargeIn = onBargeIn
@@ -1158,6 +1165,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             calibrationSumDB += clamped
             calibrationSamples += 1
             noiseFloorDB = calibrationSumDB / Float(max(1, calibrationSamples))
+            let finishedCalibration = (calibrationRemainingMs <= 0)
+            let doneHandler = finishedCalibration ? onCalibrationDone : nil
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastLevelReportTime >= 0.065 {
                 lastLevelReportTime = now
@@ -1167,6 +1176,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             }
             lock.unlock()
             triggerLevel?(reportedLevel, reportedFloor)
+            doneHandler?()
             return
         }
 
@@ -1188,11 +1198,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         if neuralVADAvailable {
             isSpeechDetected = (latestNeuralSpeechProb >= 0.50) && (rmsDB >= -56.0)
             isSilenceDetected = (latestNeuralSpeechProb < 0.32) || (rmsDB < -58.0)
-            isBargeInDetected = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold) && (rmsDB >= -46.0)
+            // Keep RMS floor at -56 dB for barge-in too, since VoiceProcessingIO AEC ducks mic gain during AI playback.
+            isBargeInDetected = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold) && (rmsDB >= -56.0)
         } else {
             isSpeechDetected = (rmsDB >= speechThreshold)
             isSilenceDetected = (rmsDB < releaseThreshold)
-            let bargeInThreshold = max(-40.0, speechThreshold + sensitivity.bargeInMarginDB)
+            let bargeInThreshold = max(-48.0, speechThreshold + sensitivity.bargeInMarginDB)
             isBargeInDetected = (rmsDB >= bargeInThreshold)
         }
 

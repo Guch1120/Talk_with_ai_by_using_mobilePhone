@@ -981,6 +981,7 @@ private struct ConversationTab: View {
         if probe.isCascadeFullDuplexActive {
             switch probe.cascadeFullDuplexState {
             case .idle: return .secondary.opacity(0.4)
+            case .calibrating: return .yellow
             case .listening: return .green
             case .userSpeaking: return .blue
             case .aiThinking: return .orange

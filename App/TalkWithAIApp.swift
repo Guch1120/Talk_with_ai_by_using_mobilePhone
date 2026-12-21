@@ -1150,6 +1150,11 @@ final class AudioProbe: ObservableObject {
             guard let self, self.isCascadeFullDuplexActive else { return }
             self.transcript = partial
         }
+        cascadeFullDuplexEngine.onCalibrationFinished = { [weak self] in
+            guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexState == .calibrating else { return }
+            self.cascadeFullDuplexState = .listening
+            self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+        }
         cascadeFullDuplexEngine.onUserSpeechStarted = { [weak self] in
             guard let self, self.isCascadeFullDuplexActive else { return }
             self.cascadeFullDuplexState = .userSpeaking
@@ -1204,7 +1209,7 @@ final class AudioProbe: ObservableObject {
             isCascadeFullDuplexActive = true
             cascadeFullDuplexAECActive = cascadeFullDuplexEngine.isVoiceProcessingActive
             cascadeFullDuplexASRMode = cascadeFullDuplexEngine.activeASRModeLabel
-            cascadeFullDuplexState = .listening
+            cascadeFullDuplexState = .calibrating
             standaloneStatus = cascadeFullDuplexState.displayLabel
         } catch {
             isCascadeFullDuplexActive = false
