@@ -111,10 +111,11 @@ final class CascadeFullDuplexAudioEngine {
 
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
-    private var silentSinkMixer: AVAudioMixerNode?
+    private var inputSinkNode: AVAudioSinkNode?
     private var playbackFormat: AVAudioFormat?
     private var activePlaybackSignal: DuplexPlaybackSignal?
     private var playbackMeterTask: Task<Void, Never>?
+    private let captureQueue = DispatchQueue(label: "cascade.fullduplex.capture", qos: .userInitiated)
 
     private var recognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -196,7 +197,7 @@ final class CascadeFullDuplexAudioEngine {
         // Build and start the audio engine. First try with hardware VoiceProcessingIO (AEC);
         // if CoreAudio rejects the graph format (-10868 / kAudioUnitErr_FormatNotSupported),
         // retry automatically without VoiceProcessingIO so Full-Duplex still starts reliably.
-        let built: (engine: AVAudioEngine, player: AVAudioPlayerNode, sink: AVAudioMixerNode, format: AVAudioFormat, vpActive: Bool)
+        let built: (engine: AVAudioEngine, player: AVAudioPlayerNode, sink: AVAudioSinkNode, format: AVAudioFormat, vpActive: Bool)
         do {
             built = try buildAndStartEngine(enableVoiceProcessing: true, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
         } catch {
@@ -205,7 +206,7 @@ final class CascadeFullDuplexAudioEngine {
 
         engine = built.engine
         playerNode = built.player
-        silentSinkMixer = built.sink
+        inputSinkNode = built.sink
         playbackFormat = built.format
         isVoiceProcessingActive = built.vpActive
         isRunning = true
@@ -270,7 +271,7 @@ final class CascadeFullDuplexAudioEngine {
         enableVoiceProcessing: Bool,
         sensitivity: BargeInSensitivity,
         endOfTurnSilenceMs: Double
-    ) throws -> (engine: AVAudioEngine, player: AVAudioPlayerNode, sink: AVAudioMixerNode, format: AVAudioFormat, vpActive: Bool) {
+    ) throws -> (engine: AVAudioEngine, player: AVAudioPlayerNode, sink: AVAudioSinkNode, format: AVAudioFormat, vpActive: Bool) {
         let audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
         var vpActive = false
@@ -286,18 +287,10 @@ final class CascadeFullDuplexAudioEngine {
             }
         }
 
-        // Connect inputNode -> silent sink mixer (volume 0) -> mainMixerNode so VoiceProcessingIO
-        // is guaranteed to pull microphone audio frames into the graph every render cycle.
-        let sinkMixer = AVAudioMixerNode()
-        sinkMixer.outputVolume = 0
-        audioEngine.attach(sinkMixer)
         let inputFormat = inputNode.outputFormat(forBus: 0)
-        if inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 {
-            audioEngine.connect(inputNode, to: sinkMixer, format: inputFormat)
-        } else {
-            audioEngine.connect(inputNode, to: sinkMixer, format: nil)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw ConversationError.message("マイク入力フォーマットを取得できません")
         }
-        audioEngine.connect(sinkMixer, to: audioEngine.mainMixerNode, format: nil)
 
         // Query the output/mixer sample rate AFTER VoiceProcessingIO is configured so we never
         // trigger kAudioUnitErr_FormatNotSupported (-10868).
@@ -351,21 +344,52 @@ final class CascadeFullDuplexAudioEngine {
             }
         )
 
+        // Use AVAudioSinkNode directly connected to inputNode (same proven pattern as HaruAudio):
+        // on iOS VoiceProcessingIO, inputNode.installTap often receives 0 callbacks, whereas
+        // AVAudioSinkNode receives every hardware render callback reliably.
         let processor = tapProcessor
-        let tapFormat = (inputFormat.sampleRate > 0 && inputFormat.channelCount > 0) ? inputFormat : nil
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { buffer, _ in
-            processor.process(buffer: buffer)
+        let queue = captureQueue
+        let captureSampleRate = inputFormat.sampleRate
+        let sinkNode = AVAudioSinkNode { _, frameCount, audioBufferList in
+            let count = Int(frameCount)
+            guard count > 0 else { return noErr }
+            let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+            var mono = [Float](repeating: 0, count: count)
+            var totalChannels = 0
+            for buf in list {
+                let width = Int(buf.mNumberChannels)
+                guard width > 0,
+                      let data = buf.mData?.assumingMemoryBound(to: Float.self),
+                      Int(buf.mDataByteSize) >= count * width * MemoryLayout<Float>.size else { continue }
+                totalChannels += width
+                for i in 0..<count {
+                    for ch in 0..<width {
+                        mono[i] += data[i * width + ch]
+                    }
+                }
+            }
+            guard totalChannels > 0 else { return noErr }
+            if totalChannels > 1 {
+                let scale = 1.0 / Float(totalChannels)
+                for i in 0..<count { mono[i] *= scale }
+            }
+            queue.async {
+                processor.processMonoFloat32(samples: mono, sampleRate: captureSampleRate)
+            }
+            return noErr
         }
+
+        audioEngine.attach(sinkNode)
+        audioEngine.connect(inputNode, to: sinkNode, format: inputFormat)
 
         audioEngine.prepare()
         do {
             try audioEngine.start()
         } catch {
-            inputNode.removeTap(onBus: 0)
             audioEngine.stop()
             throw error
         }
-        return (audioEngine, player, sinkMixer, fixedPlaybackFormat, vpActive)
+        return (audioEngine, player, sinkNode, fixedPlaybackFormat, vpActive)
     }
 
     func stop() {
@@ -389,12 +413,14 @@ final class CascadeFullDuplexAudioEngine {
         cancelRecognitionSession()
 
         if let engine {
-            engine.inputNode.removeTap(onBus: 0)
             engine.stop()
+            if let sink = inputSinkNode {
+                engine.detach(sink)
+            }
         }
         engine = nil
         playerNode = nil
-        silentSinkMixer = nil
+        inputSinkNode = nil
         playbackFormat = nil
         recognizer = nil
         tapProcessor.reset()
@@ -1019,6 +1045,26 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 request.append(buf)
             }
         }
+    }
+
+    /// Entry point from AVAudioSinkNode (dispatched onto captureQueue).
+    func processMonoFloat32(samples: [Float], sampleRate: Double) {
+        guard !samples.isEmpty,
+              let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: max(8_000, sampleRate),
+                channels: 1,
+                interleaved: false
+              ),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let dst = buffer.floatChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { ptr in
+            if let base = ptr.baseAddress {
+                dst.update(from: base, count: samples.count)
+            }
+        }
+        process(buffer: buffer)
     }
 
     func process(buffer: AVAudioPCMBuffer) {
