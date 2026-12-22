@@ -208,7 +208,34 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var speechAuthorization = SFSpeechRecognizer.authorizationStatus()
     @Published private(set) var transcript = ""
     @Published private(set) var reply = ""
-    @Published private(set) var history: [ConversationTurn] = []
+    @Published private(set) var history: [ConversationTurn] = [] {
+        didSet {
+            if let last = history.last, turnAudioWAVs[last.id] == nil, !currentTurnAudioChunks.isEmpty {
+                if let merged = AudioExportHelper.concatenateWAVs(currentTurnAudioChunks, gapSeconds: 0.12) {
+                    turnAudioWAVs[last.id] = merged
+                }
+                currentTurnAudioChunks.removeAll()
+            }
+            let validIDs = Set(history.map(\.id))
+            turnAudioWAVs = turnAudioWAVs.filter { validIDs.contains($0.key) }
+        }
+    }
+    @Published private(set) var turnAudioWAVs: [UUID: Data] = [:]
+    private var currentTurnAudioChunks: [Data] = []
+
+    var hasAnySavedConversationAudio: Bool {
+        history.contains { turnAudioWAVs[$0.id] != nil }
+    }
+
+    func allConversationAudioWAV() -> Data? {
+        let clips = history.compactMap { turnAudioWAVs[$0.id] }
+        return AudioExportHelper.concatenateWAVs(clips, gapSeconds: 0.35)
+    }
+
+    func replayTurnAudio(turnID: UUID) async {
+        guard let wav = turnAudioWAVs[turnID], !isStandaloneBusy else { return }
+        try? await standaloneAudio.play(wav, emotion: .neutral)
+    }
 
     private let languageModel = LocalLanguageModel()
     private let speech = ConversationSpeech()
@@ -689,6 +716,8 @@ final class AudioProbe: ObservableObject {
         guard conversation == nil else { return }
         let hadHistory = !history.isEmpty
         history.removeAll()
+        turnAudioWAVs.removeAll()
+        currentTurnAudioChunks.removeAll()
         transcript = ""
         reply = ""
         lastWebSearchOutcome = nil
@@ -1474,7 +1503,7 @@ final class AudioProbe: ObservableObject {
         let sig = "\(speechModels.synthesisEngine.rawValue)|\(speechModels.activeCoreMLModel.rawValue)|\(useRef)|\(refID)"
         backchannelEngine.prewarmIfNeeded(voiceSignature: sig, language: language) { [weak self] text in
             guard let self else { return Data() }
-            return try await self.synthesizeTurn(text, emotion: .gentle)
+            return try await self.synthesizeTurn(text, emotion: .gentle, recordForExport: false)
         }
     }
 
@@ -2142,6 +2171,7 @@ final class AudioProbe: ObservableObject {
                 "user_speech_ref_db": cascadeFullDuplexEngine.debugDiagnostics.userSpeechDB,
                 "playback_envelope_db": cascadeFullDuplexEngine.debugDiagnostics.playbackEnvelopeDB,
                 "is_playback_active": cascadeFullDuplexEngine.debugDiagnostics.isPlaybackActive,
+                "last_barge_in_event": cascadeFullDuplexEngine.lastBargeInEvent,
                 "backchannel_ready_clips": backchannelEngine.cachedClipCount,
                 "last_backchannel": cascadeFullDuplexLastBackchannel ?? "",
                 "proactive_count": cascadeFullDuplexProactiveCount,
@@ -2709,17 +2739,22 @@ final class AudioProbe: ObservableObject {
         return text
     }
 
-    private func synthesizeTurn(_ response: String, emotion: SpeechEmotion? = nil) async throws -> Data {
+    private func synthesizeTurn(_ response: String, emotion: SpeechEmotion? = nil, recordForExport: Bool = true) async throws -> Data {
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let isIrodori = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
         let prepared = SpeechTextPreprocessor.prepareWithEmotion(response, language: language, preserveIrodoriMarkup: isIrodori)
         let target = prepared.spokenText.isEmpty ? response : prepared.spokenText
         let effectiveEmotion = emotion ?? prepared.emotion
+        let wav: Data
         if let generated = try await speechModels.synthesize(target, emotion: effectiveEmotion) {
-            return generated
+            wav = generated
         } else {
-            return try await speech.synthesize(target, emotion: effectiveEmotion)
+            wav = try await speech.synthesize(target, emotion: effectiveEmotion)
         }
+        if recordForExport && wav.count > 44 {
+            currentTurnAudioChunks.append(wav)
+        }
+        return wav
     }
 
     // MARK: - Component Standalone Benchmarks (ASR / LLM / TTS)
@@ -2892,12 +2927,28 @@ final class AudioProbe: ObservableObject {
             guard !validLines.isEmpty else {
                 throw ConversationError.message("掛け合い台本にセリフを追加してください")
             }
-            var parts: [String] = []
+
+            // Batch synthesis by speaker so each speaker's reference/style cache stays hot without thrashing,
+            // then reassemble clips in original dialogue order.
+            var speakerOrder: [String] = []
+            var indicesBySpeaker: [String: [Int]] = [:]
             for (idx, line) in validLines.enumerated() {
-                let spLabel = line.speakerName.isEmpty ? "話者" : line.speakerName
-                let prepared = SpeechTextPreprocessor.prepareWithEmotion(line.text, language: language, preserveIrodoriMarkup: true)
-                let target = prepared.spokenText.isEmpty ? line.text : prepared.spokenText
-                let refURL = preset.useReferenceVoice ? speechModels.referenceURL(named: line.speakerName) : nil
+                let key = line.speakerName
+                if indicesBySpeaker[key] == nil {
+                    speakerOrder.append(key)
+                    indicesBySpeaker[key] = []
+                }
+                indicesBySpeaker[key]?.append(idx)
+            }
+
+            var wavesByIndex = [Data?](repeating: nil, count: validLines.count)
+            var partsByIndex = [String](repeating: "", count: validLines.count)
+            var completedCount = 0
+
+            for speakerKey in speakerOrder {
+                guard let indices = indicesBySpeaker[speakerKey], !indices.isEmpty else { continue }
+                let spLabel = speakerKey.isEmpty ? "話者" : speakerKey
+                let refURL = preset.useReferenceVoice ? speechModels.referenceURL(named: speakerKey) : nil
 
                 onPhase?("モデルロード中… (\(spLabel))")
                 let loadStart = ProcessInfo.processInfo.systemUptime
@@ -2911,30 +2962,38 @@ final class AudioProbe: ObservableObject {
                 }
                 loadMs += (ProcessInfo.processInfo.systemUptime - loadStart) * 1000.0
 
-                onPhase?("音声合成中… (\(idx + 1)/\(validLines.count) · \(spLabel))")
-                let callStart = ProcessInfo.processInfo.systemUptime
-                guard let wave = try await speechModels.synthesize(target, emotion: prepared.emotion, referenceURLOverride: refURL) else {
-                    throw ConversationError.message("掛け合い音声の合成に失敗しました")
-                }
-                let callMs = (ProcessInfo.processInfo.systemUptime - callStart) * 1000.0
-                waves.append(wave)
-                parts.append("\(spLabel): \(target)")
-                if let detail = speechModels.lastCoreMLMetricsDetail {
-                    loadMs += detail.loadMS
-                    refMs += detail.referenceMS
-                    ditMs += detail.ditMS
-                    decMs += detail.decoderMS
-                    synthMs += detail.synthesisMS
-                    audioSeconds += detail.audioSeconds
-                } else {
-                    synthMs += callMs
+                for (localPos, origIdx) in indices.enumerated() {
+                    let line = validLines[origIdx]
+                    let prepared = SpeechTextPreprocessor.prepareWithEmotion(line.text, language: language, preserveIrodoriMarkup: true)
+                    let target = prepared.spokenText.isEmpty ? line.text : prepared.spokenText
+                    completedCount += 1
+                    onPhase?("話者バッチ合成中… (\(spLabel) \(localPos + 1)/\(indices.count) · 全体 \(completedCount)/\(validLines.count))")
+                    let callStart = ProcessInfo.processInfo.systemUptime
+                    guard let wave = try await speechModels.synthesize(target, emotion: prepared.emotion, referenceURLOverride: refURL) else {
+                        throw ConversationError.message("掛け合い音声の合成に失敗しました")
+                    }
+                    let callMs = (ProcessInfo.processInfo.systemUptime - callStart) * 1000.0
+                    wavesByIndex[origIdx] = wave
+                    partsByIndex[origIdx] = "\(spLabel): \(target)"
+                    if let detail = speechModels.lastCoreMLMetricsDetail {
+                        loadMs += detail.loadMS
+                        refMs += detail.referenceMS
+                        ditMs += detail.ditMS
+                        decMs += detail.decoderMS
+                        synthMs += detail.synthesisMS
+                        audioSeconds += detail.audioSeconds
+                    } else {
+                        synthMs += callMs
+                    }
                 }
             }
-            spokenSummary = parts.joined(separator: "\n")
+            waves = wavesByIndex.compactMap { $0 }
+            spokenSummary = partsByIndex.joined(separator: "\n")
         }
 
         let totalMs = max(loadMs + synthMs, (ProcessInfo.processInfo.systemUptime - totalStart) * 1000.0)
         let waveform = TTSWaveformExtractor.extractBars(from: waves)
+        let mergedWAV = AudioExportHelper.concatenateWAVs(waves, gapSeconds: 0.25)
         onPhase?("再生中…")
         for wave in waves {
             try await standaloneAudio.play(wave, emotion: .neutral)
@@ -2949,14 +3008,15 @@ final class AudioProbe: ObservableObject {
             synthMs: synthMs,
             totalMs: totalMs,
             audioSeconds: audioSeconds,
-            waveform: waveform
+            waveform: waveform,
+            wavData: mergedWAV
         )
     }
 
     func runTTSDialogueBenchmark(
         lines: [TTSBenchmarkPreset.DialogueLine],
         playAudio: Bool = true
-    ) async throws -> (summaryText: String, wavBytes: Int, elapsedMs: Double, waveform: [Float]) {
+    ) async throws -> (summaryText: String, wavBytes: Int, elapsedMs: Double, waveform: [Float], wavData: Data) {
         let validLines = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !validLines.isEmpty else {
             throw ConversationError.message("掛け合い台本にセリフを入力してください")
@@ -2964,36 +3024,55 @@ final class AudioProbe: ObservableObject {
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let isIrodori = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
         let started = ProcessInfo.processInfo.systemUptime
-        var waves: [Data] = []
-        var totalBytes = 0
-        var summaryParts: [String] = []
 
-        for line in validLines {
-            let prepared = SpeechTextPreprocessor.prepareWithEmotion(line.text, language: language, preserveIrodoriMarkup: isIrodori)
-            let target = prepared.spokenText.isEmpty ? line.text : prepared.spokenText
-            let refURL = speechModels.referenceURL(named: line.speakerName)
-            let wave: Data
-            if let generated = try await speechModels.synthesize(target, emotion: prepared.emotion, referenceURLOverride: refURL) {
-                wave = generated
-            } else {
-                wave = try await speech.synthesize(target, emotion: prepared.emotion)
+        // Group lines by speaker so reference/style cache stays hot, then restore original dialogue order.
+        var speakerOrder: [String] = []
+        var indicesBySpeaker: [String: [Int]] = [:]
+        for (idx, line) in validLines.enumerated() {
+            let key = line.speakerName
+            if indicesBySpeaker[key] == nil {
+                speakerOrder.append(key)
+                indicesBySpeaker[key] = []
             }
-            waves.append(wave)
-            totalBytes += wave.count
-            let speakerLabel = line.speakerName.isEmpty ? "現在話者" : line.speakerName
-            summaryParts.append("\(speakerLabel): \(target)")
+            indicesBySpeaker[key]?.append(idx)
         }
+
+        var wavesByIndex = [Data?](repeating: nil, count: validLines.count)
+        var summaryByIndex = [String](repeating: "", count: validLines.count)
+        var totalBytes = 0
+
+        for speakerKey in speakerOrder {
+            guard let indices = indicesBySpeaker[speakerKey] else { continue }
+            let refURL = speechModels.referenceURL(named: speakerKey)
+            let speakerLabel = speakerKey.isEmpty ? "現在話者" : speakerKey
+            for origIdx in indices {
+                let line = validLines[origIdx]
+                let prepared = SpeechTextPreprocessor.prepareWithEmotion(line.text, language: language, preserveIrodoriMarkup: isIrodori)
+                let target = prepared.spokenText.isEmpty ? line.text : prepared.spokenText
+                let wave: Data
+                if let generated = try await speechModels.synthesize(target, emotion: prepared.emotion, referenceURLOverride: refURL) {
+                    wave = generated
+                } else {
+                    wave = try await speech.synthesize(target, emotion: prepared.emotion)
+                }
+                wavesByIndex[origIdx] = wave
+                totalBytes += wave.count
+                summaryByIndex[origIdx] = "\(speakerLabel): \(target)"
+            }
+        }
+        let waves = wavesByIndex.compactMap { $0 }
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
         let waveform = TTSWaveformExtractor.extractBars(from: waves)
+        let mergedWAV = AudioExportHelper.concatenateWAVs(waves, gapSeconds: 0.25) ?? Data()
         if playAudio {
             for wave in waves {
                 try await standaloneAudio.play(wave, emotion: .neutral)
             }
         }
-        return (summaryParts.joined(separator: "\n"), totalBytes, elapsedMs, waveform)
+        return (summaryByIndex.joined(separator: "\n"), totalBytes, elapsedMs, waveform, mergedWAV)
     }
 
-    func runTTSBenchmark(text: String, playAudio: Bool = true) async throws -> (spokenText: String, wavBytes: Int, elapsedMs: Double, waveform: [Float]) {
+    func runTTSBenchmark(text: String, playAudio: Bool = true) async throws -> (spokenText: String, wavBytes: Int, elapsedMs: Double, waveform: [Float], wavData: Data) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ConversationError.message("読み上げるテキストを入力してください")
@@ -3016,7 +3095,7 @@ final class AudioProbe: ObservableObject {
             let playEmotion: SpeechEmotion = isIrodoriNativeEmotion ? .neutral : prepared.emotion
             try await standaloneAudio.play(wave, emotion: playEmotion)
         }
-        return (target, wave.count, elapsedMs, waveform)
+        return (target, wave.count, elapsedMs, waveform, wave)
     }
 
     private func startStreaming(_ connection: NWConnection) {

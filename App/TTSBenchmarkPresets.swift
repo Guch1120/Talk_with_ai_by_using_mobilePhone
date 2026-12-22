@@ -80,6 +80,7 @@ struct TTSPresetRunResult: Sendable, Equatable {
     let totalMs: Double
     let audioSeconds: Double
     let waveform: [Float]
+    let wavData: Data?
 
     var synthRTF: Double {
         audioSeconds > 0 ? (synthMs / 1000.0) / audioSeconds : 0

@@ -113,7 +113,7 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     var bargeInEchoDeltaDBOverride: Float? = nil
     var bargeInUserLevelRatioOverride: Float? = nil
     var aiPlaybackEchoGuardMs: Double = 400.0
-    var playbackEnvelopeScale: Float = 0.45
+    var playbackEnvelopeScale: Float = 0.55
     var bargeInPreRollMs: Double = 220.0
     var allowEnergyOnlyBargeIn: Bool = false
     var vadSpeechThreshold: Float = 0.45
@@ -199,6 +199,7 @@ final class CascadeFullDuplexAudioEngine {
     private(set) var lastSmartTurnSummary = "準備中..."
     private(set) var tuningParams = FullDuplexTuningParams()
     var tapCallbackCount: Int { tapProcessor.tapCallbackCountSnapshot }
+    var lastBargeInEvent: String { tapProcessor.lastBargeInEventSnapshot }
     var debugDiagnostics: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float, playbackEnvelopeDB: Float, isPlaybackActive: Bool) {
         let base = tapProcessor.debugDiagnosticsSnapshot
         let pb = playbackQueueBuffer.outputEnvelopeSnapshot()
@@ -1012,6 +1013,13 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private let aiPlaybackEchoGuardMs: Double = 400.0
     private var lastLevelReportTime: TimeInterval = 0
     private var tapCallbackCount: Int = 0
+    private var lastBargeInEvent: String = ""
+
+    var lastBargeInEventSnapshot: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastBargeInEvent
+    }
 
     var tapCallbackCountSnapshot: Int {
         lock.lock()
@@ -1463,6 +1471,11 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             if bargeInConditionMet {
                 bargeInHoldAccumMs += durationMs
                 if bargeInHoldAccumMs >= effectiveHoldMs {
+                    lastBargeInEvent = String(
+                        format: "rms=%.1fdB thresh=%.1fdB echo=%.1fdB pbEnv=%.1fdB pbActive=%@ silero=%.2f hold=%.0fms",
+                        rmsDB, energyBargeInThreshold, aiEchoFloorDB, pbSnap.envelopeDB,
+                        pbSnap.isPlaying ? "true" : "false", latestNeuralSpeechProb, bargeInHoldAccumMs
+                    )
                     isAIBusy = false
                     isUserSpeaking = true
                     bargeInHoldAccumMs = 0
@@ -1719,7 +1732,7 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
     func outputEnvelopeSnapshot() -> (isPlaying: Bool, envelopeDB: Float) {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
-        let active = !chunks.isEmpty || (now - lastAudioUptime) < 0.25
+        let active = !chunks.isEmpty || (now - lastAudioUptime) < 0.40
         let env = active ? recentEnvelopeDB : -120.0
         lock.unlock()
         return (active, env)

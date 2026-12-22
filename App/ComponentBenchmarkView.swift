@@ -57,6 +57,7 @@ struct ComponentBenchmarkView: View {
     @State private var ttsElapsedMs: Double?
     @State private var ttsWavBytes: Int?
     @State private var ttsWaveform: [Float] = []
+    @State private var ttsLastWavData: Data?
     @State private var ttsError: String?
     @State private var importingIrodoriRefVoice = false
     @StateObject private var ttsPresetStore = TTSBenchmarkPresetStore()
@@ -604,6 +605,18 @@ struct ComponentBenchmarkView: View {
 
                         if let runResult = ttsPresetResults[preset.id] {
                             TTSPresetBreakdownBar(result: runResult)
+                            if let wav = runResult.wavData {
+                                HStack {
+                                    Spacer()
+                                    AudioExportMenuButton(
+                                        title: "音声を保存 (WAV/MP4)",
+                                        suggestedName: "preset_\(preset.name)",
+                                        wavProvider: { wav }
+                                    )
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
                         }
                     }
                     .padding(.vertical, 4)
@@ -846,6 +859,16 @@ struct ComponentBenchmarkView: View {
                             if let bytes = ttsWavBytes {
                                 StatusBadge(text: modelBytes(Int64(bytes)), color: .secondary)
                             }
+                            Spacer()
+                            if let wav = ttsLastWavData {
+                                AudioExportMenuButton(
+                                    title: "保存 (WAV/MP4)",
+                                    suggestedName: ttsTestMode == .dialogue ? "tts_dialogue" : "tts_single",
+                                    wavProvider: { wav }
+                                )
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
                         }
                     }
                     if !ttsWaveform.isEmpty {
@@ -1036,6 +1059,8 @@ struct ComponentBenchmarkView: View {
             ttsSpokenText = result.spokenText
             ttsElapsedMs = result.synthMs
             ttsWaveform = result.waveform
+            ttsLastWavData = result.wavData
+            ttsWavBytes = result.wavData?.count
         } catch {
             ttsError = error.localizedDescription
         }
@@ -1053,6 +1078,7 @@ struct ComponentBenchmarkView: View {
                 ttsElapsedMs = result.elapsedMs
                 ttsWavBytes = result.wavBytes
                 ttsWaveform = result.waveform
+                ttsLastWavData = result.wavData
             } else {
                 let text = ttsEditorController.currentText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else {
@@ -1064,6 +1090,7 @@ struct ComponentBenchmarkView: View {
                 ttsElapsedMs = result.elapsedMs
                 ttsWavBytes = result.wavBytes
                 ttsWaveform = result.waveform
+                ttsLastWavData = result.wavData
             }
         } catch {
             ttsError = error.localizedDescription

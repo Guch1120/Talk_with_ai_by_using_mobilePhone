@@ -1334,10 +1334,16 @@ private struct ConversationTab: View {
                     ScrollViewReader { proxy in
                         ScrollView(.vertical, showsIndicators: true) {
                             LazyVStack(alignment: .leading, spacing: 10) {
-                                ForEach(probe.history) { turn in
+                                ForEach(Array(probe.history.enumerated()), id: \.element.id) { idx, turn in
                                     VStack(alignment: .leading, spacing: 8) {
                                         chatBubble(role: "あなた", text: turn.user, isUser: true)
-                                        chatBubble(role: "AI", text: turn.assistant, isUser: false)
+                                        chatBubble(
+                                            role: "AI",
+                                            text: turn.assistant,
+                                            isUser: false,
+                                            turnID: turn.id,
+                                            turnIndex: idx + 1
+                                        )
                                     }
                                     .padding(.vertical, 2)
                                 }
@@ -1380,10 +1386,27 @@ private struct ConversationTab: View {
                         )
                     }
 
-                    Button(role: .destructive) {
-                        probe.resetConversation()
-                    } label: {
-                        Label("会話履歴をリセット", systemImage: "trash")
+                    HStack(spacing: 12) {
+                        if probe.hasAnySavedConversationAudio {
+                            AudioExportMenuButton(
+                                title: "会話全体を保存 (WAV/MP4)",
+                                suggestedName: "conversation_all",
+                                wavProvider: { probe.allConversationAudioWAV() }
+                            )
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            probe.resetConversation()
+                        } label: {
+                            Label("会話履歴をリセット", systemImage: "trash")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
             }
@@ -1441,12 +1464,42 @@ private struct ConversationTab: View {
             }
     }
 
-    private func chatBubble(role: String, text: String, isUser: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(role)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(isUser ? Color.accentColor : Color.secondary)
-            Text(text)
+    private func chatBubble(
+        role: String,
+        text: String,
+        isUser: Bool,
+        turnID: UUID? = nil,
+        turnIndex: Int? = nil
+    ) -> some View {
+        let displayText = isUser ? text : SpeechTextPreprocessor.cleanForDisplay(text)
+        let savedWAV = turnID.flatMap { probe.turnAudioWAVs[$0] }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(role)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isUser ? Color.accentColor : Color.secondary)
+                Spacer()
+                if let turnID, let wav = savedWAV {
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await probe.replayTurnAudio(turnID: turnID) }
+                        } label: {
+                            Image(systemName: "play.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        AudioExportMenuButton(
+                            title: "保存",
+                            suggestedName: "turn_\(turnIndex ?? 0)",
+                            wavProvider: { wav },
+                            compactIconOnly: true
+                        )
+                    }
+                }
+            }
+            Text(displayText)
                 .font(.subheadline)
                 .textSelection(.enabled)
         }

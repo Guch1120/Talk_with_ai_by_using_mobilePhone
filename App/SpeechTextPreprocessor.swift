@@ -89,7 +89,11 @@ enum SpeechTextPreprocessor {
     """
 
     private static let irodoriMarkupPattern =
-        #"</?(?:whisper|soft|slow|fast|forceful|emphasis|stress)>|\[(?!n\])[a-zA-Z][a-zA-Z ,.'’!?-]*\]"#
+        #"(?i)</?\s*(?:whisper|soft|slow|fast|forceful|emphasis|stress|giggle|chuckle|sigh|pause|happy|sad|angry|excited|gentle|calm|warm|playful|shy)\s*>|\[(?!n\])[a-zA-Z][a-zA-Z0-9 ,.'’!?\-/:]*\]"#
+
+    /// Catches full-width/XML-like stray TTS tags (e.g. `＜whisper＞`, `［優しく］`, `[優しく]`) for display cleanup.
+    private static let strayDisplayTagPattern =
+        #"(?i)[<＜]\s*/?\s*[a-zA-Z][a-zA-Z0-9_\- ]{1,28}\s*[>＞]|[\[［][^\]］\n]{1,36}(?:トーン|ナレーション|ささやき|優しく|元気に|照れ|笑|ため息|短い間|強調|ゆっくり|早口|whisper|soft|slow|fast|emphasis|pause|giggle|chuckle|sigh|tone|narration|energetic|reassuring|teasing|hesitant|breathy|subdued)[^\]］\n]{0,20}[\]］]"#
 
     /// Catches LLM-transliterated Japanese/katakana stage directions inside brackets
     /// (e.g. `[カーム，メジャー，ナレーション]`, `[ソフト・ブレスぃ・チャクル]`).
@@ -99,6 +103,7 @@ enum SpeechTextPreprocessor {
     static func stripIrodoriMarkup(_ text: String) -> String {
         text.replacingOccurrences(of: irodoriMarkupPattern, with: "", options: .regularExpression)
             .replacingOccurrences(of: transliteratedDirectionPattern, with: "", options: .regularExpression)
+            .replacingOccurrences(of: strayDisplayTagPattern, with: "", options: .regularExpression)
             .replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
