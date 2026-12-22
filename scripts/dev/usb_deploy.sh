@@ -37,7 +37,7 @@ if [ "$MODE" = "build" ]; then
   echo "Watching workflow run $RUN_ID..."
   gh run watch "$RUN_ID" --exit-status
 else
-  RUN_ID="$(gh run list --workflow=ios-usb-ipa.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+  RUN_ID="$(gh run list --workflow=ios-usb-ipa.yml --limit 10 --json databaseId,conclusion --jq '[.[] | select(.conclusion=="success")][0].databaseId')"
   echo "[2/4] Using latest successful run $RUN_ID..."
 fi
 
