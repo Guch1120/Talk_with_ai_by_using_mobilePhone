@@ -113,6 +113,9 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     var bargeInEchoDeltaDBOverride: Float? = nil
     var bargeInUserLevelRatioOverride: Float? = nil
     var aiPlaybackEchoGuardMs: Double = 400.0
+    var playbackEnvelopeScale: Float = 0.45
+    var bargeInPreRollMs: Double = 220.0
+    var allowEnergyOnlyBargeIn: Bool = false
     var vadSpeechThreshold: Float = 0.45
     var vadSilenceThreshold: Float = 0.28
     var sileroBoostMaxGain: Float = 8.0
@@ -128,6 +131,9 @@ struct FullDuplexTuningParams: Sendable, Equatable {
             "barge_in_echo_delta_db": Double(bargeInEchoDeltaDBOverride ?? sensitivity.bargeInEchoDeltaDB),
             "barge_in_user_level_ratio": Double(bargeInUserLevelRatioOverride ?? sensitivity.bargeInUserLevelRatio),
             "ai_playback_echo_guard_ms": aiPlaybackEchoGuardMs,
+            "playback_envelope_scale": Double(playbackEnvelopeScale),
+            "barge_in_pre_roll_ms": bargeInPreRollMs,
+            "allow_energy_only_barge_in": allowEnergyOnlyBargeIn,
             "vad_speech_threshold": Double(vadSpeechThreshold),
             "vad_silence_threshold": Double(vadSilenceThreshold),
             "silero_boost_max_gain": Double(sileroBoostMaxGain),
@@ -193,8 +199,10 @@ final class CascadeFullDuplexAudioEngine {
     private(set) var lastSmartTurnSummary = "準備中..."
     private(set) var tuningParams = FullDuplexTuningParams()
     var tapCallbackCount: Int { tapProcessor.tapCallbackCountSnapshot }
-    var debugDiagnostics: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float) {
-        tapProcessor.debugDiagnosticsSnapshot
+    var debugDiagnostics: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float, playbackEnvelopeDB: Float, isPlaybackActive: Bool) {
+        let base = tapProcessor.debugDiagnosticsSnapshot
+        let pb = playbackQueueBuffer.outputEnvelopeSnapshot()
+        return (base.rmsDB, base.sileroProb, base.echoFloorDB, base.userSpeechDB, pb.envelopeDB, pb.isPlaying)
     }
 
     private let tapProcessor = FullDuplexTapProcessor()
@@ -417,6 +425,7 @@ final class CascadeFullDuplexAudioEngine {
         audioEngine.attach(sourceNode)
         audioEngine.connect(sourceNode, to: audioEngine.mainMixerNode, format: fixedPlaybackFormat)
 
+        tapProcessor.setPlaybackQueue(playbackBuf)
         tapProcessor.configure(
             sensitivity: sensitivity,
             endOfTurnSilenceMs: endOfTurnSilenceMs,
@@ -711,11 +720,13 @@ final class CascadeFullDuplexAudioEngine {
     private func handleDetectedBargeIn() {
         guard isRunning else { return }
         stopPlaybackImmediately()
+        let bargeInPreRoll = tuningParams.bargeInPreRollMs
         if isUsingAppleLiveASR {
-            // Re-arm ASR with pre-roll audio so the very first syllables of the interruption are preserved.
-            startFreshRecognitionSession(flushPreRoll: true)
+            // Re-arm ASR with trimmed pre-roll audio so pure AI-only echo preceding user onset is dropped
+            // while preserving the very first syllables of the user's interruption.
+            startFreshRecognitionSession(flushPreRoll: true, maxPreRollMs: bargeInPreRoll)
         } else {
-            tapProcessor.beginUtteranceFromPreRoll()
+            tapProcessor.beginUtteranceFromPreRoll(maxPreRollMs: bargeInPreRoll)
         }
         onBargeInDetected?()
     }
@@ -785,7 +796,7 @@ final class CascadeFullDuplexAudioEngine {
         }
     }
 
-    private func startFreshRecognitionSession(flushPreRoll: Bool) {
+    private func startFreshRecognitionSession(flushPreRoll: Bool, maxPreRollMs: Double? = nil) {
         cancelRecognitionSession()
         guard isRunning, let recognizer else { return }
 
@@ -802,7 +813,7 @@ final class CascadeFullDuplexAudioEngine {
         recognitionRequest = request
         latestPartialText = ""
 
-        tapProcessor.setRecognitionRequest(request, flushPreRoll: flushPreRoll)
+        tapProcessor.setRecognitionRequest(request, flushPreRoll: flushPreRoll, maxPreRollMs: maxPreRollMs)
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor [weak self] in
@@ -995,6 +1006,9 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var silenceDurationMs: Double = 0
     private var bargeInHoldAccumMs: Double = 0
     private var aiBusyElapsedMs: Double = 0
+    private var playbackActiveElapsedMs: Double = 0
+    private var wasPlaybackActive = false
+    private weak var playbackQueue: DuplexAudioPlaybackQueue?
     private let aiPlaybackEchoGuardMs: Double = 400.0
     private var lastLevelReportTime: TimeInterval = 0
     private var tapCallbackCount: Int = 0
@@ -1162,6 +1176,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         lock.unlock()
     }
 
+    func setPlaybackQueue(_ queue: DuplexAudioPlaybackQueue) {
+        lock.lock()
+        self.playbackQueue = queue
+        lock.unlock()
+    }
+
     func setAIBusy(_ busy: Bool) {
         lock.lock()
         self.isAIBusy = busy
@@ -1171,6 +1191,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             self.silenceDurationMs = 0
             self.bargeInHoldAccumMs = 0
             self.aiBusyElapsedMs = 0
+            self.playbackActiveElapsedMs = 0
+            self.wasPlaybackActive = false
             // Reset AI echo floor to current ambient noise floor so energy-based barge-in adapts quickly.
             self.aiEchoFloorDB = self.noiseFloorDB
             self.utterancePCM16k.removeAll(keepingCapacity: true)
@@ -1198,7 +1220,21 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         return pcm
     }
 
-    func beginUtteranceFromPreRoll() {
+    private func slicePreRollLocked(maxMs: Double?) -> [AVAudioPCMBuffer] {
+        guard let maxMs, maxMs > 0, !preRollBuffers.isEmpty else {
+            return preRollBuffers
+        }
+        var accMs: Double = 0
+        var selected: [AVAudioPCMBuffer] = []
+        for buf in preRollBuffers.reversed() {
+            selected.append(buf)
+            accMs += (Double(buf.frameLength) / max(8_000.0, buf.format.sampleRate)) * 1000.0
+            if accMs >= maxMs { break }
+        }
+        return selected.reversed()
+    }
+
+    func beginUtteranceFromPreRoll(maxPreRollMs: Double? = nil) {
         lock.lock()
         self.isAIBusy = false
         self.isUserSpeaking = true
@@ -1206,16 +1242,17 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.speechOnsetMs = 0
         self.bargeInHoldAccumMs = 0
         self.utterancePCM16k.removeAll(keepingCapacity: true)
-        for buf in preRollBuffers {
+        for buf in slicePreRollLocked(maxMs: maxPreRollMs) {
             appendDownsampled16kInt16(from: buf, into: &utterancePCM16k)
         }
         lock.unlock()
     }
 
-    func setRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest?, flushPreRoll: Bool) {
+    func setRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest?, flushPreRoll: Bool, maxPreRollMs: Double? = nil) {
         lock.lock()
         self.recognitionRequest = request
-        let toFlush = (flushPreRoll && request != nil) ? preRollBuffers : []
+        let slicedPreRoll = flushPreRoll ? slicePreRollLocked(maxMs: maxPreRollMs) : []
+        let toFlush = (flushPreRoll && request != nil) ? slicedPreRoll : []
         if flushPreRoll {
             self.isAIBusy = false
             self.isUserSpeaking = true
@@ -1223,7 +1260,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             self.speechOnsetMs = 0
             self.bargeInHoldAccumMs = 0
             self.utterancePCM16k.removeAll(keepingCapacity: true)
-            for buf in preRollBuffers {
+            for buf in slicedPreRoll {
                 appendDownsampled16kInt16(from: buf, into: &utterancePCM16k)
             }
         }
@@ -1359,33 +1396,48 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let effectiveHoldMs = tuning.bargeInHoldMsOverride ?? sensitivity.bargeInHoldMs
         let effectiveBargeInVad = tuning.bargeInVadThresholdOverride ?? sensitivity.bargeInVadThreshold
         let effectiveUserRatio = tuning.bargeInUserLevelRatioOverride ?? sensitivity.bargeInUserLevelRatio
+        let pbSnap = playbackQueue?.outputEnvelopeSnapshot() ?? (isPlaying: false, envelopeDB: -120.0)
         if isAIBusy {
             aiBusyElapsedMs += durationMs
-            // Ignore initial speaker startup transient while hardware AEC converges,
-            // and calibrate the live echo floor quickly during this guard window.
             let clampedEcho = max(-76.0, min(-24.0, rmsDB))
-            if aiBusyElapsedMs <= tuning.aiPlaybackEchoGuardMs {
-                aiEchoFloorDB = max(aiEchoFloorDB, clampedEcho)
-                bargeInHoldAccumMs = 0
-                lock.unlock()
-                triggerLevel?(reportedLevel, reportedFloor)
-                return
-            }
-            if rmsDB < aiEchoFloorDB + dynamicDelta {
-                aiEchoFloorDB = aiEchoFloorDB * 0.90 + clampedEcho * 0.10
+            if pbSnap.isPlaying {
+                if !wasPlaybackActive {
+                    // Actual speaker audio just started: arm the hardware AEC convergence guard NOW
+                    // (not during silent LLM thinking!), so initial speaker transients never self-barge-in.
+                    wasPlaybackActive = true
+                    playbackActiveElapsedMs = 0
+                }
+                playbackActiveElapsedMs += durationMs
+                if playbackActiveElapsedMs <= tuning.aiPlaybackEchoGuardMs {
+                    aiEchoFloorDB = max(aiEchoFloorDB, clampedEcho)
+                    bargeInHoldAccumMs = 0
+                    lock.unlock()
+                    triggerLevel?(reportedLevel, reportedFloor)
+                    return
+                }
+                // Only adapt aiEchoFloorDB while speaker is actually outputting audio so short pauses
+                // between TTS phrases never collapse the echo floor downward.
+                if rmsDB < aiEchoFloorDB + dynamicDelta {
+                    aiEchoFloorDB = aiEchoFloorDB * 0.90 + clampedEcho * 0.10
+                }
+            } else {
+                wasPlaybackActive = false
             }
         }
 
-        // Dynamic barge-in threshold: require energy clearly above the live AI echo floor
-        // AND either neural VAD confirmation or a stronger (+4 dB extra) energy spike,
-        // held for `effectiveHoldMs` so TTS self-echo never self-interrupts.
-        let baseEchoThresh = aiEchoFloorDB + dynamicDelta
+        // Playback-envelope-correlated barge-in threshold:
+        // When the speaker is actively outputting loud TTS audio, boost the threshold proportionally
+        // to the known playback envelope; when the speaker is silent (thinking / pause), keep it responsive.
+        let envelopeBoostDB: Float = pbSnap.isPlaying
+            ? max(0.0, min(14.0, (pbSnap.envelopeDB + 42.0) * tuning.playbackEnvelopeScale))
+            : 0.0
+        let baseEchoThresh = aiEchoFloorDB + dynamicDelta + envelopeBoostDB
         let learnedInterpThresh: Float = hasLearnedUserSpeech
-            ? (aiEchoFloorDB + max(dynamicDelta, (userSpeechRefDB - aiEchoFloorDB) * effectiveUserRatio))
+            ? (aiEchoFloorDB + max(dynamicDelta + envelopeBoostDB, (userSpeechRefDB - aiEchoFloorDB) * effectiveUserRatio))
             : baseEchoThresh
         let energyBargeInThreshold = max(-58.0, min(baseEchoThresh + 6.0, learnedInterpThresh))
         let aboveEchoFloor = (rmsDB >= energyBargeInThreshold)
-        let strongEnergySpike = (rmsDB >= energyBargeInThreshold + 4.0)
+        let strongEnergySpike = tuning.allowEnergyOnlyBargeIn && (rmsDB >= energyBargeInThreshold + 4.0)
 
         let isSpeechDetected: Bool
         let isSilenceDetected: Bool
@@ -1394,7 +1446,13 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             isSpeechDetected = (latestNeuralSpeechProb >= tuning.vadSpeechThreshold) && (rmsDB >= -66.0)
             isSilenceDetected = (latestNeuralSpeechProb < tuning.vadSilenceThreshold) || (rmsDB < -68.0)
             let neuralConfirmed = (latestNeuralSpeechProb >= effectiveBargeInVad)
-            bargeInConditionMet = (aboveEchoFloor && neuralConfirmed) || strongEnergySpike
+            if pbSnap.isPlaying {
+                // During active TTS playback, require BOTH echo-correlated energy AND neural VAD confirmation.
+                bargeInConditionMet = (aboveEchoFloor && neuralConfirmed) || strongEnergySpike
+            } else {
+                // While AI is silently thinking, allow responsive interruption with standard speech detection.
+                bargeInConditionMet = isSpeechDetected || (aboveEchoFloor && neuralConfirmed)
+            }
         } else {
             isSpeechDetected = (rmsDB >= speechThreshold)
             isSilenceDetected = (rmsDB < releaseThreshold)
@@ -1655,6 +1713,17 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
 
     private let lock = NSLock()
     private var chunks: [Chunk] = []
+    private var recentEnvelopeDB: Float = -120.0
+    private var lastAudioUptime: TimeInterval = 0
+
+    func outputEnvelopeSnapshot() -> (isPlaying: Bool, envelopeDB: Float) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        let active = !chunks.isEmpty || (now - lastAudioUptime) < 0.25
+        let env = active ? recentEnvelopeDB : -120.0
+        lock.unlock()
+        return (active, env)
+    }
 
     func enqueue(samples: [Float], completion: DuplexPlaybackSignal) {
         guard !samples.isEmpty else {
@@ -1670,6 +1739,8 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
         lock.lock()
         let cancelled = chunks
         chunks.removeAll()
+        recentEnvelopeDB = -120.0
+        lastAudioUptime = 0
         lock.unlock()
         for c in cancelled {
             c.completion.resumeNow()
@@ -1701,6 +1772,25 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
 
         if written < count {
             dst.advanced(by: written).initialize(repeating: 0, count: count - written)
+        }
+        if written > 0 {
+            var sumSq: Float = 0
+            for i in 0..<written {
+                let s = dst[i]
+                sumSq += s * s
+            }
+            let rms = sqrtf(sumSq / Float(written))
+            let db: Float = rms > 1e-6 ? 20.0 * log10f(rms) : -120.0
+            let now = ProcessInfo.processInfo.systemUptime
+            lock.lock()
+            if db > -60.0 {
+                lastAudioUptime = now
+                // Fast attack, slow decay (~250ms acoustic echo tail)
+                recentEnvelopeDB = db >= recentEnvelopeDB ? db : (recentEnvelopeDB * 0.88 + db * 0.12)
+            } else {
+                recentEnvelopeDB = recentEnvelopeDB * 0.85 + (-120.0) * 0.15
+            }
+            lock.unlock()
         }
         for sig in finishedSignals {
             sig.resumeNow()

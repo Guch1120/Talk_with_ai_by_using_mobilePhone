@@ -82,8 +82,12 @@ struct CharacterSettingsView: View {
     - 相手が集中していそう、または黙るべき空気なら「[SILENT]」とだけ返してください。
     """
 
+    var onRunDreaming: (() async -> DreamingRunResult)? = nil
+
     @AppStorage("character.name") private var name = ""
+    @ObservedObject private var dreaming = LocalDreamingMemoryManager.shared
     @State private var proactiveReloadToken = 0
+    @State private var memoryReloadToken = 0
 
     var body: some View {
         Form {
@@ -105,11 +109,110 @@ struct CharacterSettingsView: View {
             Section {
                 FastDefaultsTextEditor(
                     defaultsKey: "character.longTermMemory",
-                    placeholder: "覚えておく情報や好み"
+                    placeholder: "覚えておく情報や好み（Dreamingで自動更新されます）",
+                    reloadToken: memoryReloadToken
                 )
-                .frame(height: 120)
+                .frame(height: 140)
             } header: {
-                Text("長期メモリ")
+                Text("長期メモリ（注入用 Markdown / KVキャッシュ対象）")
+            } footer: {
+                Text("会話中はシステムプロンプト先頭に静的に注入されるため、KVキャッシュを維持したままユーザーに適応します。")
+            }
+
+            Section {
+                Toggle("会話リセット時に自動で記憶整理（Dreaming）", isOn: $dreaming.isAutoDreamingEnabled)
+
+                HStack {
+                    Text("未整理の会話ログ")
+                    Spacer()
+                    Text("\(dreaming.pendingTranscriptCount) ターン")
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    Text("最終ステータス")
+                    Spacer()
+                    Text(dreaming.lastDreamStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        guard let onRunDreaming else { return }
+                        Task {
+                            _ = await onRunDreaming()
+                            memoryReloadToken += 1
+                        }
+                    } label: {
+                        if dreaming.isDreaming {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("記憶を整理中...")
+                            }
+                        } else {
+                            Label("今すぐ記憶を整理（Dream）", systemImage: "moon.stars")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(dreaming.isDreaming || onRunDreaming == nil)
+
+                    Spacer()
+
+                    if dreaming.backupCount > 0 {
+                        Button("1つ前に戻す") {
+                            if dreaming.restoreLatestBackup() {
+                                memoryReloadToken += 1
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                if !dreaming.activeNotes.isEmpty {
+                    ForEach(dreaming.activeNotes) { note in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(note.content)
+                                .font(.subheadline)
+                            HStack(spacing: 6) {
+                                Text(note.category.sectionTitleJA)
+                                    .font(.caption2)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(0.14))
+                                    .clipShape(Capsule())
+                                if note.source == .inferred {
+                                    Text("推測")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                                Text(note.observedAt)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                if let rev = note.reviewAfter {
+                                    Text("予定:\(rev)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.blue)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                dreaming.deleteNote(id: note.id)
+                                memoryReloadToken += 1
+                            } label: {
+                                Label("削除", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("自律長期記憶（Local Dreaming・\(dreaming.activeNotes.count)件）")
+            } footer: {
+                Text("会話の原ログから事実・好み・予定を非同期で抽出し、重複統合・矛盾訂正・安全検証を経て上の長期メモリに反映します。不要な項目は左スワイプで削除できます。")
             }
 
             Section {

@@ -687,12 +687,32 @@ final class AudioProbe: ObservableObject {
 
     func resetConversation() {
         guard conversation == nil else { return }
+        let hadHistory = !history.isEmpty
         history.removeAll()
         transcript = ""
         reply = ""
         lastWebSearchOutcome = nil
         latestDialogueEvent = nil
         turnCounter = 0
+        if hadHistory && LocalDreamingMemoryManager.shared.isAutoDreamingEnabled {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.runDreamingNow(reason: "会話リセット")
+            }
+        }
+    }
+
+    @discardableResult
+    func runDreamingNow(reason: String = "手動実行") async -> DreamingRunResult {
+        let result = await LocalDreamingMemoryManager.shared.runDreaming(
+            using: languageModel,
+            reason: reason,
+            minPendingTurns: 1
+        )
+        if result.succeeded && (result.added > 0 || result.updated > 0 || result.deleted > 0) {
+            triggerPrefixWarmup()
+        }
+        return result
     }
 
     private func broadcastDialogueEvent(transcript: String, reply: String, outcome: WebSearchOutcome?) {
@@ -707,6 +727,7 @@ final class AudioProbe: ObservableObject {
             outcome: outcome
         )
         latestDialogueEvent = payload
+        LocalDreamingMemoryManager.shared.recordTurn(user: transcript, assistant: reply)
         rosBridge.publishDialogue(transcript: transcript, reply: reply)
         let frame = Data("data: \(payload.jsonLine())\n\n".utf8)
         for (id, conn) in sseConnections {
@@ -2048,6 +2069,9 @@ final class AudioProbe: ObservableObject {
                 if let v = (json["barge_in_echo_delta_db"] as? NSNumber)?.floatValue { params.bargeInEchoDeltaDBOverride = v }
                 if let v = (json["barge_in_user_level_ratio"] as? NSNumber)?.floatValue { params.bargeInUserLevelRatioOverride = v }
                 if let v = (json["ai_playback_echo_guard_ms"] as? NSNumber)?.doubleValue { params.aiPlaybackEchoGuardMs = max(0, min(1500, v)) }
+                if let v = (json["playback_envelope_scale"] as? NSNumber)?.floatValue { params.playbackEnvelopeScale = max(0.0, min(1.5, v)) }
+                if let v = (json["barge_in_pre_roll_ms"] as? NSNumber)?.doubleValue { params.bargeInPreRollMs = max(80, min(450, v)) }
+                if let v = json["allow_energy_only_barge_in"] as? Bool { params.allowEnergyOnlyBargeIn = v }
                 if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
                 if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }
                 if let v = (json["silero_boost_max_gain"] as? NSNumber)?.floatValue { params.sileroBoostMaxGain = max(1.0, min(16.0, v)) }
@@ -2116,6 +2140,8 @@ final class AudioProbe: ObservableObject {
                 "latest_silero_prob": cascadeFullDuplexEngine.debugDiagnostics.sileroProb,
                 "ai_echo_floor_db": cascadeFullDuplexEngine.debugDiagnostics.echoFloorDB,
                 "user_speech_ref_db": cascadeFullDuplexEngine.debugDiagnostics.userSpeechDB,
+                "playback_envelope_db": cascadeFullDuplexEngine.debugDiagnostics.playbackEnvelopeDB,
+                "is_playback_active": cascadeFullDuplexEngine.debugDiagnostics.isPlaybackActive,
                 "backchannel_ready_clips": backchannelEngine.cachedClipCount,
                 "last_backchannel": cascadeFullDuplexLastBackchannel ?? "",
                 "proactive_count": cascadeFullDuplexProactiveCount,
@@ -2134,6 +2160,51 @@ final class AudioProbe: ObservableObject {
                 LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
                 on: connection
             )
+
+        case ("GET", "/api/dreaming"):
+            let dm = LocalDreamingMemoryManager.shared
+            let payload: [String: Any] = [
+                "auto_enabled": dm.isAutoDreamingEnabled,
+                "is_dreaming": dm.isDreaming,
+                "pending_turns": dm.pendingTranscriptCount,
+                "active_notes_count": dm.activeNotes.count,
+                "backup_count": dm.backupCount,
+                "last_status": dm.lastDreamStatus,
+                "active_notes": dm.activeNotes.map { [
+                    "id": $0.id,
+                    "category": $0.category.rawValue,
+                    "durability": $0.durability.rawValue,
+                    "source": $0.source.rawValue,
+                    "content": $0.content,
+                    "observed_at": $0.observedAt,
+                    "review_after": $0.reviewAfter ?? "",
+                ] },
+                "rendered_markdown": dm.renderInjectedMarkdown(),
+            ]
+            let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                on: connection
+            )
+
+        case ("POST", "/api/dreaming"):
+            Task { @MainActor in
+                let result = await self.runDreamingNow(reason: "HTTP API実行")
+                let payload: [String: Any] = [
+                    "ok": result.succeeded,
+                    "added": result.added,
+                    "updated": result.updated,
+                    "deleted": result.deleted,
+                    "processed_turns": result.processedTurns,
+                    "message": result.message,
+                    "rendered_markdown": LocalDreamingMemoryManager.shared.renderInjectedMarkdown(),
+                ]
+                let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+                self.sendHTTPAndClose(
+                    LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                    on: connection
+                )
+            }
 
         case ("POST", "/api/tts_bench"):
             Task {

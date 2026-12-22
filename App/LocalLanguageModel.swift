@@ -419,6 +419,28 @@ actor LocalLanguageModel {
         session.warmUpPrefix(system: effectiveSystem, history: history)
     }
 
+    func isSessionLoaded() -> Bool {
+        session != nil
+    }
+
+    /// Runs a lightweight auxiliary JSON/summarization task (e.g. Local Dreaming) without
+    /// web search, thinking mode, or disturbing the main conversation KV cache.
+    func generateAuxiliaryText(prompt: String, system: String, maxTokens: Int = 768) throws -> String {
+        guard let session else {
+            throw ConversationError.message("LLMモデルが未ロードです")
+        }
+        return try session.generate(
+            system: system,
+            user: prompt,
+            history: [],
+            maxTokensOverride: maxTokens,
+            temperatureOverride: 0.2,
+            forceDisableThinking: true,
+            cacheResult: false,
+            onPhrase: nil
+        )
+    }
+
     func reply(to text: String, system: String, history: [ConversationTurn],
                onPhrase: (@Sendable (String) -> Void)? = nil) async throws -> String {
         let result = try await replyWithWebSearch(

@@ -58,7 +58,9 @@ struct MainTabs: View {
                             Text("英語").tag("en")
                         }
                         NavigationLink {
-                            CharacterSettingsView()
+                            CharacterSettingsView(onRunDreaming: {
+                                await probe.runDreamingNow(reason: "設定画面から手動実行")
+                            })
                         } label: {
                             Label("キャラクター設定", systemImage: "person.text.rectangle")
                         }
