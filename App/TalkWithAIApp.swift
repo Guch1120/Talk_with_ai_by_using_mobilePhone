@@ -2132,6 +2132,7 @@ final class AudioProbe: ObservableObject {
                 if let v = json["allow_energy_only_barge_in"] as? Bool { params.allowEnergyOnlyBargeIn = v }
                 if let v = json["soft_pause_enabled"] as? Bool { params.softPauseEnabled = v }
                 if let v = (json["voiceprint_reject_threshold"] as? NSNumber)?.floatValue { params.voiceprintRejectThreshold = max(0.70, min(0.99, v)) }
+                if let v = json["vap_assist_enabled"] as? Bool { params.vapAssistEnabled = v }
                 if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
                 if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }
                 if let v = (json["silero_boost_max_gain"] as? NSNumber)?.floatValue { params.sileroBoostMaxGain = max(1.0, min(16.0, v)) }
@@ -2209,6 +2210,14 @@ final class AudioProbe: ObservableObject {
                 "voiceprint_enrolled": vpDiag.enrolled,
                 "last_voiceprint_similarity": vpDiag.lastSimilarity,
                 "last_voiceprint_decision": vpDiag.lastDecision,
+                "vap_active": cascadeFullDuplexEngine.isVAPActive,
+                "vap_init_error": cascadeFullDuplexEngine.vapInitError,
+                "vap_last_summary": cascadeFullDuplexEngine.lastVAPResult?.summary ?? "",
+                "vap_elapsed_ms": cascadeFullDuplexEngine.lastVAPResult?.elapsedMs ?? 0,
+                "vap_p_now_user": cascadeFullDuplexEngine.lastVAPResult?.pNowUser ?? 0,
+                "vap_p_now_ai": cascadeFullDuplexEngine.lastVAPResult?.pNowAI ?? 0,
+                "vap_vad_user": cascadeFullDuplexEngine.lastVAPResult?.vadUser ?? 0,
+                "vap_vad_ai": cascadeFullDuplexEngine.lastVAPResult?.vadAI ?? 0,
                 "backchannel_ready_clips": backchannelEngine.cachedClipCount,
                 "last_backchannel": cascadeFullDuplexLastBackchannel ?? "",
                 "proactive_count": cascadeFullDuplexProactiveCount,
@@ -2227,6 +2236,47 @@ final class AudioProbe: ObservableObject {
                 LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
                 on: connection
             )
+
+        case ("POST", "/api/vap/bench"):
+            Task { @MainActor in
+                do {
+                    let loadStart = ProcessInfo.processInfo.systemUptime
+                    try await MaAIVAPCoreMLEngine.shared.ensureLoaded()
+                    let loadMs = (ProcessInfo.processInfo.systemUptime - loadStart) * 1000.0
+                    let dummy = [Float](repeating: 0, count: MaAIVAPCoreMLEngine.windowSamples)
+                    var times: [Double] = []
+                    var lastRes: MaAIVAPResult?
+                    for _ in 0..<8 {
+                        let r = try await MaAIVAPCoreMLEngine.shared.predict(userSamples16k: dummy, aiSamples16k: dummy)
+                        times.append(r.elapsedMs)
+                        lastRes = r
+                    }
+                    let avgMs = times.reduce(0, +) / Double(max(1, times.count))
+                    let minMs = times.min() ?? 0
+                    let maxMs = times.max() ?? 0
+                    let payload: [String: Any] = [
+                        "ok": true,
+                        "load_ms": loadMs,
+                        "runs": times.count,
+                        "min_ms": minMs,
+                        "avg_ms": avgMs,
+                        "max_ms": maxMs,
+                        "last_summary": lastRes?.summary ?? "",
+                    ]
+                    let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":true}".utf8)
+                    self.sendHTTPAndClose(
+                        LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                        on: connection
+                    )
+                } catch {
+                    let payload: [String: Any] = ["ok": false, "error": error.localizedDescription]
+                    let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"ok\":false}".utf8)
+                    self.sendHTTPAndClose(
+                        LocalHTTPBridge.makeResponse(status: "500 Internal Server Error", contentType: "application/json; charset=utf-8", body: body),
+                        on: connection
+                    )
+                }
+            }
 
         case ("GET", "/api/transcripts"):
             let entries = LocalDreamingMemoryManager.shared.recentTranscripts(limit: 60)

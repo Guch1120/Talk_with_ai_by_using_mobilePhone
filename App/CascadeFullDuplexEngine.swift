@@ -118,6 +118,7 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     var allowEnergyOnlyBargeIn: Bool = false
     var softPauseEnabled: Bool = true
     var voiceprintRejectThreshold: Float = 0.93
+    var vapAssistEnabled: Bool = true
     var vadSpeechThreshold: Float = 0.45
     var vadSilenceThreshold: Float = 0.28
     var sileroBoostMaxGain: Float = 8.0
@@ -138,6 +139,7 @@ struct FullDuplexTuningParams: Sendable, Equatable {
             "allow_energy_only_barge_in": allowEnergyOnlyBargeIn,
             "soft_pause_enabled": softPauseEnabled,
             "voiceprint_reject_threshold": Double(voiceprintRejectThreshold),
+            "vap_assist_enabled": vapAssistEnabled,
             "vad_speech_threshold": Double(vadSpeechThreshold),
             "vad_silence_threshold": Double(vadSilenceThreshold),
             "silero_boost_max_gain": Double(sileroBoostMaxGain),
@@ -198,10 +200,14 @@ final class CascadeFullDuplexAudioEngine {
     private var neuralWarmupTask: Task<Void, Never>?
     private var vadInferenceTask: Task<Void, Never>?
     private var smartTurnCheckTask: Task<Void, Never>?
+    private var vapLoopTask: Task<Void, Never>?
     private(set) var isSileroVADActive = false
     private(set) var isSmartTurnActive = false
+    private(set) var isVAPActive = false
     private(set) var lastSmartTurnSummary = "準備中..."
     private(set) var vadInitError = ""
+    private(set) var vapInitError = ""
+    private(set) var lastVAPResult: MaAIVAPResult?
     private(set) var softPauseResumedCount: Int = 0
     private var isSoftPauseVerifying = false
     private var softPauseCommitTask: Task<Void, Never>?
@@ -384,11 +390,47 @@ final class CascadeFullDuplexAudioEngine {
                 self.tapProcessor.setSmartTurnAvailable(false)
             }
 
+            do {
+                try await MaAIVAPCoreMLEngine.shared.ensureLoaded { [weak self] status in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isRunning else { return }
+                        self.lastSmartTurnSummary = status
+                        self.onTurnTelemetry?(status)
+                        self.onWarmupProgress?("全二重AIモデルを準備中", status)
+                    }
+                }
+                guard !Task.isCancelled, self.isRunning else { return }
+                self.isVAPActive = true
+                self.vapInitError = ""
+                self.startVAPLoop()
+            } catch {
+                self.isVAPActive = false
+                self.vapInitError = error.localizedDescription
+            }
+
             guard !Task.isCancelled, self.isRunning else { return }
             let vadTag = self.isSileroVADActive ? "Silero VAD" : "RMS VAD"
-            let turnTag = self.isSmartTurnActive ? "SmartTurn v3.2" : "無音タイマー"
+            let turnTag = self.isVAPActive ? "MaAI VAP 2ch" : (self.isSmartTurnActive ? "SmartTurn v3.2" : "無音タイマー")
             self.lastSmartTurnSummary = "\(vadTag) ・ \(turnTag)"
             self.onTurnTelemetry?(self.lastSmartTurnSummary)
+        }
+    }
+
+    private func startVAPLoop() {
+        vapLoopTask?.cancel()
+        vapLoopTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, let self, self.isRunning, self.isVAPActive else { break }
+                let user5s = self.tapProcessor.snapshotUserRing5s16k()
+                let ai5s = self.playbackQueueBuffer.snapshotAIRing5s16k()
+                if let res = try? await MaAIVAPCoreMLEngine.shared.predict(userSamples16k: user5s, aiSamples16k: ai5s) {
+                    guard !Task.isCancelled, self.isRunning else { break }
+                    self.lastVAPResult = res
+                    self.tapProcessor.updateVAPSignal(vadUser: res.vadUser, pNowUser: res.pNowUser)
+                    self.onTurnTelemetry?(res.summary)
+                }
+            }
         }
     }
 
@@ -431,6 +473,7 @@ final class CascadeFullDuplexAudioEngine {
 
         let playbackBuf = playbackQueueBuffer
         playbackBuf.clear()
+        playbackBuf.setOutputSampleRate(resolvedRate)
         let sourceNode = AVAudioSourceNode(format: fixedPlaybackFormat) { silence, _, frameCount, audioBufferList in
             guard let buffer = UnsafeMutableAudioBufferListPointer(audioBufferList).first,
                   let dst = buffer.mData?.assumingMemoryBound(to: Float.self),
@@ -537,6 +580,7 @@ final class CascadeFullDuplexAudioEngine {
         isUsingAppleLiveASR = false
         isSileroVADActive = false
         isSmartTurnActive = false
+        isVAPActive = false
         activeASRModeLabel = "停止中"
         inputWatchdogTask?.cancel()
         inputWatchdogTask = nil
@@ -546,6 +590,8 @@ final class CascadeFullDuplexAudioEngine {
         vadInferenceTask = nil
         smartTurnCheckTask?.cancel()
         smartTurnCheckTask = nil
+        vapLoopTask?.cancel()
+        vapLoopTask = nil
         softPauseCommitTask?.cancel()
         softPauseCommitTask = nil
         isSoftPauseVerifying = false
@@ -1145,9 +1191,11 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         return (latestRMSDB, latestNeuralSpeechProb, aiEchoFloorDB, userSpeechRefDB)
     }
 
-    // Neural VAD (Silero via FluidAudio) & Smart Turn v3.2 state
+    // Neural VAD (Silero via FluidAudio), MaAI VAP 2ch & Smart Turn v3.2 state
     private var neuralVADAvailable = false
     private var latestNeuralSpeechProb: Float = 0
+    private var latestVAPVadUser: Float = 0
+    private var latestVAPPNowUser: Float = 0
     private var smartTurnAvailable = false
     private var smartTurnTriggeredForPause = false
     private var vadAccumulator16k: [Float] = []
@@ -1237,6 +1285,26 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         lock.lock()
         latestNeuralSpeechProb = probability
         lock.unlock()
+    }
+
+    func updateVAPSignal(vadUser: Float, pNowUser: Float) {
+        lock.lock()
+        latestVAPVadUser = vadUser
+        latestVAPPNowUser = pNowUser
+        lock.unlock()
+    }
+
+    func snapshotUserRing5s16k() -> [Float] {
+        lock.lock()
+        let n = MaAIVAPCoreMLEngine.windowSamples
+        let out: [Float]
+        if ringBuffer8s16k.count >= n {
+            out = Array(ringBuffer8s16k.suffix(n))
+        } else {
+            out = ringBuffer8s16k
+        }
+        lock.unlock()
+        return out
     }
 
     func setSmartTurnAvailable(_ available: Bool) {
@@ -1571,21 +1639,22 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let isSpeechDetected: Bool
         let isSilenceDetected: Bool
         let bargeInConditionMet: Bool
+        let vapUserSpeaking = tuning.vapAssistEnabled && (latestVAPVadUser >= 0.65 && latestVAPPNowUser >= 0.58)
         if neuralVADAvailable {
-            isSpeechDetected = (latestNeuralSpeechProb >= tuning.vadSpeechThreshold) && (rmsDB >= -66.0)
+            isSpeechDetected = ((latestNeuralSpeechProb >= tuning.vadSpeechThreshold) && (rmsDB >= -66.0)) || vapUserSpeaking
             isSilenceDetected = (latestNeuralSpeechProb < tuning.vadSilenceThreshold) || (rmsDB < -68.0)
-            let neuralConfirmed = (latestNeuralSpeechProb >= effectiveBargeInVad)
+            let neuralConfirmed = (latestNeuralSpeechProb >= effectiveBargeInVad) || vapUserSpeaking
             if pbSnap.isPlaying {
-                // During active TTS playback, require BOTH echo-correlated energy AND neural VAD confirmation.
-                bargeInConditionMet = (aboveEchoFloor && neuralConfirmed) || strongEnergySpike
+                // During active TTS playback, require echo-correlated energy + neural VAD, OR strong 2ch VAP user-turn signal.
+                bargeInConditionMet = (aboveEchoFloor && neuralConfirmed) || strongEnergySpike || (vapUserSpeaking && rmsDB >= noiseFloorDB + 5.0)
             } else {
                 // While AI is silently thinking, allow responsive interruption with standard speech detection.
                 bargeInConditionMet = isSpeechDetected || (aboveEchoFloor && neuralConfirmed)
             }
         } else {
-            isSpeechDetected = (rmsDB >= speechThreshold)
-            isSilenceDetected = (rmsDB < releaseThreshold)
-            bargeInConditionMet = aboveEchoFloor
+            isSpeechDetected = (rmsDB >= speechThreshold) || vapUserSpeaking
+            isSilenceDetected = (rmsDB < releaseThreshold) && !vapUserSpeaking
+            bargeInConditionMet = aboveEchoFloor || (vapUserSpeaking && rmsDB >= noiseFloorDB + 5.0)
         }
 
         if isAIBusy {
@@ -1855,6 +1924,45 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
     private var recentEnvelopeDB: Float = -120.0
     private var lastAudioUptime: TimeInterval = 0
     private var isSoftPaused = false
+    private var outputSampleRate: Double = 48_000.0
+    private var aiRing5s16k: [Float] = []
+    private var aiRingWriteIdx: Int = 0
+    private let aiRingCapacity: Int = MaAIVAPCoreMLEngine.windowSamples
+
+    func setOutputSampleRate(_ rate: Double) {
+        lock.lock()
+        outputSampleRate = max(16_000.0, rate)
+        if aiRing5s16k.count != aiRingCapacity {
+            aiRing5s16k = [Float](repeating: 0, count: aiRingCapacity)
+            aiRingWriteIdx = 0
+        }
+        lock.unlock()
+    }
+
+    func snapshotAIRing5s16k() -> [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard aiRing5s16k.count == aiRingCapacity else { return [] }
+        let idx = aiRingWriteIdx
+        if idx == 0 { return aiRing5s16k }
+        var out = [Float](repeating: 0, count: aiRingCapacity)
+        let tailCount = aiRingCapacity - idx
+        out.replaceSubrange(0..<tailCount, with: aiRing5s16k[idx..<aiRingCapacity])
+        out.replaceSubrange(tailCount..<aiRingCapacity, with: aiRing5s16k[0..<idx])
+        return out
+    }
+
+    private func appendRenderedToAIRingLocked(ptr: UnsafePointer<Float>?, count: Int) {
+        guard aiRing5s16k.count == aiRingCapacity, count > 0 else { return }
+        let step = max(1, Int((outputSampleRate / 16_000.0).rounded()))
+        var i = 0
+        while i < count {
+            aiRing5s16k[aiRingWriteIdx] = ptr?[i] ?? 0
+            aiRingWriteIdx += 1
+            if aiRingWriteIdx >= aiRingCapacity { aiRingWriteIdx = 0 }
+            i += step
+        }
+    }
 
     var hasQueuedAudio: Bool {
         lock.lock()
@@ -1911,6 +2019,7 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
 
         lock.lock()
         if isSoftPaused {
+            appendRenderedToAIRingLocked(ptr: nil, count: count)
             lock.unlock()
             dst.initialize(repeating: 0, count: count)
             return true
@@ -1930,11 +2039,11 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
                 chunks.removeFirst()
             }
         }
-        lock.unlock()
-
         if written < count {
             dst.advanced(by: written).initialize(repeating: 0, count: count - written)
         }
+        appendRenderedToAIRingLocked(ptr: dst, count: count)
+        lock.unlock()
         if written > 0 {
             var sumSq: Float = 0
             for i in 0..<written {
