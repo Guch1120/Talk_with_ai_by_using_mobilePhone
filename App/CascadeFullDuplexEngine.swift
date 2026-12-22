@@ -66,27 +66,27 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
     /// Continuous speech duration (ms) required to confirm barge-in (prevents self-echo triggers).
     var bargeInHoldMs: Double {
         switch self {
-        case .low: return 220.0
-        case .medium: return 150.0
-        case .high: return 100.0
+        case .low: return 200.0
+        case .medium: return 125.0
+        case .high: return 90.0
         }
     }
 
     /// Silero neural VAD speech probability required (alongside echo-floor energy check) for barge-in.
     var bargeInVadThreshold: Float {
         switch self {
-        case .low: return 0.58
-        case .medium: return 0.45
-        case .high: return 0.32
+        case .low: return 0.52
+        case .medium: return 0.40
+        case .high: return 0.30
         }
     }
 
     /// Extra dB above the live AI-playback echo floor required to trigger barge-in.
     var bargeInEchoDeltaDB: Float {
         switch self {
-        case .low: return 12.0
-        case .medium: return 8.5
-        case .high: return 6.0
+        case .low: return 9.5
+        case .medium: return 6.0
+        case .high: return 4.0
         }
     }
 
@@ -113,7 +113,7 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     var bargeInEchoDeltaDBOverride: Float? = nil
     var bargeInUserLevelRatioOverride: Float? = nil
     var aiPlaybackEchoGuardMs: Double = 400.0
-    var playbackEnvelopeScale: Float = 0.55
+    var playbackEnvelopeScale: Float = 0.38
     var bargeInPreRollMs: Double = 220.0
     var allowEnergyOnlyBargeIn: Bool = false
     var vadSpeechThreshold: Float = 0.45
@@ -1339,9 +1339,11 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 if vadAccumulator16k.count >= VadManager.chunkSize {
                     let rawChunk = Array(vadAccumulator16k.prefix(VadManager.chunkSize))
                     vadAccumulator16k.removeFirst(VadManager.chunkSize)
-                    // IMPORTANT: Never boost Silero input while AI is speaking, or faint residual AEC echo
-                    // gets amplified 8x and triggers self-barge-in on the AI's own voice!
-                    let vadChunk = isAIBusy ? rawChunk : applySoftGainForVAD(rawChunk)
+                    // During AI playback, apply a modest 3.5x soft-gain cap so quiet VoiceProcessingIO human speech
+                    // (~ -51 dB) still triggers Silero VAD reliably without over-amplifying faint -66 dB echo.
+                    let vadChunk = isAIBusy
+                        ? applySoftGainForVAD(rawChunk, maxGainOverride: 3.5)
+                        : applySoftGainForVAD(rawChunk)
                     triggerVADChunk = (onVADChunk16k, vadChunk)
                 }
             }
@@ -1443,8 +1445,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let learnedInterpThresh: Float = hasLearnedUserSpeech
             ? (aiEchoFloorDB + max(dynamicDelta + envelopeBoostDB, (userSpeechRefDB - aiEchoFloorDB) * effectiveUserRatio))
             : baseEchoThresh
-        let userFloorGuard: Float = (hasLearnedUserSpeech && pbSnap.isPlaying) ? (userSpeechRefDB - 7.0) : -58.0
-        let energyBargeInThreshold = max(-58.0, max(userFloorGuard, max(baseEchoThresh, learnedInterpThresh)))
+        let userFloorGuard: Float = (hasLearnedUserSpeech && pbSnap.isPlaying) ? (userSpeechRefDB - 9.0) : -58.0
+        var energyBargeInThreshold = max(-58.0, max(userFloorGuard, max(baseEchoThresh, learnedInterpThresh)))
+        if hasLearnedUserSpeech {
+            // Never require the user to shout louder than their own normal conversational voice (+1 dB) to interrupt.
+            energyBargeInThreshold = min(energyBargeInThreshold, userSpeechRefDB + 1.0)
+        }
         let aboveEchoFloor = (rmsDB >= energyBargeInThreshold)
         let strongEnergySpike = tuning.allowEnergyOnlyBargeIn && (rmsDB >= energyBargeInThreshold + 4.0)
 
@@ -1578,14 +1584,15 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         triggerLevel?(reportedLevel, reportedFloor)
     }
 
-    private func applySoftGainForVAD(_ samples: [Float]) -> [Float] {
+    private func applySoftGainForVAD(_ samples: [Float], maxGainOverride: Float? = nil) -> [Float] {
         guard !samples.isEmpty else { return samples }
         var sumSq: Float = 0
         for s in samples { sumSq += s * s }
         let rms = sqrtf(sumSq / Float(samples.count))
         // Do not amplify digital silence (< -72 dB); gently boost quiet VoiceProcessingIO speech up to `sileroBoostMaxGain`.
         guard rms > 0.00025 else { return samples }
-        let maxGain = max(1.0, min(16.0, tuning.sileroBoostMaxGain))
+        let effectiveMax = maxGainOverride ?? tuning.sileroBoostMaxGain
+        let maxGain = max(1.0, min(16.0, effectiveMax))
         let gain = min(maxGain, max(1.0, 0.12 / rms))
         if gain <= 1.05 { return samples }
         return samples.map { tanhf($0 * gain) }

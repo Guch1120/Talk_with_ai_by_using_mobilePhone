@@ -253,5 +253,6 @@ struct CharacterSettingsView: View {
             }
         }
         .navigationTitle("キャラクター設定")
+        .keyboardDismissToolbar()
     }
 }

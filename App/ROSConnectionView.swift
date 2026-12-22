@@ -288,6 +288,7 @@ struct ROSTopicInspectorView: View {
             }
         }
         .navigationTitle("ROS 2 トピック確認")
+        .keyboardDismissToolbar()
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "トピック名・型名で絞り込み")
         .textInputAutocapitalization(.never)

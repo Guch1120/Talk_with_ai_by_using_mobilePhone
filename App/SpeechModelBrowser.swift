@@ -100,6 +100,7 @@ struct WhisperHubBrowser: View {
             }
         }
         .navigationTitle("Hugging Face ASR")
+        .keyboardDismissToolbar()
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "WhisperKitリポジトリを検索")
         .textInputAutocapitalization(.never)
@@ -201,6 +202,7 @@ private struct WhisperRepositoryDetailView: View {
             }
         }
         .navigationTitle(repository.id.split(separator: "/").last.map(String.init) ?? repository.id)
+        .keyboardDismissToolbar()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let webURL = HuggingFaceCatalog.webURL(for: repository.id) {

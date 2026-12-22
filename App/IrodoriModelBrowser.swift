@@ -164,6 +164,7 @@ struct IrodoriModelBrowser: View {
             }
         }
         .navigationTitle("Irodori-TTS v5 取得")
+        .keyboardDismissToolbar()
         .navigationBarTitleDisplayMode(.inline)
         .task {
             if repositories.isEmpty {
@@ -683,17 +684,18 @@ struct IrodoriTTSSettingsView: View {
                     Text("声質指定（Voice Caption）")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    TextField("例: 明るくクリアな若い女性の声", text: $voiceCaption, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption)
-                        .lineLimit(1...3)
-                        .onChange(of: voiceCaption) { _, newValue in
-                            if let matched = IrodoriVoicePreset.all.first(where: { $0.caption == newValue }) {
-                                if voicePresetID != matched.id { voicePresetID = matched.id }
-                            } else if voicePresetID != "custom" {
-                                voicePresetID = "custom"
-                            }
+                    FastInlineTextView(
+                        text: $voiceCaption,
+                        placeholder: "例: 明るくクリアな若い女性の声"
+                    )
+                    .frame(height: 64)
+                    .onChange(of: voiceCaption) { _, newValue in
+                        if let matched = IrodoriVoicePreset.all.first(where: { $0.caption == newValue }) {
+                            if voicePresetID != matched.id { voicePresetID = matched.id }
+                        } else if voicePresetID != "custom" {
+                            voicePresetID = "custom"
                         }
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -728,10 +730,11 @@ struct IrodoriTTSSettingsView: View {
                 Text("演技・話し方指定（Instructions・任意）")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                TextField("例: ゆっくり優しく親しみやすく", text: $instructions, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-                    .lineLimit(1...2)
+                FastInlineTextView(
+                    text: $instructions,
+                    placeholder: "例: ゆっくり優しく親しみやすく"
+                )
+                .frame(height: 58)
                 Toggle("LLM に演技タグ規則を自動指示", isOn: $llmDirectionPromptEnabled)
                     .font(.caption)
                 Text("ON にすると、会話時のシステムプロンプトへ Irodori-TTS v5 の演技タグ（ささやき・笑い・口調など）の規則を自動追加します。")

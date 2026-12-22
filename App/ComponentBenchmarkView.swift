@@ -97,6 +97,7 @@ struct ComponentBenchmarkView: View {
             }
         }
         .navigationTitle("単体性能テスト")
+        .keyboardDismissToolbar()
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .toolbar {
@@ -770,10 +771,11 @@ struct ComponentBenchmarkView: View {
                                     .buttonStyle(.borderless)
                                 }
                             }
-                            TextField("セリフを入力（演技タグ可）", text: $line.text, axis: .vertical)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.subheadline)
-                                .lineLimit(1...4)
+                            FastInlineTextView(
+                                text: $line.text,
+                                placeholder: "セリフを入力（演技タグ可）"
+                            )
+                            .frame(height: 76)
                         }
                         .padding(.vertical, 2)
                     }

@@ -375,8 +375,11 @@ struct TTSPresetEditorSheet: View {
                                 }
                             }
                         }
-                        TextField("読み上げるテキスト（タグ可）", text: $draft.singleText, axis: .vertical)
-                            .lineLimit(3...8)
+                        FastInlineTextView(
+                            text: $draft.singleText,
+                            placeholder: "読み上げるテキスト（タグ可）"
+                        )
+                        .frame(height: 110)
                     }
                 } else {
                     Section("掛け合い台本（\(draft.dialogueLines.count)セリフ）") {
@@ -401,9 +404,11 @@ struct TTSPresetEditorSheet: View {
                                     }
                                     .buttonStyle(.borderless)
                                 }
-                                TextField("セリフを入力", text: $line.text, axis: .vertical)
-                                    .lineLimit(2...5)
-                                    .font(.subheadline)
+                                FastInlineTextView(
+                                    text: $line.text,
+                                    placeholder: "セリフを入力（演技タグ可）"
+                                )
+                                .frame(height: 76)
                             }
                             .padding(.vertical, 2)
                         }
@@ -423,12 +428,17 @@ struct TTSPresetEditorSheet: View {
             }
             .navigationTitle("TTS比較プリセット編集")
             .navigationBarTitleDisplayMode(.inline)
+            .keyboardDismissToolbar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("キャンセル") { dismiss() }
+                    Button("キャンセル") {
+                        KeyboardHelper.dismiss()
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
+                        KeyboardHelper.dismiss()
                         var cleaned = draft
                         cleaned.name = cleaned.name.trimmingCharacters(in: .whitespacesAndNewlines)
                         if cleaned.name.isEmpty { cleaned.name = "\(cleaned.modelLabel) 比較" }

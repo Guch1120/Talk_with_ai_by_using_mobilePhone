@@ -150,6 +150,7 @@ struct PresetEditorSheet: View {
                 }
             }
             .navigationTitle(existingID == nil ? "新規プリセット" : "プリセット編集")
+            .keyboardDismissToolbar()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
