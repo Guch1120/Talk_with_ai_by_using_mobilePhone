@@ -91,9 +91,10 @@ enum SpeechTextPreprocessor {
     private static let irodoriMarkupPattern =
         #"(?i)</?\s*(?:whisper|soft|slow|fast|forceful|emphasis|stress|giggle|chuckle|sigh|pause|happy|sad|angry|excited|gentle|calm|warm|playful|shy)\s*>|\[(?!n\])[a-zA-Z][a-zA-Z0-9 ,.'’!?\-/:]*\]"#
 
-    /// Catches full-width/XML-like stray TTS tags (e.g. `<warm, smiling tone>`, `＜whisper＞`, `［優しく］`, `[優しく]`) for display cleanup.
+    /// Catches full-width/XML-like stray TTS tags (e.g. `<warm, smiling tone>`, `<warm,スミリング トネ>`, `<soft,ため息>`, `＜whisper＞`, `［優しく］`)
+    /// as well as unclosed corrupted tag prefixes like `<calm,ムイースレド ンアーラション ` produced by small LLMs.
     private static let strayDisplayTagPattern =
-        #"(?i)[<＜]\s*/?\s*[a-zA-Z][a-zA-Z0-9_\- ,.'’!?\-/:]{1,56}\s*[>＞]|[\[［][^\]］\n]{1,36}(?:トーン|ナレーション|ささやき|優しく|元気に|照れ|笑|ため息|短い間|強調|ゆっくり|早口|whisper|soft|slow|fast|emphasis|pause|giggle|chuckle|sigh|tone|narration|energetic|reassuring|teasing|hesitant|breathy|subdued)[^\]］\n]{0,20}[\]］]"#
+        #"(?i)[<＜]\s*/?\s*(?:warm|calm|soft|slow|fast|whisper|emphasis|stress|forceful|cheerful|gentle|playful|shy|startled|sad|brief|happy|angry|excited|giggle|chuckle|sigh|pause)[^>\n＞]{0,48}[>＞]|[<＜]\s*/?\s*[a-zA-Z][a-zA-Z0-9_\- ,.'’!?\-/:]{1,56}\s*[>＞]|[<＜]\s*(?:warm|calm|soft|cheerful|gentle|playful|shy|startled|sad)\s*,\s*[ァ-ヶー・\s]{2,28}|[\[［][^\]］\n]{1,36}(?:トーン|ナレーション|ささやき|優しく|元気に|照れ|笑|ため息|短い間|強調|ゆっくり|早口|スミリング|メジャ|ムイース|whisper|soft|slow|fast|emphasis|pause|giggle|chuckle|sigh|tone|narration|energetic|reassuring|teasing|hesitant|breathy|subdued)[^\]］\n]{0,20}[\]］]"#
 
     /// Catches LLM-transliterated Japanese/katakana stage directions inside brackets
     /// (e.g. `[カーム，メジャー，ナレーション]`, `[ソフト・ブレスぃ・チャクル]`).
@@ -142,6 +143,7 @@ enum SpeechTextPreprocessor {
 
         var cleaned = stripMarkdown(working)
         cleaned = cleaned.replacingOccurrences(of: transliteratedDirectionPattern, with: "", options: .regularExpression)
+        cleaned = cleaned.replacingOccurrences(of: strayDisplayTagPattern, with: "", options: .regularExpression)
         cleaned = stripStageDirectionsAndKaomoji(cleaned)
         cleaned = stripEmojis(cleaned)
         if language == "ja" {

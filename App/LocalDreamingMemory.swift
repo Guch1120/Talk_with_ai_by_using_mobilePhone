@@ -323,11 +323,12 @@ final class LocalDreamingMemoryManager: ObservableObject {
 
         【厳守ルール】
         1. 一過性の雑談・挨拶・その場限りの質問は絶対に保存しない（変更不要なら {"operations":[]} を返す）。
-        2. ユーザーが明言した事実には source="user_stated"、文脈からの推測には source="inferred" を付ける。推測を確定事実として書かない。
-        3. 予定（category="plan"）は今日の日付(\(today))を過ぎただけで勝手に「完了した」と断定しない。本人が実行報告した場合のみ UPDATE する。
-        4. 既存の記憶と重複する場合は ADD しない。訂正・最新化が必要な場合は既存 id を target_id に指定して UPDATE する。
-        5. 矛盾して完全に不要になった古い記憶は target_id を指定して DELETE する。
-        6. content は簡潔な日本語の1文（60文字以内）にする。
+        2. User の発言と Assistant の発言の主語を絶対に混同しない。ユーザー個人の属性・好み・予定（user_profile/preference/plan/style）は User 自身の発言を根拠にする。AI とのやり取りで生まれた共有エピソードや約束（episode）を記録する場合は「AIが〜を提案し、一緒に〜する話になった」のように主語を明記する。
+        3. ユーザーが明言した事実には source="user_stated"、文脈からの推測には source="inferred" を付ける。推測を確定事実として書かない。
+        4. 予定（category="plan"）は今日の日付(\(today))を過ぎただけで勝手に「完了した」と断定しない。本人が実行報告した場合のみ UPDATE する。
+        5. 既存の記憶と重複する場合は ADD しない。訂正・最新化が必要な場合は既存 id を target_id に指定して UPDATE する。
+        6. 矛盾して完全に不要になった古い記憶は target_id を指定して DELETE する。
+        7. content は簡潔な日本語の1文（60文字以内）にする。
 
         【出力JSON形式（この形式のみ出力）】
         {

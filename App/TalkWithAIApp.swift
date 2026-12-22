@@ -1460,6 +1460,7 @@ final class AudioProbe: ObservableObject {
                     self.cascadeFullDuplexEngine.setAIBusy(false)
                     self.cascadeFullDuplexState = .listening
                     self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                    self.scheduleProactiveCheck()
                     return
                 }
                 self.cascadeFullDuplexActiveUserText = resolvedText
@@ -1479,9 +1480,21 @@ final class AudioProbe: ObservableObject {
             } catch {
                 guard self.isCascadeFullDuplexActive else { return }
                 let msg = error.localizedDescription
-                self.cascadeFullDuplexLastError = msg
+                let isBenignNoSpeech = msg.localizedCaseInsensitiveContains("No speech detected")
+                    || msg.contains("音声が検出されませんでした")
                 self.cascadeFullDuplexActiveUserText = nil
                 self.cascadeFullDuplexSpokenSoFar = ""
+                if isBenignNoSpeech {
+                    // Keyboard taps or brief ambient noise that produced no recognizable speech:
+                    // quietly return to listening and re-arm the proactive idle timer without error banner.
+                    self.isStandaloneBusy = false
+                    self.cascadeFullDuplexEngine.setAIBusy(false)
+                    self.cascadeFullDuplexState = .listening
+                    self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+                    self.scheduleProactiveCheck()
+                    return
+                }
+                self.cascadeFullDuplexLastError = msg
                 self.standaloneStatus = "エラー: \(msg)"
                 await self.speakLimitOrErrorNoticeIfNeeded(errorMessage: msg, useFullDuplexEngine: true)
                 guard self.isCascadeFullDuplexActive else { return }
@@ -2101,6 +2114,8 @@ final class AudioProbe: ObservableObject {
                 if let v = (json["playback_envelope_scale"] as? NSNumber)?.floatValue { params.playbackEnvelopeScale = max(0.0, min(1.5, v)) }
                 if let v = (json["barge_in_pre_roll_ms"] as? NSNumber)?.doubleValue { params.bargeInPreRollMs = max(80, min(450, v)) }
                 if let v = json["allow_energy_only_barge_in"] as? Bool { params.allowEnergyOnlyBargeIn = v }
+                if let v = json["soft_pause_enabled"] as? Bool { params.softPauseEnabled = v }
+                if let v = (json["voiceprint_reject_threshold"] as? NSNumber)?.floatValue { params.voiceprintRejectThreshold = max(0.70, min(0.99, v)) }
                 if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
                 if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }
                 if let v = (json["silero_boost_max_gain"] as? NSNumber)?.floatValue { params.sileroBoostMaxGain = max(1.0, min(16.0, v)) }
@@ -2156,6 +2171,7 @@ final class AudioProbe: ObservableObject {
             }
 
         case ("GET", "/api/fullduplex/status"):
+            let vpDiag = AIVoiceprintGuard.shared.diagnosticsSnapshot
             let payload: [String: Any] = [
                 "active": isCascadeFullDuplexActive,
                 "state": cascadeFullDuplexState.rawValue,
@@ -2163,6 +2179,7 @@ final class AudioProbe: ObservableObject {
                 "asr_mode": cascadeFullDuplexASRMode,
                 "turn_telemetry": cascadeFullDuplexTurnTelemetry,
                 "silero_vad_active": cascadeFullDuplexEngine.isSileroVADActive,
+                "vad_init_error": cascadeFullDuplexEngine.vadInitError,
                 "smart_turn_active": cascadeFullDuplexEngine.isSmartTurnActive,
                 "tap_callback_count": cascadeFullDuplexEngine.tapCallbackCount,
                 "latest_rms_db": cascadeFullDuplexEngine.debugDiagnostics.rmsDB,
@@ -2172,6 +2189,10 @@ final class AudioProbe: ObservableObject {
                 "playback_envelope_db": cascadeFullDuplexEngine.debugDiagnostics.playbackEnvelopeDB,
                 "is_playback_active": cascadeFullDuplexEngine.debugDiagnostics.isPlaybackActive,
                 "last_barge_in_event": cascadeFullDuplexEngine.lastBargeInEvent,
+                "soft_pause_resumed_count": cascadeFullDuplexEngine.softPauseResumedCount,
+                "voiceprint_enrolled": vpDiag.enrolled,
+                "last_voiceprint_similarity": vpDiag.lastSimilarity,
+                "last_voiceprint_decision": vpDiag.lastDecision,
                 "backchannel_ready_clips": backchannelEngine.cachedClipCount,
                 "last_backchannel": cascadeFullDuplexLastBackchannel ?? "",
                 "proactive_count": cascadeFullDuplexProactiveCount,
@@ -2711,11 +2732,14 @@ final class AudioProbe: ObservableObject {
         let instruction = defaults.string(forKey: "character.systemPrompt") ?? ""
         let memory = defaults.string(forKey: "character.longTermMemory") ?? ""
         let language = defaults.string(forKey: "conversation.language") ?? "ja"
+        let isIrodoriEngine = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
+        let directionEnabled = (language == "ja" && isIrodoriEngine && SpeechTextPreprocessor.isLLMDirectionPromptEnabled)
         let instructionLanguage = language == "en"
             ? "Answer naturally and briefly in spoken English. Never use markdown symbols like **, ###, or bullet lists."
-            : "日本語の話し言葉で短く自然に答えてください。音声読み上げ用なので、**太字**・###見出し・箇条書きなどのマークダウン記法は一切使わず、英単語は自然なカタカナで書いてください。"
-        let isIrodoriEngine = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
-        let directionRule = (language == "ja" && isIrodoriEngine && SpeechTextPreprocessor.isLLMDirectionPromptEnabled)
+            : (directionEnabled
+                ? "日本語の話し言葉で短く自然に答えてください。音声読み上げ用なので、**太字**・###見出し・箇条書きなどのマークダウン記法は一切使わず、本文中の英単語は自然なカタカナで書いてください（ただし下記の英語演技タグだけはカタカナにせず半角英語のまま使用してください）。"
+                : "日本語の話し言葉で短く自然に答えてください。音声読み上げ用なので、**太字**・###見出し・箇条書きなどのマークダウン記法は一切使わず、英単語は自然なカタカナで書いてください。")
+        let directionRule = directionEnabled
             ? "\n" + SpeechTextPreprocessor.irodoriDirectionSystemPrompt
             : ""
         return instructionLanguage
@@ -2753,6 +2777,7 @@ final class AudioProbe: ObservableObject {
         }
         if recordForExport && wav.count > 44 {
             currentTurnAudioChunks.append(wav)
+            AIVoiceprintGuard.shared.enrollAITTSWav(wav)
         }
         return wav
     }

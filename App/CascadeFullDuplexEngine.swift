@@ -116,6 +116,8 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     var playbackEnvelopeScale: Float = 0.38
     var bargeInPreRollMs: Double = 220.0
     var allowEnergyOnlyBargeIn: Bool = false
+    var softPauseEnabled: Bool = true
+    var voiceprintRejectThreshold: Float = 0.93
     var vadSpeechThreshold: Float = 0.45
     var vadSilenceThreshold: Float = 0.28
     var sileroBoostMaxGain: Float = 8.0
@@ -134,6 +136,8 @@ struct FullDuplexTuningParams: Sendable, Equatable {
             "playback_envelope_scale": Double(playbackEnvelopeScale),
             "barge_in_pre_roll_ms": bargeInPreRollMs,
             "allow_energy_only_barge_in": allowEnergyOnlyBargeIn,
+            "soft_pause_enabled": softPauseEnabled,
+            "voiceprint_reject_threshold": Double(voiceprintRejectThreshold),
             "vad_speech_threshold": Double(vadSpeechThreshold),
             "vad_silence_threshold": Double(vadSilenceThreshold),
             "silero_boost_max_gain": Double(sileroBoostMaxGain),
@@ -197,6 +201,10 @@ final class CascadeFullDuplexAudioEngine {
     private(set) var isSileroVADActive = false
     private(set) var isSmartTurnActive = false
     private(set) var lastSmartTurnSummary = "準備中..."
+    private(set) var vadInitError = ""
+    private(set) var softPauseResumedCount: Int = 0
+    private var isSoftPauseVerifying = false
+    private var softPauseCommitTask: Task<Void, Never>?
     private(set) var tuningParams = FullDuplexTuningParams()
     var tapCallbackCount: Int { tapProcessor.tapCallbackCountSnapshot }
     var lastBargeInEvent: String { tapProcessor.lastBargeInEventSnapshot }
@@ -342,9 +350,11 @@ final class CascadeFullDuplexAudioEngine {
                 self.vadManager = manager
                 self.vadStreamState = state
                 self.isSileroVADActive = true
+                self.vadInitError = ""
                 self.tapProcessor.setNeuralVADAvailable(true)
             } catch {
                 self.isSileroVADActive = false
+                self.vadInitError = error.localizedDescription
                 self.tapProcessor.setNeuralVADAvailable(false)
             }
 
@@ -527,6 +537,10 @@ final class CascadeFullDuplexAudioEngine {
         vadInferenceTask = nil
         smartTurnCheckTask?.cancel()
         smartTurnCheckTask = nil
+        softPauseCommitTask?.cancel()
+        softPauseCommitTask = nil
+        isSoftPauseVerifying = false
+        softPauseResumedCount = 0
         playbackMeterTask?.cancel()
         playbackMeterTask = nil
         vadStreamState = nil
@@ -720,8 +734,29 @@ final class CascadeFullDuplexAudioEngine {
 
     private func handleDetectedBargeIn() {
         guard isRunning else { return }
-        stopPlaybackImmediately()
         let bargeInPreRoll = tuningParams.bargeInPreRollMs
+        if tuningParams.softPauseEnabled && playbackQueueBuffer.hasQueuedAudio {
+            // Phase 2 Soft-Pause: mute playback in <10ms WITHOUT discarding the queue yet.
+            // If the candidate turns out to be a short backchannel ("うん", "なるほど"), cough/noise,
+            // or high-similarity AI voiceprint echo, we seamlessly resume AI speech.
+            isSoftPauseVerifying = true
+            playbackQueueBuffer.setSoftPaused(true)
+            if isUsingAppleLiveASR {
+                startFreshRecognitionSession(flushPreRoll: true, maxPreRollMs: bargeInPreRoll)
+            } else {
+                tapProcessor.beginUtteranceFromPreRoll(maxPreRollMs: bargeInPreRoll)
+            }
+            softPauseCommitTask?.cancel()
+            softPauseCommitTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(950))
+                guard !Task.isCancelled, let self, self.isRunning, self.isSoftPauseVerifying else { return }
+                // Sustained speech past 950ms: commit as a real user barge-in.
+                self.commitSoftPauseAsRealBargeIn()
+            }
+            return
+        }
+
+        stopPlaybackImmediately()
         if isUsingAppleLiveASR {
             // Re-arm ASR with trimmed pre-roll audio so pure AI-only echo preceding user onset is dropped
             // while preserving the very first syllables of the user's interruption.
@@ -730,6 +765,26 @@ final class CascadeFullDuplexAudioEngine {
             tapProcessor.beginUtteranceFromPreRoll(maxPreRollMs: bargeInPreRoll)
         }
         onBargeInDetected?()
+    }
+
+    private func commitSoftPauseAsRealBargeIn() {
+        guard isSoftPauseVerifying else { return }
+        isSoftPauseVerifying = false
+        softPauseCommitTask?.cancel()
+        softPauseCommitTask = nil
+        playbackQueueBuffer.setSoftPaused(false)
+        stopPlaybackImmediately()
+        onBargeInDetected?()
+    }
+
+    private func resumeFromSoftPause() {
+        isSoftPauseVerifying = false
+        softPauseCommitTask?.cancel()
+        softPauseCommitTask = nil
+        softPauseResumedCount += 1
+        cancelRecognitionSession()
+        tapProcessor.setAIBusy(true)
+        playbackQueueBuffer.setSoftPaused(false)
     }
 
     private func handleDetectedSpeechEnd(capturedPCM16k: Data) async {
@@ -745,6 +800,22 @@ final class CascadeFullDuplexAudioEngine {
             latestPartialText = ""
             cancelRecognitionSession()
 
+            if isSoftPauseVerifying {
+                let diag = tapProcessor.debugDiagnosticsSnapshot
+                let eval = AIVoiceprintGuard.shared.evaluateSoftPauseCandidate(
+                    transcript: finalText,
+                    pcm16kInt16: capturedPCM16k,
+                    peakRMSDB: diag.rmsDB,
+                    userRefDB: diag.userSpeechDB,
+                    voiceprintThreshold: tuningParams.voiceprintRejectThreshold
+                )
+                if eval.shouldResumeAI && playbackQueueBuffer.hasQueuedAudio {
+                    resumeFromSoftPause()
+                    return
+                }
+                commitSoftPauseAsRealBargeIn()
+            }
+
             if !finalText.isEmpty {
                 onUserUtteranceReady?(.text(finalText))
                 return
@@ -758,6 +829,21 @@ final class CascadeFullDuplexAudioEngine {
             resetSileroStateIfNeeded()
             onUserSpeechDiscarded?()
         } else {
+            if isSoftPauseVerifying {
+                let diag = tapProcessor.debugDiagnosticsSnapshot
+                let eval = AIVoiceprintGuard.shared.evaluateSoftPauseCandidate(
+                    transcript: "",
+                    pcm16kInt16: capturedPCM16k,
+                    peakRMSDB: diag.rmsDB,
+                    userRefDB: diag.userSpeechDB,
+                    voiceprintThreshold: tuningParams.voiceprintRejectThreshold
+                )
+                if eval.shouldResumeAI && playbackQueueBuffer.hasQueuedAudio {
+                    resumeFromSoftPause()
+                    return
+                }
+                commitSoftPauseAsRealBargeIn()
+            }
             // Local ASR mode (WhisperKit / FluidAudio): require at least ~200ms of audio.
             guard capturedPCM16k.count >= 6_400 else {
                 tapProcessor.markSpeechIdle()
@@ -824,6 +910,10 @@ final class CascadeFullDuplexAudioEngine {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if !text.isEmpty {
                         self.latestPartialText = text
+                        if self.isSoftPauseVerifying && text.count >= 5 && !AIVoiceprintGuard.isShortBackchannel(text) {
+                            // Clear multi-word human utterance detected: commit barge-in immediately.
+                            self.commitSoftPauseAsRealBargeIn()
+                        }
                         self.onPartialTranscript?(text)
                     }
                     if result.isFinal {
@@ -1736,11 +1826,28 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
     private var chunks: [Chunk] = []
     private var recentEnvelopeDB: Float = -120.0
     private var lastAudioUptime: TimeInterval = 0
+    private var isSoftPaused = false
+
+    var hasQueuedAudio: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !chunks.isEmpty
+    }
+
+    func setSoftPaused(_ paused: Bool) {
+        lock.lock()
+        isSoftPaused = paused
+        if paused {
+            recentEnvelopeDB = -120.0
+            lastAudioUptime = 0
+        }
+        lock.unlock()
+    }
 
     func outputEnvelopeSnapshot() -> (isPlaying: Bool, envelopeDB: Float) {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
-        let active = !chunks.isEmpty || (now - lastAudioUptime) < 0.40
+        let active = !isSoftPaused && (!chunks.isEmpty || (now - lastAudioUptime) < 0.40)
         let env = active ? recentEnvelopeDB : -120.0
         lock.unlock()
         return (active, env)
@@ -1760,6 +1867,7 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
         lock.lock()
         let cancelled = chunks
         chunks.removeAll()
+        isSoftPaused = false
         recentEnvelopeDB = -120.0
         lastAudioUptime = 0
         lock.unlock()
@@ -1774,6 +1882,11 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
         var finishedSignals: [DuplexPlaybackSignal] = []
 
         lock.lock()
+        if isSoftPaused {
+            lock.unlock()
+            dst.initialize(repeating: 0, count: count)
+            return true
+        }
         while written < count, !chunks.isEmpty {
             let remainingInChunk = chunks[0].samples.count - chunks[0].offset
             let toCopy = min(count - written, remainingInChunk)
