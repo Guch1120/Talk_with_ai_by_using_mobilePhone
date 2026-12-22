@@ -2020,6 +2020,88 @@ final class AudioProbe: ObservableObject {
                 on: connection
             )
 
+        case ("GET", "/api/tuning"):
+            var payload = cascadeFullDuplexEngine.tuningParams.toDictionary(sensitivity: cascadeFullDuplexBargeInSensitivity)
+            payload["barge_in_sensitivity"] = cascadeFullDuplexBargeInSensitivity.rawValue
+            payload["end_of_turn_silence_ms"] = cascadeFullDuplexSilenceMs
+            payload["backchannel_enabled"] = cascadeFullDuplexBackchannelEnabled
+            payload["proactive_enabled"] = cascadeFullDuplexProactiveEnabled
+            payload["proactive_idle_seconds"] = cascadeFullDuplexProactiveIdleSeconds
+            payload["thinking_enabled"] = UserDefaults.standard.bool(forKey: LLMGenerationSettings.thinkingEnabledKey)
+            payload["system_prompt"] = UserDefaults.standard.string(forKey: "character.systemPrompt") ?? ""
+            payload["long_term_memory"] = UserDefaults.standard.string(forKey: "character.longTermMemory") ?? ""
+            payload["proactive_prompt"] = UserDefaults.standard.string(forKey: CharacterSettingsView.proactivePromptKey) ?? ""
+            let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                on: connection
+            )
+
+        case ("POST", "/api/tuning"):
+            if let json = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] {
+                var params = cascadeFullDuplexEngine.tuningParams
+                if let reset = json["reset_overrides"] as? Bool, reset {
+                    params = FullDuplexTuningParams()
+                }
+                if let v = (json["barge_in_hold_ms"] as? NSNumber)?.doubleValue { params.bargeInHoldMsOverride = v }
+                if let v = (json["barge_in_vad_threshold"] as? NSNumber)?.floatValue { params.bargeInVadThresholdOverride = v }
+                if let v = (json["barge_in_echo_delta_db"] as? NSNumber)?.floatValue { params.bargeInEchoDeltaDBOverride = v }
+                if let v = (json["barge_in_user_level_ratio"] as? NSNumber)?.floatValue { params.bargeInUserLevelRatioOverride = v }
+                if let v = (json["ai_playback_echo_guard_ms"] as? NSNumber)?.doubleValue { params.aiPlaybackEchoGuardMs = max(0, min(1500, v)) }
+                if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
+                if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }
+                if let v = (json["silero_boost_max_gain"] as? NSNumber)?.floatValue { params.sileroBoostMaxGain = max(1.0, min(16.0, v)) }
+                if let v = (json["smart_turn_complete_threshold"] as? NSNumber)?.floatValue { params.smartTurnCompleteThreshold = max(0.2, min(0.95, v)) }
+                if let v = (json["smart_turn_pause_ms"] as? NSNumber)?.doubleValue { params.smartTurnPauseMs = max(120, min(1200, v)) }
+                if let v = (json["backchannel_max_turn_prob"] as? NSNumber)?.floatValue { params.backchannelMaxTurnProb = max(0.1, min(0.9, v)) }
+                if let v = (json["backchannel_min_speech_ms"] as? NSNumber)?.doubleValue { params.backchannelMinSpeechMs = max(400, min(5000, v)) }
+                cascadeFullDuplexEngine.updateTuning(params)
+
+                if let s = json["barge_in_sensitivity"] as? String, let sens = BargeInSensitivity(rawValue: s) {
+                    cascadeFullDuplexBargeInSensitivity = sens
+                }
+                if let v = (json["end_of_turn_silence_ms"] as? NSNumber)?.doubleValue {
+                    cascadeFullDuplexSilenceMs = max(300, min(2500, v))
+                }
+                if let v = json["backchannel_enabled"] as? Bool {
+                    cascadeFullDuplexBackchannelEnabled = v
+                }
+                if let v = json["proactive_enabled"] as? Bool {
+                    cascadeFullDuplexProactiveEnabled = v
+                }
+                if let v = (json["proactive_idle_seconds"] as? NSNumber)?.doubleValue {
+                    cascadeFullDuplexProactiveIdleSeconds = max(10, min(60, v))
+                }
+                if let v = json["thinking_enabled"] as? Bool {
+                    UserDefaults.standard.set(v, forKey: LLMGenerationSettings.thinkingEnabledKey)
+                }
+                if let v = json["system_prompt"] as? String {
+                    UserDefaults.standard.set(v, forKey: "character.systemPrompt")
+                }
+                if let v = json["long_term_memory"] as? String {
+                    UserDefaults.standard.set(v, forKey: "character.longTermMemory")
+                }
+                if let v = json["proactive_prompt"] as? String {
+                    UserDefaults.standard.set(v, forKey: CharacterSettingsView.proactivePromptKey)
+                }
+                var updated = cascadeFullDuplexEngine.tuningParams.toDictionary(sensitivity: cascadeFullDuplexBargeInSensitivity)
+                updated["ok"] = true
+                let body = (try? JSONSerialization.data(withJSONObject: updated)) ?? Data("{\"ok\":true}".utf8)
+                sendHTTPAndClose(
+                    LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                    on: connection
+                )
+            } else {
+                sendHTTPAndClose(
+                    LocalHTTPBridge.makeResponse(
+                        status: "400 Bad Request",
+                        contentType: "application/json; charset=utf-8",
+                        body: Data("{\"error\":\"invalid_json\"}".utf8)
+                    ),
+                    on: connection
+                )
+            }
+
         case ("GET", "/api/fullduplex/status"):
             let payload: [String: Any] = [
                 "active": isCascadeFullDuplexActive,

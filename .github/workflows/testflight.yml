@@ -52,7 +52,22 @@ jobs:
           key: derived-data-tf-v1-${{ hashFiles('project.yml') }}-${{ github.sha }}
           restore-keys: |
             derived-data-tf-v1-${{ hashFiles('project.yml') }}-
-      - run: brew install xcodegen
+      - name: Cache XcodeGen binary
+        id: cache-xcodegen
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xcodegen-bin
+          key: xcodegen-bin-2.42.0-macos
+      - name: Install XcodeGen (fast cached)
+        run: |
+          set -euo pipefail
+          if [ ! -x "$RUNNER_TEMP/xcodegen-bin/xcodegen/bin/xcodegen" ]; then
+            mkdir -p "$RUNNER_TEMP/xcodegen-bin"
+            curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"
+            unzip -q -o "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-bin"
+            chmod +x "$RUNNER_TEMP/xcodegen-bin/xcodegen/bin/xcodegen"
+          fi
+          echo "$RUNNER_TEMP/xcodegen-bin/xcodegen/bin" >> "$GITHUB_PATH"
       - run: xcodegen generate
       - name: Archive
         run: >-

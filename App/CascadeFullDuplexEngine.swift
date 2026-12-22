@@ -105,6 +105,40 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
     }
 }
 
+/// Hot-reloadable tuning parameters for Full-Duplex VAD, Barge-In, and Smart Turn.
+/// Can be updated live over USB via `POST /api/tuning` without rebuilding the app.
+struct FullDuplexTuningParams: Sendable, Equatable {
+    var bargeInHoldMsOverride: Double? = nil
+    var bargeInVadThresholdOverride: Float? = nil
+    var bargeInEchoDeltaDBOverride: Float? = nil
+    var bargeInUserLevelRatioOverride: Float? = nil
+    var aiPlaybackEchoGuardMs: Double = 400.0
+    var vadSpeechThreshold: Float = 0.45
+    var vadSilenceThreshold: Float = 0.28
+    var sileroBoostMaxGain: Float = 8.0
+    var smartTurnCompleteThreshold: Float = 0.65
+    var smartTurnPauseMs: Double = 300.0
+    var backchannelMaxTurnProb: Float = 0.55
+    var backchannelMinSpeechMs: Double = 1400.0
+
+    func toDictionary(sensitivity: BargeInSensitivity) -> [String: Any] {
+        [
+            "barge_in_hold_ms": bargeInHoldMsOverride ?? sensitivity.bargeInHoldMs,
+            "barge_in_vad_threshold": Double(bargeInVadThresholdOverride ?? sensitivity.bargeInVadThreshold),
+            "barge_in_echo_delta_db": Double(bargeInEchoDeltaDBOverride ?? sensitivity.bargeInEchoDeltaDB),
+            "barge_in_user_level_ratio": Double(bargeInUserLevelRatioOverride ?? sensitivity.bargeInUserLevelRatio),
+            "ai_playback_echo_guard_ms": aiPlaybackEchoGuardMs,
+            "vad_speech_threshold": Double(vadSpeechThreshold),
+            "vad_silence_threshold": Double(vadSilenceThreshold),
+            "silero_boost_max_gain": Double(sileroBoostMaxGain),
+            "smart_turn_complete_threshold": Double(smartTurnCompleteThreshold),
+            "smart_turn_pause_ms": smartTurnPauseMs,
+            "backchannel_max_turn_prob": Double(backchannelMaxTurnProb),
+            "backchannel_min_speech_ms": backchannelMinSpeechMs,
+        ]
+    }
+}
+
 /// Captured user utterance from the full-duplex engine: either live-recognized text
 /// (Apple on-device SFSpeechRecognizer) or raw 16 kHz mono Int16 PCM for local ASR
 /// (WhisperKit / FluidAudio / fallback).
@@ -157,6 +191,7 @@ final class CascadeFullDuplexAudioEngine {
     private(set) var isSileroVADActive = false
     private(set) var isSmartTurnActive = false
     private(set) var lastSmartTurnSummary = "準備中..."
+    private(set) var tuningParams = FullDuplexTuningParams()
     var tapCallbackCount: Int { tapProcessor.tapCallbackCountSnapshot }
     var debugDiagnostics: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float) {
         tapProcessor.debugDiagnosticsSnapshot
@@ -178,6 +213,11 @@ final class CascadeFullDuplexAudioEngine {
 
     func updateEndOfTurnSilenceMs(_ ms: Double) {
         tapProcessor.updateEndOfTurnSilenceMs(ms)
+    }
+
+    func updateTuning(_ params: FullDuplexTuningParams) {
+        tuningParams = params
+        tapProcessor.updateTuning(params)
     }
 
     func setAIBusy(_ busy: Bool) {
@@ -639,17 +679,19 @@ final class CascadeFullDuplexAudioEngine {
             do {
                 let res = try await SmartTurnCoreMLEngine.shared.predictCompletion(samples16k: samples16k)
                 guard !Task.isCancelled, self.isRunning else { return }
+                let completeThresh = self.tuningParams.smartTurnCompleteThreshold
+                let bcMaxProb = self.tuningParams.backchannelMaxTurnProb
                 let vadTag = self.isSileroVADActive ? "Silero VAD" : "RMS VAD"
-                let verdict = res.probability >= 0.65 ? "完了" : "継続"
+                let verdict = res.probability >= completeThresh ? "完了" : "継続"
                 let summary = String(format: "%@ ・ SmartTurn %@ (p=%.2f, %.1fms)", vadTag, verdict, res.probability, res.elapsedMs)
                 self.lastSmartTurnSummary = summary
                 self.onTurnTelemetry?(summary)
-                if res.probability >= 0.65 {
+                if res.probability >= completeThresh {
                     if let pcm = self.tapProcessor.commitTurnIfStillPaused() {
                         await self.handleDetectedSpeechEnd(capturedPCM16k: pcm)
                     }
-                } else if res.probability < 0.55 && self.tapProcessor.isEligibleForBackchannel {
-                    // User paused mid-thought after speaking >= 1.4s: ideal natural backchannel window!
+                } else if res.probability < bcMaxProb && self.tapProcessor.isEligibleForBackchannel {
+                    // User paused mid-thought after speaking >= minSpeechMs: ideal natural backchannel window!
                     self.onBackchannelWindow?()
                 }
             } catch {
@@ -936,6 +978,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private let lock = NSLock()
     private var sensitivity: BargeInSensitivity = .medium
     private var endOfTurnSilenceMs: Double = 850.0
+    private var tuning = FullDuplexTuningParams()
 
     private var isAIBusy = false
     private var isUserSpeaking = false
@@ -965,7 +1008,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     var isEligibleForBackchannel: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return isUserSpeaking && !isAIBusy && speechActiveMs >= 1400.0
+        return isUserSpeaking && !isAIBusy && speechActiveMs >= tuning.backchannelMinSpeechMs
     }
 
     var debugDiagnosticsSnapshot: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float) {
@@ -1110,6 +1153,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     func updateEndOfTurnSilenceMs(_ ms: Double) {
         lock.lock()
         self.endOfTurnSilenceMs = max(300, min(2500, ms))
+        lock.unlock()
+    }
+
+    func updateTuning(_ params: FullDuplexTuningParams) {
+        lock.lock()
+        self.tuning = params
         lock.unlock()
     }
 
@@ -1306,13 +1355,16 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             }
         }
 
-        let dynamicDelta = sensitivity.bargeInEchoDeltaDB
+        let dynamicDelta = tuning.bargeInEchoDeltaDBOverride ?? sensitivity.bargeInEchoDeltaDB
+        let effectiveHoldMs = tuning.bargeInHoldMsOverride ?? sensitivity.bargeInHoldMs
+        let effectiveBargeInVad = tuning.bargeInVadThresholdOverride ?? sensitivity.bargeInVadThreshold
+        let effectiveUserRatio = tuning.bargeInUserLevelRatioOverride ?? sensitivity.bargeInUserLevelRatio
         if isAIBusy {
             aiBusyElapsedMs += durationMs
-            // Ignore initial 400ms speaker startup transient while hardware AEC converges,
+            // Ignore initial speaker startup transient while hardware AEC converges,
             // and calibrate the live echo floor quickly during this guard window.
             let clampedEcho = max(-76.0, min(-24.0, rmsDB))
-            if aiBusyElapsedMs <= aiPlaybackEchoGuardMs {
+            if aiBusyElapsedMs <= tuning.aiPlaybackEchoGuardMs {
                 aiEchoFloorDB = max(aiEchoFloorDB, clampedEcho)
                 bargeInHoldAccumMs = 0
                 lock.unlock()
@@ -1326,10 +1378,10 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
 
         // Dynamic barge-in threshold: require energy clearly above the live AI echo floor
         // AND either neural VAD confirmation or a stronger (+4 dB extra) energy spike,
-        // held for `bargeInHoldMs` so TTS self-echo never self-interrupts.
+        // held for `effectiveHoldMs` so TTS self-echo never self-interrupts.
         let baseEchoThresh = aiEchoFloorDB + dynamicDelta
         let learnedInterpThresh: Float = hasLearnedUserSpeech
-            ? (aiEchoFloorDB + max(dynamicDelta, (userSpeechRefDB - aiEchoFloorDB) * sensitivity.bargeInUserLevelRatio))
+            ? (aiEchoFloorDB + max(dynamicDelta, (userSpeechRefDB - aiEchoFloorDB) * effectiveUserRatio))
             : baseEchoThresh
         let energyBargeInThreshold = max(-58.0, min(baseEchoThresh + 6.0, learnedInterpThresh))
         let aboveEchoFloor = (rmsDB >= energyBargeInThreshold)
@@ -1339,9 +1391,9 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let isSilenceDetected: Bool
         let bargeInConditionMet: Bool
         if neuralVADAvailable {
-            isSpeechDetected = (latestNeuralSpeechProb >= 0.45) && (rmsDB >= -66.0)
-            isSilenceDetected = (latestNeuralSpeechProb < 0.28) || (rmsDB < -68.0)
-            let neuralConfirmed = (latestNeuralSpeechProb >= sensitivity.bargeInVadThreshold)
+            isSpeechDetected = (latestNeuralSpeechProb >= tuning.vadSpeechThreshold) && (rmsDB >= -66.0)
+            isSilenceDetected = (latestNeuralSpeechProb < tuning.vadSilenceThreshold) || (rmsDB < -68.0)
+            let neuralConfirmed = (latestNeuralSpeechProb >= effectiveBargeInVad)
             bargeInConditionMet = (aboveEchoFloor && neuralConfirmed) || strongEnergySpike
         } else {
             isSpeechDetected = (rmsDB >= speechThreshold)
@@ -1352,7 +1404,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         if isAIBusy {
             if bargeInConditionMet {
                 bargeInHoldAccumMs += durationMs
-                if bargeInHoldAccumMs >= sensitivity.bargeInHoldMs {
+                if bargeInHoldAccumMs >= effectiveHoldMs {
                     isAIBusy = false
                     isUserSpeaking = true
                     bargeInHoldAccumMs = 0
@@ -1391,10 +1443,10 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 }
                 if isSilenceDetected {
                     silenceDurationMs += durationMs
-                    // At 300ms pause, ask Smart Turn v3.2 (~4ms) whether the turn is semantically/prosodically complete.
+                    // At `smartTurnPauseMs` pause, ask Smart Turn v3.2 (~4ms) whether the turn is complete.
                     if smartTurnAvailable,
                        !smartTurnTriggeredForPause,
-                       silenceDurationMs >= 300.0,
+                       silenceDurationMs >= tuning.smartTurnPauseMs,
                        speechActiveMs >= 350.0,
                        let onSmartTurnCheck {
                         smartTurnTriggeredForPause = true
@@ -1459,9 +1511,10 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         var sumSq: Float = 0
         for s in samples { sumSq += s * s }
         let rms = sqrtf(sumSq / Float(samples.count))
-        // Do not amplify digital silence (< -72 dB); gently boost quiet VoiceProcessingIO speech up to 8x.
+        // Do not amplify digital silence (< -72 dB); gently boost quiet VoiceProcessingIO speech up to `sileroBoostMaxGain`.
         guard rms > 0.00025 else { return samples }
-        let gain = min(8.0, max(1.0, 0.12 / rms))
+        let maxGain = max(1.0, min(16.0, tuning.sileroBoostMaxGain))
+        let gain = min(maxGain, max(1.0, 0.12 / rms))
         if gain <= 1.05 { return samples }
         return samples.map { tanhf($0 * gain) }
     }

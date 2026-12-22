@@ -1,0 +1,157 @@
+name: iOS USB Direct IPA (Fast Dev)
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Build configuration (Debug is much faster; Release for final perf)"
+        type: choice
+        default: Debug
+        options:
+          - Debug
+          - Release
+      export_method:
+        description: "IPA signing method (ad-hoc uses Distribution cert; debugging uses Development cert)"
+        type: choice
+        default: ad-hoc
+        options:
+          - ad-hoc
+          - debugging
+
+permissions:
+  contents: read
+
+concurrency: ios-usb-ipa
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      BUNDLE_ID: ${{ vars.APPLE_BUNDLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPSTORE_ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+      APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+      APPSTORE_API_PRIVATE_KEY: ${{ secrets.APPSTORE_API_PRIVATE_KEY }}
+      APPLE_SIGNING_CERT_P12_BASE64: ${{ secrets.APPLE_SIGNING_CERT_P12_BASE64 }}
+      APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check signing configuration
+        run: |
+          set -euo pipefail
+          : "${BUNDLE_ID:?Set the APPLE_BUNDLE_ID repository variable}"
+          : "${APPLE_TEAM_ID:?Set the APPLE_TEAM_ID secret}"
+          : "${APPSTORE_ISSUER_ID:?Set the APPSTORE_ISSUER_ID secret}"
+          : "${APPSTORE_API_KEY_ID:?Set the APPSTORE_API_KEY_ID secret}"
+          : "${APPSTORE_API_PRIVATE_KEY:?Set the APPSTORE_API_PRIVATE_KEY secret}"
+
+      - name: Import signing certificate (.p12) if provided
+        if: env.APPLE_SIGNING_CERT_P12_BASE64 != ''
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/signing_cert.p12"
+          echo "$APPLE_SIGNING_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+      - name: Cache IrodoriSpeechCpp (speech.cpp v0.20.0)
+        id: cache-irodori
+        uses: actions/cache@v4
+        with:
+          path: Packages/IrodoriSpeechCpp/IrodoriSpeechCpp.xcframework
+          key: irodori-speech-cpp-v0.20.0-${{ hashFiles('scripts/ci/build_irodori_speech_cpp.sh') }}
+
+      - name: Build IrodoriSpeechCpp XCFramework
+        if: steps.cache-irodori.outputs.cache-hit != 'true'
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake ninja
+          bash scripts/ci/build_irodori_speech_cpp.sh
+
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/spm-cache
+          key: spm-cache-v1-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-cache-v1-
+
+      - name: Cache Xcode DerivedData (incremental build)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/derived-data
+          key: derived-data-usb-${{ inputs.configuration }}-v1-${{ hashFiles('project.yml') }}-${{ github.sha }}
+          restore-keys: |
+            derived-data-usb-${{ inputs.configuration }}-v1-${{ hashFiles('project.yml') }}-
+
+      - name: Cache XcodeGen binary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xcodegen-bin
+          key: xcodegen-bin-2.42.0-macos
+
+      - name: Install XcodeGen (fast cached)
+        run: |
+          set -euo pipefail
+          if [ ! -x "$RUNNER_TEMP/xcodegen-bin/xcodegen/bin/xcodegen" ]; then
+            mkdir -p "$RUNNER_TEMP/xcodegen-bin"
+            curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"
+            unzip -q -o "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-bin"
+            chmod +x "$RUNNER_TEMP/xcodegen-bin/xcodegen/bin/xcodegen"
+          fi
+          echo "$RUNNER_TEMP/xcodegen-bin/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - run: xcodegen generate
+
+      - name: Archive (${{ inputs.configuration }})
+        run: >-
+          xcodebuild -project TalkWithAI.xcodeproj -scheme TalkWithAI
+          -configuration "${{ inputs.configuration }}" -destination 'generic/platform=iOS'
+          -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm-cache"
+          -derivedDataPath "$RUNNER_TEMP/derived-data"
+          -archivePath "$RUNNER_TEMP/TalkWithAI.xcarchive"
+          PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID"
+          DEVELOPMENT_TEAM="$APPLE_TEAM_ID"
+          CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO archive
+
+      - name: Embed entitlements
+        run: >-
+          bash scripts/ci/embed_entitlements.sh
+          "$RUNNER_TEMP/TalkWithAI.xcarchive/Products/Applications/TalkWithAI.app"
+          App/TalkWithAI.entitlements
+
+      - name: Export signed IPA (skipping App Store Connect)
+        run: |
+          set -euo pipefail
+          umask 077
+          key_path="$RUNNER_TEMP/AuthKey_${APPSTORE_API_KEY_ID}.p8"
+          trap 'rm -f "$key_path"' EXIT
+          printf '%s\n' "$APPSTORE_API_PRIVATE_KEY" > "$key_path"
+          options="$RUNNER_TEMP/ExportOptions.plist"
+          plutil -create xml1 "$options"
+          plutil -insert method -string "${{ inputs.export_method }}" "$options"
+          plutil -insert signingStyle -string automatic "$options"
+          plutil -insert teamID -string "$APPLE_TEAM_ID" "$options"
+          plutil -insert compileBitcode -bool NO "$options"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/TalkWithAI.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$options" \
+            -allowProvisioningUpdates -authenticationKeyPath "$key_path" \
+            -authenticationKeyID "$APPSTORE_API_KEY_ID" \
+            -authenticationKeyIssuerID "$APPSTORE_ISSUER_ID"
+          ls -lh "$RUNNER_TEMP/export"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TalkWithAI-usb-ipa
+          path: ${{ runner.temp }}/export/*.ipa
+          retention-days: 3
