@@ -138,6 +138,19 @@ final class LocalDreamingMemoryManager: ObservableObject {
         notes.filter { $0.status == .active }
     }
 
+    /// Returns the most recent persisted conversation turns across all sessions (survives conversation reset).
+    func recentTranscripts(limit: Int = 50) -> [DreamTranscriptEntry] {
+        guard let text = try? String(contentsOf: transcriptsURL, encoding: .utf8) else { return [] }
+        let decoder = JSONDecoder()
+        var all: [DreamTranscriptEntry] = []
+        for line in text.split(separator: "\n") {
+            guard let data = line.data(using: .utf8),
+                  let entry = try? decoder.decode(DreamTranscriptEntry.self, from: data) else { continue }
+            all.append(entry)
+        }
+        return Array(all.suffix(max(1, min(200, limit))))
+    }
+
     // MARK: - Layer 1: Append-Only Transcripts (Separate from Summaries)
 
     func recordTurn(user: String, assistant: String) {

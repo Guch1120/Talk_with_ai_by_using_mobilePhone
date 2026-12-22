@@ -238,8 +238,17 @@ final class CascadeFullDuplexAudioEngine {
     }
 
     func setAIBusy(_ busy: Bool) {
+        if !busy {
+            isSoftPauseVerifying = false
+            softPauseCommitTask?.cancel()
+            softPauseCommitTask = nil
+            tapProcessor.setSoftPauseMode(false)
+            playbackQueueBuffer.setSoftPaused(false)
+        }
         tapProcessor.setAIBusy(busy)
     }
+
+    var currentPlaybackEpoch: UInt64 { playbackEpoch }
 
     func start(
         preferAppleLiveASR: Bool,
@@ -580,9 +589,12 @@ final class CascadeFullDuplexAudioEngine {
 
     /// Plays a WAV chunk through the persistent VoiceProcessingIO AVAudioSourceNode so hardware AEC
     /// uses this playback stream as its echo-cancellation reference.
-    func playWAVChunk(_ wavData: Data, emotion: SpeechEmotion = .neutral) async throws {
+    func playWAVChunk(_ wavData: Data, emotion: SpeechEmotion = .neutral, expectedEpoch: UInt64? = nil) async throws {
         try Task.checkCancellation()
-        let startEpoch = playbackEpoch
+        let startEpoch = expectedEpoch ?? playbackEpoch
+        if startEpoch != playbackEpoch {
+            throw CancellationError()
+        }
         guard isRunning,
               let engine,
               let targetFormat = playbackFormat else {
@@ -1550,8 +1562,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let userFloorGuard: Float = (hasLearnedUserSpeech && pbSnap.isPlaying) ? (userSpeechRefDB - 9.0) : -58.0
         var energyBargeInThreshold = max(-58.0, max(userFloorGuard, max(baseEchoThresh, learnedInterpThresh)))
         if hasLearnedUserSpeech {
-            // Never require the user to shout louder than their own normal conversational voice (+1 dB) to interrupt.
-            energyBargeInThreshold = min(energyBargeInThreshold, userSpeechRefDB + 1.0)
+            // Allow normal conversational volume (down to userSpeechRefDB - 2 dB) to interrupt without shouting.
+            energyBargeInThreshold = min(energyBargeInThreshold, userSpeechRefDB - 2.0)
         }
         let aboveEchoFloor = (rmsDB >= energyBargeInThreshold)
         let strongEnergySpike = tuning.allowEnergyOnlyBargeIn && (rmsDB >= energyBargeInThreshold + 4.0)

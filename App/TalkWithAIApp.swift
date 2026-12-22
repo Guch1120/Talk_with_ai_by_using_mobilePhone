@@ -1510,13 +1510,19 @@ final class AudioProbe: ObservableObject {
     // MARK: - Step 3 (Backchannel Prewarm) & Step 4 (Proactive Scheduler)
 
     private func prewarmBackchannelsForCurrentVoice() {
+        // Defer backchannel prewarm slightly and never run while an active turn is synthesizing,
+        // so the very first conversational turn is never delayed behind 8 backchannel TTS jobs.
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let refID = speechModels.activeIrodoriReferenceID?.uuidString ?? "default"
         let useRef = UserDefaults.standard.bool(forKey: IrodoriSynthesisConfig.useReferenceVoiceKey)
         let sig = "\(speechModels.synthesisEngine.rawValue)|\(speechModels.activeCoreMLModel.rawValue)|\(useRef)|\(refID)"
-        backchannelEngine.prewarmIfNeeded(voiceSignature: sig, language: language) { [weak self] text in
-            guard let self else { return Data() }
-            return try await self.synthesizeTurn(text, emotion: .gentle, recordForExport: false)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard let self, self.isCascadeFullDuplexActive, !self.isStandaloneBusy else { return }
+            self.backchannelEngine.prewarmIfNeeded(voiceSignature: sig, language: language) { [weak self] text in
+                guard let self, !self.isStandaloneBusy else { return Data() }
+                return try await self.synthesizeTurn(text, emotion: .gentle, recordForExport: false)
+            }
         }
     }
 
@@ -1710,12 +1716,16 @@ final class AudioProbe: ObservableObject {
         }
         defer { llmTask.cancel() }
 
+        let turnPlaybackEpoch = cascadeFullDuplexEngine.currentPlaybackEpoch
         var firstAudioSeconds: Double?
         var firstLLMPhraseSeconds: Double?
         var firstTTSSynthesisSeconds: Double?
         let playbackTask = Task { @MainActor in
             for await item in waveStream {
                 try Task.checkCancellation()
+                guard self.cascadeFullDuplexEngine.currentPlaybackEpoch == turnPlaybackEpoch else {
+                    throw CancellationError()
+                }
                 if firstAudioSeconds == nil {
                     let ttfa = ProcessInfo.processInfo.systemUptime - turnStart
                     firstAudioSeconds = ttfa
@@ -1732,11 +1742,15 @@ final class AudioProbe: ObservableObject {
                 }
                 try await self.cascadeFullDuplexEngine.playWAVChunk(
                     item.wav,
-                    emotion: isIrodoriNativeEmotion ? .neutral : item.emotion
+                    emotion: isIrodoriNativeEmotion ? .neutral : item.emotion,
+                    expectedEpoch: turnPlaybackEpoch
                 )
             }
         }
-        defer { playbackTask.cancel() }
+        defer {
+            waveContinuation.finish()
+            playbackTask.cancel()
+        }
 
         var activeEmotion: SpeechEmotion = .neutral
         var pendingIrodoriText = ""
@@ -1790,7 +1804,9 @@ final class AudioProbe: ObservableObject {
                     if !emittedFirstIrodoriChunk {
                         shouldFlush = (endsSentence && plainText.count >= 4) || (endsClause && plainText.count >= 8) || plainText.count >= 18
                     } else {
-                        shouldFlush = (endsSentence && plainText.count >= 4) || plainText.count >= 24
+                        // Batch subsequent sentences more generously so Irodori Core ML is invoked fewer times
+                        // per reply (reduces per-call overhead and GPU contention with LLM).
+                        shouldFlush = (endsSentence && plainText.count >= 18) || plainText.count >= 48
                     }
                 }
                 if shouldFlush {
@@ -2207,6 +2223,23 @@ final class AudioProbe: ObservableObject {
                 "recommended_context_size": LLMGenerationSettings.recommendedContextSize(),
             ]
             let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+            sendHTTPAndClose(
+                LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
+                on: connection
+            )
+
+        case ("GET", "/api/transcripts"):
+            let entries = LocalDreamingMemoryManager.shared.recentTranscripts(limit: 60)
+            let payload: [[String: Any]] = entries.map {
+                [
+                    "id": $0.id,
+                    "date": $0.dateString,
+                    "timestamp": $0.timestamp,
+                    "user": $0.user,
+                    "assistant": $0.assistant,
+                ]
+            }
+            let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("[]".utf8)
             sendHTTPAndClose(
                 LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
                 on: connection
