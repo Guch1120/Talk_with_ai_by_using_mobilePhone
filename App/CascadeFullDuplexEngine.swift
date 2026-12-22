@@ -1407,7 +1407,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let pbSnap = playbackQueue?.outputEnvelopeSnapshot() ?? (isPlaying: false, envelopeDB: -120.0)
         if isAIBusy {
             aiBusyElapsedMs += durationMs
-            let clampedEcho = max(-76.0, min(-24.0, rmsDB))
+            let clampedEcho = max(noiseFloorDB, min(-24.0, rmsDB))
             if pbSnap.isPlaying {
                 if !wasPlaybackActive {
                     // Actual speaker audio just started: arm the hardware AEC convergence guard NOW
@@ -1426,7 +1426,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 // Only adapt aiEchoFloorDB while speaker is actually outputting audio so short pauses
                 // between TTS phrases never collapse the echo floor downward.
                 if rmsDB < aiEchoFloorDB + dynamicDelta {
-                    aiEchoFloorDB = aiEchoFloorDB * 0.90 + clampedEcho * 0.10
+                    aiEchoFloorDB = max(noiseFloorDB, aiEchoFloorDB * 0.90 + clampedEcho * 0.10)
                 }
             } else {
                 wasPlaybackActive = false
@@ -1443,7 +1443,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let learnedInterpThresh: Float = hasLearnedUserSpeech
             ? (aiEchoFloorDB + max(dynamicDelta + envelopeBoostDB, (userSpeechRefDB - aiEchoFloorDB) * effectiveUserRatio))
             : baseEchoThresh
-        let energyBargeInThreshold = max(-58.0, min(baseEchoThresh + 6.0, learnedInterpThresh))
+        let userFloorGuard: Float = (hasLearnedUserSpeech && pbSnap.isPlaying) ? (userSpeechRefDB - 7.0) : -58.0
+        let energyBargeInThreshold = max(-58.0, max(userFloorGuard, max(baseEchoThresh, learnedInterpThresh)))
         let aboveEchoFloor = (rmsDB >= energyBargeInThreshold)
         let strongEnergySpike = tuning.allowEnergyOnlyBargeIn && (rmsDB >= energyBargeInThreshold + 4.0)
 
