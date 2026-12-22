@@ -53,13 +53,26 @@ jobs:
           KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
           CERT_PATH="$RUNNER_TEMP/signing_cert.p12"
-          echo "$APPLE_SIGNING_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          CERT_PASS="$(printf '%s' "$APPLE_SIGNING_CERT_PASSWORD" | tr -d '\r\n')"
+          printf '%s' "$APPLE_SIGNING_CERT_P12_BASE64" | tr -d '\r\n' | base64 --decode > "$CERT_PATH"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$APPLE_SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          if ! security import "$CERT_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"; then
+            echo "Direct import failed; re-packing PKCS#12 with macOS-compatible 3DES/SHA1..."
+            PEM_PATH="$RUNNER_TEMP/signing_cert.pem"
+            COMPAT_P12="$RUNNER_TEMP/signing_cert_compat.p12"
+            (openssl pkcs12 -in "$CERT_PATH" -nodes -passin "pass:$CERT_PASS" -out "$PEM_PATH" 2>/dev/null \
+              || openssl pkcs12 -legacy -in "$CERT_PATH" -nodes -passin "pass:$CERT_PASS" -out "$PEM_PATH")
+            openssl pkcs12 -export -in "$PEM_PATH" -out "$COMPAT_P12" -passout "pass:$CERT_PASS" \
+              -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 2>/dev/null \
+              || openssl pkcs12 -export -legacy -in "$PEM_PATH" -out "$COMPAT_P12" -passout "pass:$CERT_PASS"
+            security import "$COMPAT_P12" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            rm -f "$PEM_PATH" "$COMPAT_P12"
+          fi
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
       - name: Cache IrodoriSpeechCpp (speech.cpp v0.20.0)
