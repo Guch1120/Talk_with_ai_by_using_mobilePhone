@@ -740,6 +740,7 @@ final class CascadeFullDuplexAudioEngine {
             // If the candidate turns out to be a short backchannel ("うん", "なるほど"), cough/noise,
             // or high-similarity AI voiceprint echo, we seamlessly resume AI speech.
             isSoftPauseVerifying = true
+            tapProcessor.setSoftPauseMode(true)
             playbackQueueBuffer.setSoftPaused(true)
             if isUsingAppleLiveASR {
                 startFreshRecognitionSession(flushPreRoll: true, maxPreRollMs: bargeInPreRoll)
@@ -748,9 +749,9 @@ final class CascadeFullDuplexAudioEngine {
             }
             softPauseCommitTask?.cancel()
             softPauseCommitTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(950))
+                try? await Task.sleep(for: .milliseconds(1400))
                 guard !Task.isCancelled, let self, self.isRunning, self.isSoftPauseVerifying else { return }
-                // Sustained speech past 950ms: commit as a real user barge-in.
+                // Sustained speech past 1400ms without finishing: commit as a real user barge-in.
                 self.commitSoftPauseAsRealBargeIn()
             }
             return
@@ -770,6 +771,7 @@ final class CascadeFullDuplexAudioEngine {
     private func commitSoftPauseAsRealBargeIn() {
         guard isSoftPauseVerifying else { return }
         isSoftPauseVerifying = false
+        tapProcessor.setSoftPauseMode(false)
         softPauseCommitTask?.cancel()
         softPauseCommitTask = nil
         playbackQueueBuffer.setSoftPaused(false)
@@ -779,6 +781,7 @@ final class CascadeFullDuplexAudioEngine {
 
     private func resumeFromSoftPause() {
         isSoftPauseVerifying = false
+        tapProcessor.setSoftPauseMode(false)
         softPauseCommitTask?.cancel()
         softPauseCommitTask = nil
         softPauseResumedCount += 1
@@ -1083,6 +1086,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var tuning = FullDuplexTuningParams()
 
     private var isAIBusy = false
+    private var isSoftPauseMode = false
     private var isUserSpeaking = false
     private var noiseFloorDB: Float = -55.0
     private var aiEchoFloorDB: Float = -58.0
@@ -1184,6 +1188,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.onVADChunk16k = onVADChunk16k
         self.onSmartTurnCheck = onSmartTurnCheck
         self.isAIBusy = false
+        self.isSoftPauseMode = false
         self.isUserSpeaking = false
         self.noiseFloorDB = -55.0
         self.aiEchoFloorDB = -58.0
@@ -1250,6 +1255,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         preRollDurationMs = 0
         utterancePCM16k.removeAll(keepingCapacity: false)
         isAIBusy = false
+        isSoftPauseMode = false
         isUserSpeaking = false
         speechOnsetMs = 0
         silenceDurationMs = 0
@@ -1271,6 +1277,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     func updateTuning(_ params: FullDuplexTuningParams) {
         lock.lock()
         self.tuning = params
+        lock.unlock()
+    }
+
+    func setSoftPauseMode(_ active: Bool) {
+        lock.lock()
+        self.isSoftPauseMode = active
         lock.unlock()
     }
 
@@ -1478,7 +1490,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             noiseFloorDB = noiseFloorDB * 0.94 + clamped * 0.06
         }
 
-        let speechThreshold = max(-56.0, noiseFloorDB + 8.5)
+        let speechThreshold = max(-62.0, noiseFloorDB + 7.5)
         let releaseThreshold = speechThreshold - 3.5
 
         // Learn the user's natural conversational speaking loudness (EMA) while they speak normally,
@@ -1624,8 +1636,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                     silenceDurationMs = 0
                     smartTurnTriggeredForPause = false
                 }
-                // Fallback end-of-turn timeout (slightly longer when Smart Turn says "still thinking").
-                let effectiveSilenceTimeout = smartTurnAvailable ? (endOfTurnSilenceMs + 500.0) : endOfTurnSilenceMs
+                // During Soft-Pause verification, commit quickly after 350ms of silence so short
+                // backchannels ("うん", "なるほど") or coughs immediately resume AI speech instead of
+                // hitting the 1400ms forced-barge-in timeout.
+                let effectiveSilenceTimeout: Double = isSoftPauseMode
+                    ? 350.0
+                    : (smartTurnAvailable ? (endOfTurnSilenceMs + 500.0) : endOfTurnSilenceMs)
                 if silenceDurationMs >= effectiveSilenceTimeout || speechActiveMs >= 15_000.0 {
                     isUserSpeaking = false
                     silenceDurationMs = 0

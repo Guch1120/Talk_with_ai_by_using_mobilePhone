@@ -1468,8 +1468,8 @@ private final class GGUFSession: @unchecked Sendable {
                             // First phrase: fast flush at natural punctuation, or snap to a clause particle boundary
                             // instead of cutting mid-word at a fixed character count.
                             shouldEmit = (pending.count >= 4 && (isHardPunct || isSoftPunct))
-                                || (pending.count >= 18 && isClauseBoundary)
-                                || pending.count >= 30
+                                || (pending.count >= 12 && isClauseBoundary)
+                                || pending.count >= 22
                         } else {
                             shouldEmit = (pending.count >= 6 && isHardPunct)
                                 || (pending.count >= 14 && isSoftPunct)
