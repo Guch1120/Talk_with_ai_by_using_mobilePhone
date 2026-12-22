@@ -23,7 +23,7 @@ for arg in "$@"; do
   esac
 done
 
-IMAGE_NAME="talkwithai-usb-installer:local"
+IMAGE_NAME="talkwithai-usb-installer:pymd3"
 if ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
   echo "[1/4] Building Docker USB installer image ($IMAGE_NAME)..."
   docker build -t "$IMAGE_NAME" -f scripts/dev/Dockerfile.usb-installer scripts/dev
@@ -53,11 +53,11 @@ if [ -z "$IPA_FILE" ]; then
   exit 1
 fi
 
-echo "[4/4] Installing $(basename "$IPA_FILE") onto USB iPhone via Docker..."
+echo "[4/4] Installing $(basename "$IPA_FILE") onto USB iPhone via Docker (pymobiledevice3)..."
 docker run --rm \
   -v /var/run/usbmuxd:/var/run/usbmuxd \
   -v /var/lib/lockdown:/var/lib/lockdown:ro \
   -v "$OUT_DIR":/ipa:ro \
-  "$IMAGE_NAME" -i "/ipa/$(basename "$IPA_FILE")"
+  "$IMAGE_NAME" apps install "/ipa/$(basename "$IPA_FILE")"
 
 echo "Done! App installed directly over USB."
