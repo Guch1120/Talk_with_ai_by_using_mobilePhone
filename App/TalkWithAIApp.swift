@@ -2026,6 +2026,15 @@ final class AudioProbe: ObservableObject {
         }
     }
 
+    private static func isLoopback(_ connection: NWConnection) -> Bool {
+        guard case .hostPort(let host, _) = connection.endpoint else { return false }
+        switch host {
+        case .ipv4(let address): return address.isLoopback
+        case .ipv6(let address): return address.isLoopback || (address.asIPv4?.isLoopback ?? false)
+        default: return false
+        }
+    }
+
     private func handleHTTPRequest(_ request: LocalHTTPRequest, on connection: NWConnection) {
         if request.method == "OPTIONS" {
             sendHTTPAndClose(
@@ -2141,6 +2150,9 @@ final class AudioProbe: ObservableObject {
                 if let reset = json["reset_overrides"] as? Bool, reset {
                     params = FullDuplexTuningParams()
                 }
+                if let v = json["echo_model_barge_in"] as? Bool { params.echoModelBargeIn = v }
+                if let v = (json["near_end_evidence_ms"] as? NSNumber)?.doubleValue { params.nearEndEvidenceMsOverride = max(30, min(390, v)) }
+                if let v = json["debug_tape"] as? Bool { params.debugTape = v }
                 if let v = (json["barge_in_hold_ms"] as? NSNumber)?.doubleValue { params.bargeInHoldMsOverride = v }
                 if let v = (json["barge_in_vad_threshold"] as? NSNumber)?.floatValue { params.bargeInVadThresholdOverride = v }
                 if let v = (json["barge_in_echo_delta_db"] as? NSNumber)?.floatValue { params.bargeInEchoDeltaDBOverride = v }
@@ -2208,10 +2220,11 @@ final class AudioProbe: ObservableObject {
 
         case ("GET", "/api/fullduplex/status"):
             let vpDiag = AIVoiceprintGuard.shared.diagnosticsSnapshot
+            let nearEnd = cascadeFullDuplexEngine.nearEndDiagnostics
             let payload: [String: Any] = [
                 "active": isCascadeFullDuplexActive,
                 "state": cascadeFullDuplexState.rawValue,
-                "aec_active": cascadeFullDuplexAECActive,
+                "aec_active": cascadeFullDuplexEngine.isVoiceProcessingActive,
                 "asr_mode": cascadeFullDuplexASRMode,
                 "turn_telemetry": cascadeFullDuplexTurnTelemetry,
                 "silero_vad_active": cascadeFullDuplexEngine.isSileroVADActive,
@@ -2225,6 +2238,13 @@ final class AudioProbe: ObservableObject {
                 "playback_envelope_db": cascadeFullDuplexEngine.debugDiagnostics.playbackEnvelopeDB,
                 "is_playback_active": cascadeFullDuplexEngine.debugDiagnostics.isPlaybackActive,
                 "last_barge_in_event": cascadeFullDuplexEngine.lastBargeInEvent,
+                "barge_in_log": cascadeFullDuplexEngine.bargeInLog,
+                "near_end_evidence_ms": nearEnd.evidenceMs,
+                "near_end_score": nearEnd.score,
+                "echo_leak_db": nearEnd.meanLeakDB,
+                "echo_model_converged": nearEnd.converged,
+                "echo_false_alarm_count": nearEnd.falseAlarmCount,
+                "neural_vad_in_use": nearEnd.neuralVADInUse,
                 "soft_pause_resumed_count": cascadeFullDuplexEngine.softPauseResumedCount,
                 "voiceprint_enrolled": vpDiag.enrolled,
                 "last_voiceprint_similarity": vpDiag.lastSimilarity,
@@ -2255,6 +2275,18 @@ final class AudioProbe: ObservableObject {
                 LocalHTTPBridge.makeResponse(contentType: "application/json; charset=utf-8", body: body),
                 on: connection
             )
+
+        case ("GET", "/api/duplex/tape"):
+            // Raw microphone audio: never serve it to the network, only over USB (which arrives as loopback).
+            let response: Data
+            if !Self.isLoopback(connection) {
+                response = LocalHTTPBridge.makeResponse(status: "403 Forbidden", contentType: "text/plain; charset=utf-8", body: Data("USB only".utf8))
+            } else if let wav = cascadeFullDuplexEngine.debugTapeWAV() {
+                response = LocalHTTPBridge.makeResponse(contentType: "audio/wav", body: wav)
+            } else {
+                response = LocalHTTPBridge.makeResponse(status: "404 Not Found", contentType: "text/plain; charset=utf-8", body: Data("Enable debug_tape first".utf8))
+            }
+            sendHTTPAndClose(response, on: connection)
 
         case ("POST", "/api/vap/bench"):
             Task { @MainActor in

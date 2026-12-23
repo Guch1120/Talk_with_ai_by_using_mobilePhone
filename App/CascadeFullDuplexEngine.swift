@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreML
 import FluidAudio
 import Foundation
 import Speech
@@ -72,6 +73,15 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Echo-model evidence (ms) of near-end sound required to interrupt the AI while it is audible.
+    var nearEndEvidenceMs: Double {
+        switch self {
+        case .low: return 180.0
+        case .medium: return 130.0
+        case .high: return 90.0
+        }
+    }
+
     /// Silero neural VAD speech probability required (alongside echo-floor energy check) for barge-in.
     var bargeInVadThreshold: Float {
         switch self {
@@ -108,6 +118,11 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
 /// Hot-reloadable tuning parameters for Full-Duplex VAD, Barge-In, and Smart Turn.
 /// Can be updated live over USB via `POST /api/tuning` without rebuilding the app.
 struct FullDuplexTuningParams: Sendable, Equatable {
+    /// true: learned echo-leak model decides barge-in during playback. false: previous RMS thresholds (for A/B).
+    var echoModelBargeIn: Bool = true
+    var nearEndEvidenceMsOverride: Double? = nil
+    /// Keeps the last 30 s of mic + playback in memory for `GET /api/duplex/tape` (USB only). Off by default.
+    var debugTape: Bool = false
     var bargeInHoldMsOverride: Double? = nil
     var bargeInVadThresholdOverride: Float? = nil
     var bargeInEchoDeltaDBOverride: Float? = nil
@@ -129,6 +144,9 @@ struct FullDuplexTuningParams: Sendable, Equatable {
 
     func toDictionary(sensitivity: BargeInSensitivity) -> [String: Any] {
         [
+            "echo_model_barge_in": echoModelBargeIn,
+            "near_end_evidence_ms": nearEndEvidenceMsOverride ?? sensitivity.nearEndEvidenceMs,
+            "debug_tape": debugTape,
             "barge_in_hold_ms": bargeInHoldMsOverride ?? sensitivity.bargeInHoldMs,
             "barge_in_vad_threshold": Double(bargeInVadThresholdOverride ?? sensitivity.bargeInVadThreshold),
             "barge_in_echo_delta_db": Double(bargeInEchoDeltaDBOverride ?? sensitivity.bargeInEchoDeltaDB),
@@ -196,10 +214,8 @@ final class CascadeFullDuplexAudioEngine {
     private var recognitionGeneration: UInt64 = 0
     private var pendingFinalContinuation: CheckedContinuation<String, Never>?
 
-    private var vadManager: VadManager?
-    private var vadStreamState: VadStreamState?
+    private var vadRunner: NeuralVADRunner?
     private var neuralWarmupTask: Task<Void, Never>?
-    private var vadInferenceTask: Task<Void, Never>?
     private var smartTurnCheckTask: Task<Void, Never>?
     private var vapLoopTask: Task<Void, Never>?
     private(set) var isSileroVADActive = false
@@ -214,6 +230,16 @@ final class CascadeFullDuplexAudioEngine {
     private var softPauseCommitTask: Task<Void, Never>?
     private(set) var tuningParams = FullDuplexTuningParams()
     var tapCallbackCount: Int { tapProcessor.tapCallbackCountSnapshot }
+    /// Most recent barge-in candidates and how each one was resolved, oldest first.
+    private(set) var bargeInLog: [String] = []
+    var nearEndDiagnostics: NearEndDiagnostics { tapProcessor.nearEndDiagnosticsSnapshot }
+    func debugTapeWAV() -> Data? { tapProcessor.debugTapeWAV() }
+
+    private func logBargeIn(_ outcome: String) {
+        bargeInLog.append("\(outcome) | \(lastBargeInEvent)")
+        if bargeInLog.count > 20 { bargeInLog.removeFirst() }
+    }
+
     var lastBargeInEvent: String { tapProcessor.lastBargeInEventSnapshot }
     var debugDiagnostics: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float, playbackEnvelopeDB: Float, isPlaybackActive: Bool) {
         let base = tapProcessor.debugDiagnosticsSnapshot
@@ -342,6 +368,9 @@ final class CascadeFullDuplexAudioEngine {
                 self.inputSinkNode = fallback.sink
                 self.playbackFormat = fallback.format
                 self.isVoiceProcessingActive = false
+                // Rebuilding reconfigured the processor, which forgets models that had already loaded.
+                self.tapProcessor.setNeuralVADAvailable(self.isSileroVADActive)
+                self.tapProcessor.setSmartTurnAvailable(self.isSmartTurnActive)
             }
         }
     }
@@ -360,11 +389,14 @@ final class CascadeFullDuplexAudioEngine {
             }
             guard let self else { return }
             do {
-                let manager = try await VadManager(config: VadConfig(defaultThreshold: 0.5))
+                let manager = try await VadManager(config: VadConfig(defaultThreshold: 0.5, computeUnits: .cpuOnly))
+                // CPU on purpose: on the Neural Engine this tiny model queues behind TTS exactly while the AI speaks.
                 guard !Task.isCancelled, self.isRunning else { return }
-                let state = await manager.makeStreamState()
-                self.vadManager = manager
-                self.vadStreamState = state
+                let processor = self.tapProcessor
+                self.vadRunner?.stop()
+                self.vadRunner = NeuralVADRunner(manager: manager) { processor.updateNeuralVAD(probability: $0) }
+                let runner = self.vadRunner
+                processor.setVADSink { runner?.submit($0) }
                 self.isSileroVADActive = true
                 self.vadInitError = ""
                 self.tapProcessor.setNeuralVADAvailable(true)
@@ -539,11 +571,6 @@ final class CascadeFullDuplexAudioEngine {
                     self?.onInputLevel?(level, floorDB)
                 }
             },
-            onVADChunk16k: { [weak self] chunk in
-                Task { @MainActor [weak self] in
-                    self?.enqueueSileroVADChunk(chunk)
-                }
-            },
             onSmartTurnCheck: { [weak self] trailing8s in
                 Task { @MainActor [weak self] in
                     self?.runSmartTurnCheck(samples16k: trailing8s)
@@ -608,8 +635,8 @@ final class CascadeFullDuplexAudioEngine {
         inputWatchdogTask = nil
         neuralWarmupTask?.cancel()
         neuralWarmupTask = nil
-        vadInferenceTask?.cancel()
-        vadInferenceTask = nil
+        vadRunner?.stop()
+        vadRunner = nil
         smartTurnCheckTask?.cancel()
         smartTurnCheckTask = nil
         vapLoopTask?.cancel()
@@ -620,7 +647,6 @@ final class CascadeFullDuplexAudioEngine {
         softPauseResumedCount = 0
         playbackMeterTask?.cancel()
         playbackMeterTask = nil
-        vadStreamState = nil
         onWarmupProgress?(nil, nil)
         stopPlaybackImmediately()
         cancelRecognitionSession()
@@ -758,23 +784,6 @@ final class CascadeFullDuplexAudioEngine {
         }
     }
 
-    private func enqueueSileroVADChunk(_ chunk: [Float]) {
-        guard isRunning, isSileroVADActive, let manager = vadManager, let state = vadStreamState else { return }
-        // Avoid piling up tasks if ANE is momentarily busy.
-        if vadInferenceTask != nil { return }
-        vadInferenceTask = Task { @MainActor [weak self] in
-            defer { self?.vadInferenceTask = nil }
-            do {
-                let result = try await manager.processStreamingChunk(chunk, state: state)
-                guard let self, self.isRunning else { return }
-                self.vadStreamState = result.state
-                self.tapProcessor.updateNeuralVAD(probability: result.probability)
-            } catch {
-                // Keep previous probability on transient error.
-            }
-        }
-    }
-
     private func runSmartTurnCheck(samples16k: [Float]) {
         guard isRunning, isSmartTurnActive else { return }
         smartTurnCheckTask?.cancel()
@@ -814,7 +823,9 @@ final class CascadeFullDuplexAudioEngine {
 
     private func handleDetectedBargeIn() {
         guard isRunning else { return }
-        let bargeInPreRoll = tuningParams.bargeInPreRollMs
+        // Reach back to where the interruption actually began; a fixed window clips the first syllable
+        // whenever detection took longer than the window.
+        let bargeInPreRoll = max(tuningParams.bargeInPreRollMs, tapProcessor.bargeInOnsetMsSnapshot + 120)
         if tuningParams.softPauseEnabled && playbackQueueBuffer.hasQueuedAudio {
             // Phase 2 Soft-Pause: mute playback in <10ms WITHOUT discarding the queue yet.
             // If the candidate turns out to be a short backchannel ("うん", "なるほど"), cough/noise,
@@ -837,6 +848,7 @@ final class CascadeFullDuplexAudioEngine {
             return
         }
 
+        logBargeIn("immediate")
         stopPlaybackImmediately()
         if isUsingAppleLiveASR {
             // Re-arm ASR with trimmed pre-roll audio so pure AI-only echo preceding user onset is dropped
@@ -850,6 +862,7 @@ final class CascadeFullDuplexAudioEngine {
 
     private func commitSoftPauseAsRealBargeIn() {
         guard isSoftPauseVerifying else { return }
+        logBargeIn("committed")
         isSoftPauseVerifying = false
         tapProcessor.setSoftPauseMode(false)
         softPauseCommitTask?.cancel()
@@ -865,9 +878,13 @@ final class CascadeFullDuplexAudioEngine {
         softPauseCommitTask?.cancel()
         softPauseCommitTask = nil
         softPauseResumedCount += 1
+        logBargeIn("resumed:\(reason)")
+        if reason == "empty_noise" || reason.hasPrefix("ai_voiceprint_echo") {
+            tapProcessor.learnFromFalseAlarm()
+        }
         cancelRecognitionSession()
         tapProcessor.setAIBusy(true)
-        playbackQueueBuffer.setSoftPaused(false)
+        playbackQueueBuffer.resumeRewinding()
         onSoftPauseResumed?(reason)
     }
 
@@ -889,7 +906,8 @@ final class CascadeFullDuplexAudioEngine {
                 let eval = AIVoiceprintGuard.shared.evaluateSoftPauseCandidate(
                     transcript: finalText,
                     pcm16kInt16: capturedPCM16k,
-                    peakRMSDB: diag.rmsDB,
+                    speechContinuedAfterPause: tapProcessor.speechContinuedAfterPause,
+                    peakRMSDB: tapProcessor.utterancePeakDBSnapshot,
                     userRefDB: diag.userSpeechDB,
                     voiceprintThreshold: tuningParams.voiceprintRejectThreshold
                 )
@@ -918,7 +936,8 @@ final class CascadeFullDuplexAudioEngine {
                 let eval = AIVoiceprintGuard.shared.evaluateSoftPauseCandidate(
                     transcript: "",
                     pcm16kInt16: capturedPCM16k,
-                    peakRMSDB: diag.rmsDB,
+                    speechContinuedAfterPause: tapProcessor.speechContinuedAfterPause,
+                    peakRMSDB: tapProcessor.utterancePeakDBSnapshot,
                     userRefDB: diag.userSpeechDB,
                     voiceprintThreshold: tuningParams.voiceprintRejectThreshold
                 )
@@ -941,12 +960,7 @@ final class CascadeFullDuplexAudioEngine {
 
     /// Resets Silero VAD's internal RNN hidden state between turns to prevent long-session drift.
     func resetSileroStateIfNeeded() {
-        guard isSileroVADActive, let manager = vadManager else { return }
-        Task { @MainActor [weak self] in
-            let fresh = await manager.makeStreamState()
-            guard let self, self.isRunning else { return }
-            self.vadStreamState = fresh
-        }
+        vadRunner?.resetState()
     }
 
     private func waitForFinalRecognition(timeoutMs: Int) async -> String {
@@ -1224,6 +1238,90 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     // Neural VAD (Silero via FluidAudio), MaAI VAP 2ch & Smart Turn v3.2 state
     private var neuralVADAvailable = false
     private var latestNeuralSpeechProb: Float = 0
+    private var recentNeuralProbs: [Float] = []
+    private var detector = NearEndSpeechDetector()
+    private var bargeInOnsetMs: Double = 0
+    private var utterancePeakDB: Float = -120
+    private var softPauseStartedUptime: TimeInterval = 0
+    private var softPauseMaxProb: Float = 0
+    private var tapeMic: [Float] = []
+    private var tapeRef: [Float] = []
+    private static let tapeCapacity = 30 * 16_000
+
+    var bargeInOnsetMsSnapshot: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return bargeInOnsetMs
+    }
+
+    var utterancePeakDBSnapshot: Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return utterancePeakDB
+    }
+
+    /// Whether speech was still heard once the AI had been silenced. Without a neural VAD nobody can say, so assume yes.
+    var speechContinuedAfterPause: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !neuralVADAvailable || softPauseMaxProb >= 0.5
+    }
+
+    var nearEndDiagnosticsSnapshot: NearEndDiagnostics {
+        lock.lock()
+        defer { lock.unlock() }
+        return NearEndDiagnostics(
+            evidenceMs: detector.evidenceMs, score: detector.score, meanLeakDB: detector.meanLeakDB,
+            converged: detector.isConverged, falseAlarmCount: detector.falseAlarmCount,
+            neuralVADInUse: neuralVADAvailable
+        )
+    }
+
+    func learnFromFalseAlarm() {
+        lock.lock()
+        detector.learnFromFalseAlarm()
+        lock.unlock()
+    }
+
+    func setVADSink(_ sink: @escaping @Sendable ([Float]) -> Void) {
+        lock.lock()
+        vadSink = sink
+        lock.unlock()
+    }
+
+    /// Stereo 16 kHz WAV: left = microphone after hardware AEC, right = rendered playback.
+    func debugTapeWAV() -> Data? {
+        lock.lock()
+        let mic = tapeMic, ref = tapeRef
+        lock.unlock()
+        let count = min(mic.count, ref.count)
+        guard count > 0 else { return nil }
+        var pcm = Data(capacity: count * 4)
+        let micStart = mic.count - count, refStart = ref.count - count
+        for i in 0..<count {
+            for sample in [mic[micStart + i], ref[refStart + i]] {
+                let value = Int16(max(-1, min(1, sample)) * 32767)
+                withUnsafeBytes(of: value.littleEndian) { pcm.append(contentsOf: $0) }
+            }
+        }
+        var wav = Data()
+        func append32(_ value: Int) { withUnsafeBytes(of: UInt32(value).littleEndian) { wav.append(contentsOf: $0) } }
+        func append16(_ value: Int) { withUnsafeBytes(of: UInt16(value).littleEndian) { wav.append(contentsOf: $0) } }
+        wav.append(contentsOf: "RIFF".utf8)
+        append32(36 + pcm.count)
+        wav.append(contentsOf: "WAVEfmt ".utf8)
+        append32(16)
+        append16(1)
+        append16(2)
+        append32(16_000)
+        append32(64_000)
+        append16(4)
+        append16(16)
+        wav.append(contentsOf: "data".utf8)
+        append32(pcm.count)
+        wav.append(pcm)
+        return wav
+    }
     private var latestVAPVadUser: Float = 0
     private var latestVAPPNowUser: Float = 0
     private var smartTurnAvailable = false
@@ -1233,7 +1331,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
 
     private var preRollBuffers: [AVAudioPCMBuffer] = []
     private var preRollDurationMs: Double = 0
-    private let maxPreRollMs: Double = 450.0
+    private let maxPreRollMs: Double = 800.0
+    private let normalPreRollMs: Double = 450.0
 
     // Accumulated 16 kHz mono Int16 PCM for the current utterance (max ~30s = 960 KB).
     private var utterancePCM16k = Data()
@@ -1246,7 +1345,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var onSpeechEnd: (@Sendable (Data) -> Void)?
     private var onBargeIn: (@Sendable () -> Void)?
     private var onLevel: (@Sendable (Float, Float) -> Void)?
-    private var onVADChunk16k: (@Sendable ([Float]) -> Void)?
+    private var vadSink: (@Sendable ([Float]) -> Void)?
     private var onSmartTurnCheck: (@Sendable ([Float]) -> Void)?
 
     var isAIBusySnapshot: Bool {
@@ -1263,7 +1362,6 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         onSpeechEnd: @escaping @Sendable (Data) -> Void,
         onBargeIn: @escaping @Sendable () -> Void,
         onLevel: @escaping @Sendable (Float, Float) -> Void,
-        onVADChunk16k: @escaping @Sendable ([Float]) -> Void,
         onSmartTurnCheck: @escaping @Sendable ([Float]) -> Void
     ) {
         lock.lock()
@@ -1275,7 +1373,6 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.onSpeechEnd = onSpeechEnd
         self.onBargeIn = onBargeIn
         self.onLevel = onLevel
-        self.onVADChunk16k = onVADChunk16k
         self.onSmartTurnCheck = onSmartTurnCheck
         self.isAIBusy = false
         self.isSoftPauseMode = false
@@ -1295,6 +1392,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.tapCallbackCount = 0
         self.neuralVADAvailable = false
         self.latestNeuralSpeechProb = 0
+        self.recentNeuralProbs.removeAll()
+        self.detector = NearEndSpeechDetector()
+        self.bargeInOnsetMs = 0
+        self.lastBargeInEvent = ""
+        self.tapeMic.removeAll()
+        self.tapeRef.removeAll()
         self.smartTurnAvailable = false
         self.smartTurnTriggeredForPause = false
         self.vadAccumulator16k.removeAll(keepingCapacity: false)
@@ -1314,6 +1417,12 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     func updateNeuralVAD(probability: Float) {
         lock.lock()
         latestNeuralSpeechProb = probability
+        recentNeuralProbs.append(probability)
+        if recentNeuralProbs.count > 3 { recentNeuralProbs.removeFirst() }
+        // Each result covers the trailing 256 ms; skip those still dominated by audio from before the pause.
+        if isSoftPauseMode && ProcessInfo.processInfo.systemUptime - softPauseStartedUptime >= 0.2 {
+            softPauseMaxProb = max(softPauseMaxProb, probability)
+        }
         lock.unlock()
     }
 
@@ -1393,6 +1502,10 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     func setSoftPauseMode(_ active: Bool) {
         lock.lock()
         self.isSoftPauseMode = active
+        if active {
+            softPauseStartedUptime = ProcessInfo.processInfo.systemUptime
+            softPauseMaxProb = 0
+        }
         lock.unlock()
     }
 
@@ -1411,6 +1524,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             self.silenceDurationMs = 0
             self.bargeInHoldAccumMs = 0
             self.aiBusyElapsedMs = 0
+            self.detector.resetEvidence()
             self.playbackActiveElapsedMs = 0
             self.wasPlaybackActive = false
             // Reset AI echo floor to current ambient noise floor so energy-based barge-in adapts quickly.
@@ -1441,9 +1555,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     }
 
     private func slicePreRollLocked(maxMs: Double?) -> [AVAudioPCMBuffer] {
-        guard let maxMs, maxMs > 0, !preRollBuffers.isEmpty else {
-            return preRollBuffers
-        }
+        let maxMs = maxMs ?? normalPreRollMs
         var accMs: Double = 0
         var selected: [AVAudioPCMBuffer] = []
         for buf in preRollBuffers.reversed() {
@@ -1526,7 +1638,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         var triggerSpeechEnd: ((@Sendable (Data) -> Void), Data)?
         var triggerBargeIn: (@Sendable () -> Void)?
         var triggerLevel: (@Sendable (Float, Float) -> Void)?
-        var triggerVADChunk: ((@Sendable ([Float]) -> Void), [Float])?
+        var triggerVADSink: (@Sendable ([Float]) -> Void)?
+        var vadChunks: [[Float]] = []
         var triggerSmartTurn: ((@Sendable ([Float]) -> Void), [Float])?
         var reportedLevel: Float = 0
         var reportedFloor: Float = -58
@@ -1540,28 +1653,48 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         latestRMSDB = rmsDB
         let durationMs = (Double(frameLength) / sampleRate) * 1000.0
 
-        // Feed 16 kHz Float32 ring buffer (trailing 8s for Smart Turn v3.2) and 4096-sample Silero VAD chunks.
+        // Feed 16 kHz Float32 ring buffer (trailing 8s for Smart Turn v3.2) and overlapping Silero VAD windows.
         if !float16kSamples.isEmpty {
             ringBuffer8s16k.append(contentsOf: float16kSamples)
             if ringBuffer8s16k.count > SmartTurnCoreMLEngine.windowSamples {
                 ringBuffer8s16k.removeFirst(ringBuffer8s16k.count - SmartTurnCoreMLEngine.windowSamples)
             }
-            if neuralVADAvailable, let onVADChunk16k {
-                vadAccumulator16k.append(contentsOf: float16kSamples)
-                if vadAccumulator16k.count >= VadManager.chunkSize {
+            let ref = playbackQueue?.drainRendered16k() ?? []
+            if tuning.debugTape {
+                tapeMic.append(contentsOf: float16kSamples)
+                tapeRef.append(contentsOf: ref)
+                // Trim in 1 s steps; trimming every callback would shift 30 s of samples each time.
+                if tapeMic.count > Self.tapeCapacity + 16_000 { tapeMic.removeFirst(16_000) }
+                if tapeRef.count > Self.tapeCapacity + 16_000 { tapeRef.removeFirst(16_000) }
+            } else if !tapeMic.isEmpty {
+                tapeMic.removeAll()
+                tapeRef.removeAll()
+            }
+            // Echo-suppressed audio, so Silero judges the residual human voice rather than the AI's own.
+            let cleaned = detector.process(mic: float16kSamples, ref: ref, learn: !isUserSpeaking)
+            if neuralVADAvailable, let vadSink {
+                vadAccumulator16k.append(contentsOf: tuning.echoModelBargeIn ? cleaned : float16kSamples)
+                // Slide the 256 ms window by 64 ms: waiting for a full new chunk would add up to 256 ms.
+                while vadAccumulator16k.count >= VadManager.chunkSize {
                     let rawChunk = Array(vadAccumulator16k.prefix(VadManager.chunkSize))
-                    vadAccumulator16k.removeFirst(VadManager.chunkSize)
-                    // During AI playback, apply a modest 3.5x soft-gain cap so quiet VoiceProcessingIO human speech
-                    // (~ -51 dB) still triggers Silero VAD reliably without over-amplifying faint -66 dB echo.
-                    let vadChunk = isAIBusy
-                        ? applySoftGainForVAD(rawChunk, maxGainOverride: 3.5)
-                        : applySoftGainForVAD(rawChunk)
-                    triggerVADChunk = (onVADChunk16k, vadChunk)
+                    vadAccumulator16k.removeFirst(NeuralVADRunner.hop)
+                    let vadChunk: [Float]
+                    if !isAIBusy {
+                        vadChunk = applySoftGainForVAD(rawChunk)
+                    } else if tuning.echoModelBargeIn {
+                        // Fixed gain that puts this user's usual level where Silero expects speech.
+                        let gain = max(1, min(16, 0.05 / powf(10, userSpeechRefDB / 20)))
+                        vadChunk = rawChunk.map { tanhf($0 * gain) }
+                    } else {
+                        vadChunk = applySoftGainForVAD(rawChunk, maxGainOverride: 3.5)
+                    }
+                    vadChunks.append(vadChunk)
                 }
+                if !vadChunks.isEmpty { triggerVADSink = vadSink }
             }
         }
 
-        // Maintain pre-roll ring buffer (last ~450ms).
+        // Maintain pre-roll ring buffer (last ~800ms).
         if let bufferCopy {
             preRollBuffers.append(bufferCopy)
             preRollDurationMs += durationMs
@@ -1630,10 +1763,13 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                     playbackActiveElapsedMs = 0
                 }
                 playbackActiveElapsedMs += durationMs
-                if playbackActiveElapsedMs <= tuning.aiPlaybackEchoGuardMs {
+                if !tuning.echoModelBargeIn && playbackActiveElapsedMs <= tuning.aiPlaybackEchoGuardMs {
                     aiEchoFloorDB = max(aiEchoFloorDB, clampedEcho)
                     bargeInHoldAccumMs = 0
                     lock.unlock()
+                    if let triggerVADSink {
+                        for chunk in vadChunks { triggerVADSink(chunk) }
+                    }
                     triggerLevel?(reportedLevel, reportedFloor)
                     return
                 }
@@ -1684,14 +1820,30 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         }
 
         if isAIBusy {
-            if bargeInConditionMet {
+            let useEchoModel = tuning.echoModelBargeIn && pbSnap.isPlaying
+            let evidenceNeeded = tuning.nearEndEvidenceMsOverride ?? sensitivity.nearEndEvidenceMs
+            let nearEndConfirmed: Bool
+            if neuralVADAvailable {
+                nearEndConfirmed = detector.evidenceMs >= evidenceNeeded
+                    && (recentNeuralProbs.max() ?? 0) >= effectiveBargeInVad
+            } else {
+                nearEndConfirmed = detector.evidenceMs >= evidenceNeeded * 2
+            }
+            if useEchoModel ? (detector.isConverged && nearEndConfirmed) : bargeInConditionMet {
                 bargeInHoldAccumMs += durationMs
-                if bargeInHoldAccumMs >= effectiveHoldMs {
+                if useEchoModel || bargeInHoldAccumMs >= effectiveHoldMs {
                     lastBargeInEvent = String(
                         format: "rms=%.1fdB thresh=%.1fdB echo=%.1fdB pbEnv=%.1fdB pbActive=%@ silero=%.2f hold=%.0fms",
                         rmsDB, energyBargeInThreshold, aiEchoFloorDB, pbSnap.envelopeDB,
-                        pbSnap.isPlaying ? "true" : "false", latestNeuralSpeechProb, bargeInHoldAccumMs
+                        pbSnap.isPlaying ? "true" : "false", recentNeuralProbs.max() ?? 0, bargeInHoldAccumMs
+                    ) + String(
+                        format: " mode=%@ evidence=%.0fms onset=%.0fms leak=%.1fdB vad=%@",
+                        useEchoModel ? "echo_model" : "rms", detector.evidenceMs, detector.onsetAgeMs,
+                        detector.meanLeakDB, neuralVADAvailable ? "silero" : "none"
                     )
+                    bargeInOnsetMs = useEchoModel ? detector.onsetAgeMs : bargeInHoldAccumMs
+                    detector.markTriggered()
+                    utterancePeakDB = rmsDB
                     isAIBusy = false
                     isUserSpeaking = true
                     bargeInHoldAccumMs = 0
@@ -1712,9 +1864,10 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                         silenceDurationMs = 0
                         speechOnsetMs = 0
                         speechActiveMs = 0
+                        utterancePeakDB = rmsDB
                         smartTurnTriggeredForPause = false
                         utterancePCM16k.removeAll(keepingCapacity: true)
-                        for buf in preRollBuffers {
+                        for buf in slicePreRollLocked(maxMs: nil) {
                             appendDownsampled16kInt16(from: buf, into: &utterancePCM16k)
                         }
                         triggerSpeechStart = onSpeechStart
@@ -1724,6 +1877,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                 }
             } else {
                 speechActiveMs += durationMs
+                utterancePeakDB = max(utterancePeakDB, rmsDB)
                 asrTarget = recognitionRequest
                 if let bufferCopy, utterancePCM16k.count < maxUtterancePCMBytes {
                     appendDownsampled16kInt16(from: bufferCopy, into: &utterancePCM16k)
@@ -1784,8 +1938,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         }
 
         triggerSpeechStart?()
-        if let (vadHandler, chunk) = triggerVADChunk {
-            vadHandler(chunk)
+        if let triggerVADSink {
+            for chunk in vadChunks { triggerVADSink(chunk) }
         }
         if let (turnHandler, window) = triggerSmartTurn {
             turnHandler(window)
@@ -1904,6 +2058,67 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     }
 }
 
+struct NearEndDiagnostics: Sendable {
+    let evidenceMs: Double
+    let score: Float
+    let meanLeakDB: Float
+    let converged: Bool
+    let falseAlarmCount: Int
+    let neuralVADInUse: Bool
+}
+
+/// Runs Silero off the main actor so UI work cannot delay barge-in.
+/// Windows overlap by 192 ms, so four recurrent states take turns: each one sees contiguous audio.
+private final class NeuralVADRunner: @unchecked Sendable {
+    static let hop = VadManager.chunkSize / streamCount
+    private static let streamCount = 4
+
+    private enum Job: Sendable {
+        case chunk([Float], stream: Int)
+        case reset
+    }
+
+    private let continuation: AsyncStream<Job>.Continuation
+    private let task: Task<Void, Never>
+    private let lock = NSLock()
+    private var nextStream = 0
+
+    init(manager: VadManager, onProbability: @escaping @Sendable (Float) -> Void) {
+        // Bounded: if inference ever falls behind, stale audio is worthless.
+        let (jobs, continuation) = AsyncStream<Job>.makeStream(bufferingPolicy: .bufferingNewest(8))
+        self.continuation = continuation
+        task = Task.detached(priority: .userInitiated) {
+            var states = [VadStreamState](repeating: .initial(), count: Self.streamCount)
+            for await job in jobs {
+                switch job {
+                case .reset:
+                    states = [VadStreamState](repeating: .initial(), count: Self.streamCount)
+                case .chunk(let samples, let stream):
+                    guard let result = try? await manager.processStreamingChunk(samples, state: states[stream]) else { continue }
+                    guard !Task.isCancelled else { return }
+                    states[stream] = result.state
+                    onProbability(result.probability)
+                }
+            }
+        }
+    }
+
+    func submit(_ chunk: [Float]) {
+        lock.lock()
+        let stream = nextStream
+        nextStream = (nextStream + 1) % Self.streamCount
+        lock.unlock()
+        continuation.yield(.chunk(chunk, stream: stream))
+    }
+
+    func resetState() { continuation.yield(.reset) }
+
+    func stop() {
+        continuation.finish()
+        task.cancel()
+    }
+}
+
 private final class PlaybackLevelTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var lastReport: TimeInterval = 0
@@ -1954,10 +2169,17 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
     private var aiRing5s16k: [Float] = []
     private var aiRingWriteIdx: Int = 0
     private let aiRingCapacity: Int = MaAIVAPCoreMLEngine.windowSamples
+    private var decimationPhase: Double = 0
+    private var decimationSum: Float = 0
+    private var decimationCount: Float = 0
+    private var rendered16k: [Float] = []
+    private static let renderedCapacity = 16_000
 
     func setOutputSampleRate(_ rate: Double) {
         lock.lock()
         outputSampleRate = max(16_000.0, rate)
+        rendered16k.removeAll()
+        rendered16k.reserveCapacity(Self.renderedCapacity)
         if aiRing5s16k.count != aiRingCapacity {
             aiRing5s16k = [Float](repeating: 0, count: aiRingCapacity)
             aiRingWriteIdx = 0
@@ -1980,14 +2202,54 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
 
     private func appendRenderedToAIRingLocked(ptr: UnsafePointer<Float>?, count: Int) {
         guard aiRing5s16k.count == aiRingCapacity, count > 0 else { return }
-        let step = max(1, Int((outputSampleRate / 16_000.0).rounded()))
-        var i = 0
-        while i < count {
-            aiRing5s16k[aiRingWriteIdx] = ptr?[i] ?? 0
+        for i in 0..<count {
+            decimationSum += ptr?[i] ?? 0
+            decimationCount += 1
+            decimationPhase += 16_000
+            guard decimationPhase >= outputSampleRate else { continue }
+            decimationPhase -= outputSampleRate
+            let sample = decimationSum / decimationCount
+            decimationSum = 0
+            decimationCount = 0
+            aiRing5s16k[aiRingWriteIdx] = sample
             aiRingWriteIdx += 1
             if aiRingWriteIdx >= aiRingCapacity { aiRingWriteIdx = 0 }
-            i += step
+            if rendered16k.count < Self.renderedCapacity { rendered16k.append(sample) }
         }
+    }
+
+    /// Playback rendered since the previous call, at 16 kHz.
+    func drainRendered16k() -> [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = rendered16k
+        rendered16k.removeAll(keepingCapacity: true)
+        return out
+    }
+
+    /// Resumes a soft pause from the last quiet moment, so the AI does not restart mid-syllable.
+    func resumeRewinding() {
+        lock.lock()
+        if isSoftPaused, !chunks.isEmpty {
+            let block = max(1, Int(outputSampleRate * 0.01))
+            let end = chunks[0].offset
+            let earliest = max(0, end - Int(outputSampleRate * 0.7))
+            var quietest = earliest
+            var lowest = Float.greatestFiniteMagnitude
+            var pos = earliest
+            while pos + block <= end {
+                var energy: Float = 0
+                for i in pos..<(pos + block) { energy += chunks[0].samples[i] * chunks[0].samples[i] }
+                if energy <= lowest {
+                    lowest = energy
+                    quietest = pos
+                }
+                pos += block
+            }
+            chunks[0].offset = quietest
+        }
+        isSoftPaused = false
+        lock.unlock()
     }
 
     var hasQueuedAudio: Bool {

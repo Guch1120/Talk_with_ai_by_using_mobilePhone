@@ -94,12 +94,15 @@ final class AIVoiceprintGuard: @unchecked Sendable {
     func evaluateSoftPauseCandidate(
         transcript: String,
         pcm16kInt16: Data,
+        speechContinuedAfterPause: Bool,
         peakRMSDB: Float,
         userRefDB: Float,
         voiceprintThreshold: Float
     ) -> (shouldResumeAI: Bool, similarity: Float, reason: String) {
         let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty && pcm16kInt16.count < 12_800 {
+        // Playback has been silent since the pause, so a real speaker would still have been audible.
+        // (Clip length cannot decide this: pre-roll plus trailing silence alone exceed 500 ms.)
+        if trimmed.isEmpty && !speechContinuedAfterPause {
             recordDecision("empty_noise", sim: 0)
             return (true, 0, "empty_noise")
         }
