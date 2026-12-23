@@ -706,10 +706,17 @@ private struct ModelLoadingOverlay: View {
                     }
                     .padding(.top, 2)
 
-                    Text("メモリにロードしています。\n完了までそのままお待ちください。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                    if elapsed >= 15.0 {
+                        Text("初回またはアップデート直後の ANE 最適化中です。\n最大 1〜2 分ほどかかる場合がありますが、次回以降は数秒で完了します。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .multilineTextAlignment(.center)
+                    } else {
+                        Text("メモリにロードしています。\n完了までそのままお待ちください。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 22)

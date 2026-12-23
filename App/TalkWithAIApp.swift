@@ -301,14 +301,16 @@ final class AudioProbe: ObservableObject {
     }
 
     func loadAllPendingModels() async {
+        // Load TTS first while RAM is maximally free so Core ML ANE initialization / e5rt caching runs fastest,
+        // then ASR, and finally the large LLM.
+        if !skipDeviceTTSForUSB, speechModels.needsTTSLoad {
+            await speechModels.loadActiveTTS()
+        }
         if !useDirectAudioInput, speechModels.needsASRLoad {
             await speechModels.loadActiveASR()
         }
         if needsLLMLoad {
             await loadActiveLLM()
-        }
-        if !skipDeviceTTSForUSB, speechModels.needsTTSLoad {
-            await speechModels.loadActiveTTS()
         }
     }
 
