@@ -178,6 +178,8 @@ final class AudioProbe: ObservableObject {
     private var cascadeFullDuplexTurnGeneration: UInt64 = 0
     private var cascadeFullDuplexActiveUserText: String?
     private var cascadeFullDuplexSpokenSoFar = ""
+    /// Per-phrase timing of recent replies, to see whether pauses come from the LLM or from TTS.
+    private var chunkTimeline: [String] = []
 
     @Published private(set) var modelStatus = FileManager.default.fileExists(
         atPath: LocalLanguageModel.modelURL.path
@@ -1742,6 +1744,7 @@ final class AudioProbe: ObservableObject {
         var firstLLMPhraseSeconds: Double?
         var firstTTSSynthesisSeconds: Double?
         let playbackTask = Task { @MainActor in
+            var lastPlayEnd: TimeInterval?
             for await item in waveStream {
                 try Task.checkCancellation()
                 guard self.cascadeFullDuplexEngine.currentPlaybackEpoch == turnPlaybackEpoch else {
@@ -1761,6 +1764,11 @@ final class AudioProbe: ObservableObject {
                 if !item.displayChunk.isEmpty {
                     self.cascadeFullDuplexSpokenSoFar += item.displayChunk
                 }
+                let playStart = ProcessInfo.processInfo.systemUptime
+                self.chunkTimeline.append(String(
+                    format: "play@%.2fs gap=%.2fs", playStart - turnStart, lastPlayEnd.map { playStart - $0 } ?? 0
+                ))
+                defer { lastPlayEnd = ProcessInfo.processInfo.systemUptime }
                 try await self.cascadeFullDuplexEngine.playWAVChunk(
                     item.wav,
                     emotion: isIrodoriNativeEmotion ? .neutral : item.emotion,
@@ -1837,6 +1845,13 @@ final class AudioProbe: ObservableObject {
                     }
                     let ttsStart = ProcessInfo.processInfo.systemUptime
                     let wav = try await synthesizeTurn(chunk, emotion: activeEmotion)
+                    let ttsEnd = ProcessInfo.processInfo.systemUptime
+                    chunkTimeline.append(String(
+                        format: "text@%.2fs tts=%.2fs ready@%.2fs audio=%.2fs chars=%d",
+                        ttsStart - turnStart, ttsEnd - ttsStart, ttsEnd - turnStart,
+                        Self.wavSeconds(wav), plainText.count
+                    ))
+                    if chunkTimeline.count > 60 { chunkTimeline.removeFirst() }
                     if firstTTSSynthesisSeconds == nil {
                         firstTTSSynthesisSeconds = ProcessInfo.processInfo.systemUptime - ttsStart
                     }
@@ -2026,6 +2041,13 @@ final class AudioProbe: ObservableObject {
         }
     }
 
+    private static func wavSeconds(_ wav: Data) -> Double {
+        guard wav.count > 44 else { return 0 }
+        let start = wav.startIndex
+        let byteRate = (0..<4).reduce(0) { $0 | Int(wav[start + 28 + $1]) << (8 * $1) }
+        return byteRate > 0 ? Double(wav.count - 44) / Double(byteRate) : 0
+    }
+
     private static func isLoopback(_ connection: NWConnection) -> Bool {
         guard case .hostPort(let host, _) = connection.endpoint else { return false }
         switch host {
@@ -2152,6 +2174,7 @@ final class AudioProbe: ObservableObject {
                 }
                 if let v = json["echo_model_barge_in"] as? Bool { params.echoModelBargeIn = v }
                 if let v = (json["near_end_evidence_ms"] as? NSNumber)?.doubleValue { params.nearEndEvidenceMsOverride = max(30, min(390, v)) }
+                if let v = json["linear_aec"] as? Bool { params.linearAEC = v }
                 if let v = json["debug_tape"] as? Bool { params.debugTape = v }
                 if let v = (json["barge_in_hold_ms"] as? NSNumber)?.doubleValue { params.bargeInHoldMsOverride = v }
                 if let v = (json["barge_in_vad_threshold"] as? NSNumber)?.floatValue { params.bargeInVadThresholdOverride = v }
@@ -2238,6 +2261,9 @@ final class AudioProbe: ObservableObject {
                 "playback_envelope_db": cascadeFullDuplexEngine.debugDiagnostics.playbackEnvelopeDB,
                 "is_playback_active": cascadeFullDuplexEngine.debugDiagnostics.isPlaybackActive,
                 "last_barge_in_event": cascadeFullDuplexEngine.lastBargeInEvent,
+                "audio_start_log": cascadeFullDuplexEngine.audioStartLog,
+                "linear_aec_reduction_db": nearEnd.linearAECReductionDB,
+                "chunk_timeline": chunkTimeline,
                 "barge_in_log": cascadeFullDuplexEngine.bargeInLog,
                 "near_end_evidence_ms": nearEnd.evidenceMs,
                 "near_end_score": nearEnd.score,

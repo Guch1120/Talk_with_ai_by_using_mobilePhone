@@ -22,13 +22,13 @@ class Silero:
 rng=np.random.default_rng(1)
 def rir(rt=.35,n=6400,delay=640):
     h=rng.standard_normal(n)*np.exp(-6.9*np.arange(n)/SR/rt); h[0]=3; h/=np.sqrt((h**2).sum()); return np.concatenate([np.zeros(delay),h])
-def make(dur=80,resid=-35,user=None,taps=False,jump=0,noise=-75,rt=.35,reflv=-20):
+def make(dur=80,resid=-35,user=None,taps=False,jump=0,noise=-75,rt=.35,reflv=-20,wob=1):
     ref=np.concatenate([load("silero_en.wav"),load("jfk.wav"),load("ko.wav")]); ref=setdb(ref,reflv)
     ref=np.tile(ref,int(np.ceil(dur*SR/len(ref))))[:dur*SR]
     drive=np.tanh(ref*4)/4*.6+ref*.4                       # loudspeaker nonlinearity
     e=fftconvolve(drive,rir(rt))[:len(ref)]; e*=10**(resid/20)
     t=np.arange(len(e))/SR
-    e*=10**((3*np.sin(2*np.pi*t/3.1)+2*np.sin(2*np.pi*t/.7))/20)  # AEC convergence wobble
+    e*=10**(wob*(3*np.sin(2*np.pi*t/3.1)+2*np.sin(2*np.pi*t/.7))/20)  # AEC convergence wobble
     if jump: e[len(e)//2:]*=10**(jump/20)
     mic=e+rng.standard_normal(len(e))*10**(noise/20)
     ev=[]
@@ -41,17 +41,17 @@ def make(dur=80,resid=-35,user=None,taps=False,jump=0,noise=-75,rt=.35,reflv=-20
         for s in np.arange(3,dur-1,.23):
             a=int((s+rng.uniform(-.05,.05))*SR); n=400; c=rng.standard_normal(n)*np.exp(-np.arange(n)/60); mic[a:a+n]+=c*10**(rng.uniform(-42,-32)/20)
     return ref.astype(np.float32),mic.astype(np.float32),ev
-def new(ref,mic,ref_user=-48.,hold=130,thr=.48,gain=None):
-    p=subprocess.Popen([f"{S}/sim/detsim"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+def new(ref,mic,ref_user=-48.,hold=130,thr=.48,gain=None,aec=True):
+    p=subprocess.Popen([f"{S}/sim/detsim"]+([] if aec else ["--no-aec"]),stdin=subprocess.PIPE,stdout=subprocess.PIPE)
     sil=Silero(); probs=[0.]*8; trig=[]; mute=-1; g=gain or min(16,.05/10**(ref_user/20)); n=len(mic)//H; leak=0; pmax=0
     for i in range(n):
         t=i*H/SR
         p.stdin.write(b"\0"+mic[i*H:i*H+H].tobytes()+ref[i*H:i*H+H].tobytes()); p.stdin.flush()
-        o=np.frombuffer(p.stdout.read((H+4)*4),np.float32); probs=(probs+sil(o[:H],g))[-14:]  # 64ms hop + 256ms window + hold
-        leak=o[H+3]
+        o=np.frombuffer(p.stdout.read((2*H+5)*4),np.float32); probs=(probs+sil(o[:H],g))[-14:]  # 64ms hop + 256ms window + hold
+        leak=o[2*H+3]
         if t<mute: continue
-        if o[H]>=hold and max(probs[:-2])>=thr and t>.7:
-            trig.append((t,o[H+2])); mute=t+2.2; p.stdin.write(b"\2")
+        if o[2*H]>=hold and max(probs[:-2])>=thr and t>.7:
+            trig.append((t,o[2*H+2])); mute=t+2.2; p.stdin.write(b"\2")
             if not any(a-.1<=t<=a+2 for a in EV): p.stdin.write(b"\1")
     p.stdin.close(); p.wait(); return trig,leak
 def legacy(ref,mic,ref_user=-48.4,thr=.48):
@@ -80,7 +80,8 @@ def score(tr,ev):
         if k: hit+=1; lat.append(k[0]-a); used.add(k[0])
     return hit,len(tr)-len(used),(np.median(lat)*1000 if lat else float('nan'))
 SC={"echo only":{}, "user -48":dict(user=-48), "user -54":dict(user=-54), "louder TTS, user -48":dict(user=-48,reflv=-14), "poor AEC -28,user -48":dict(user=-48,resid=-28),
-"volume +10dB mid,echo":dict(jump=10), "volume +10dB,user -44":dict(jump=10,user=-44),"taps while AI talks":dict(taps=True),"noisy room -58,user -46":dict(noise=-58,user=-46),"noisy room, echo":dict(noise=-58),"reverberant .8s echo":dict(rt=.8),"reverberant,user -48":dict(rt=.8,user=-48)}
+"volume +10dB mid,echo":dict(jump=10), "volume +10dB,user -44":dict(jump=10,user=-44),"taps while AI talks":dict(taps=True),"noisy room -58,user -46":dict(noise=-58,user=-46),"noisy room, echo":dict(noise=-58),"reverberant .8s echo":dict(rt=.8),"reverberant,user -48":dict(rt=.8,user=-48),
+"NO hw AEC, echo":dict(resid=-14,wob=0),"NO hw AEC, user -48":dict(resid=-14,wob=0,user=-48)}
 if __name__=="__main__":
     print(f"{'scenario':28s} {'old hit/false/ms':>22s} {'new hit/false/ms':>22s}")
     for k,v in SC.items():

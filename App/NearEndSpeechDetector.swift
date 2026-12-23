@@ -188,7 +188,8 @@ struct NearEndSpeechDetector {
             // without ever being confirmed as speech that the echo path itself must have changed.
             let suspected = evidenceMs > 48 && saturatedMs < 1500
             if !suspected {
-                let step: Float = learnedMs < 1500 ? 2.0 : 0.25
+                // Stay quick for the first seconds: the echo canceller is still converging, so the leak keeps falling.
+                let step: Float = learnedMs < 1500 ? 2.0 : (learnedMs < 10_000 ? 0.5 : 0.25)
                 for b in 0..<Self.bandCount where ratios[b] > -119 {
                     // At the noise floor the ratio is only an upper bound on the leak: it may lower the estimate, never raise it.
                     if ratios[b] > leakDB[b] && mic[b] < 4 * noise[b] { continue }

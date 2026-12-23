@@ -121,6 +121,8 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     /// true: learned echo-leak model decides barge-in during playback. false: previous RMS thresholds (for A/B).
     var echoModelBargeIn: Bool = true
     var nearEndEvidenceMsOverride: Double? = nil
+    /// Subtract linearly predictable echo in the app, on top of whatever iOS cancels.
+    var linearAEC: Bool = true
     /// Keeps the last 30 s of mic + playback in memory for `GET /api/duplex/tape` (USB only). Off by default.
     var debugTape: Bool = false
     var bargeInHoldMsOverride: Double? = nil
@@ -147,6 +149,7 @@ struct FullDuplexTuningParams: Sendable, Equatable {
             "echo_model_barge_in": echoModelBargeIn,
             "near_end_evidence_ms": nearEndEvidenceMsOverride ?? sensitivity.nearEndEvidenceMs,
             "debug_tape": debugTape,
+            "linear_aec": linearAEC,
             "barge_in_hold_ms": bargeInHoldMsOverride ?? sensitivity.bargeInHoldMs,
             "barge_in_vad_threshold": Double(bargeInVadThresholdOverride ?? sensitivity.bargeInVadThreshold),
             "barge_in_echo_delta_db": Double(bargeInEchoDeltaDBOverride ?? sensitivity.bargeInEchoDeltaDB),
@@ -230,6 +233,8 @@ final class CascadeFullDuplexAudioEngine {
     private var softPauseCommitTask: Task<Void, Never>?
     private(set) var tuningParams = FullDuplexTuningParams()
     var tapCallbackCount: Int { tapProcessor.tapCallbackCountSnapshot }
+    /// How the audio graph came up, so a silent loss of echo cancellation is visible in the status API.
+    private(set) var audioStartLog: [String] = []
     /// Most recent barge-in candidates and how each one was resolved, oldest first.
     private(set) var bargeInLog: [String] = []
     var nearEndDiagnostics: NearEndDiagnostics { tapProcessor.nearEndDiagnosticsSnapshot }
@@ -324,9 +329,13 @@ final class CascadeFullDuplexAudioEngine {
         // Build and start the audio engine using the exact HaruAudio full-duplex graph
         // (AVAudioSourceNode continuous output render + AVAudioSinkNode direct input capture).
         let built: (engine: AVAudioEngine, source: AVAudioSourceNode, sink: AVAudioSinkNode, format: AVAudioFormat, vpActive: Bool)
+        audioStartLog = []
         do {
             built = try buildAndStartEngine(enableVoiceProcessing: true, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
+            audioStartLog.append("start: voice_processing=\(built.vpActive)")
         } catch {
+            audioStartLog.append("start: voice processing failed: \(error)")
+            preferSessionEchoCancellation()
             built = try buildAndStartEngine(enableVoiceProcessing: false, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
         }
 
@@ -349,29 +358,58 @@ final class CascadeFullDuplexAudioEngine {
     private func startInputWatchdog(sensitivity: BargeInSensitivity, endOfTurnSilenceMs: Double) {
         inputWatchdogTask?.cancel()
         inputWatchdogTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(1200))
-            guard !Task.isCancelled, let self, self.isRunning else { return }
-            guard self.tapCallbackCount == 0, self.isVoiceProcessingActive else { return }
-            // Rebuild without inputNode.setVoiceProcessingEnabled(true) while keeping .voiceChat session AEC.
-            if let oldEngine = self.engine {
-                oldEngine.stop()
-                if let s = self.inputSinkNode { oldEngine.detach(s) }
-                if let src = self.outputSourceNode { oldEngine.detach(src) }
+            // The first start after an install or while models load can be slow, so rebuild voice processing
+            // once before giving up on it: without it the AI's voice reaches the microphone uncancelled.
+            for (delayMs, useVoiceProcessing) in [(1200, true), (2000, false)] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self, self.isRunning else { return }
+                guard self.tapCallbackCount == 0, self.isVoiceProcessingActive else { return }
+                self.rebuildEngine(voiceProcessing: useVoiceProcessing, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
             }
-            if let fallback = try? self.buildAndStartEngine(
-                enableVoiceProcessing: false,
+        }
+    }
+
+    private func rebuildEngine(voiceProcessing: Bool, sensitivity: BargeInSensitivity, endOfTurnSilenceMs: Double) {
+        if let oldEngine = engine {
+            oldEngine.stop()
+            if let sink = inputSinkNode { oldEngine.detach(sink) }
+            if let source = outputSourceNode { oldEngine.detach(source) }
+        }
+        if !voiceProcessing { preferSessionEchoCancellation() }
+        do {
+            let rebuilt = try buildAndStartEngine(
+                enableVoiceProcessing: voiceProcessing,
                 sensitivity: sensitivity,
                 endOfTurnSilenceMs: endOfTurnSilenceMs
-            ) {
-                self.engine = fallback.engine
-                self.outputSourceNode = fallback.source
-                self.inputSinkNode = fallback.sink
-                self.playbackFormat = fallback.format
-                self.isVoiceProcessingActive = false
-                // Rebuilding reconfigured the processor, which forgets models that had already loaded.
-                self.tapProcessor.setNeuralVADAvailable(self.isSileroVADActive)
-                self.tapProcessor.setSmartTurnAvailable(self.isSmartTurnActive)
+            )
+            engine = rebuilt.engine
+            outputSourceNode = rebuilt.source
+            inputSinkNode = rebuilt.sink
+            playbackFormat = rebuilt.format
+            isVoiceProcessingActive = rebuilt.vpActive
+            audioStartLog.append("no input callbacks; rebuilt: voice_processing=\(rebuilt.vpActive)")
+        } catch {
+            audioStartLog.append("no input callbacks; rebuild (voice_processing=\(voiceProcessing)) failed: \(error)")
+        }
+        // Rebuilding reconfigured the processor, which forgets models that had already loaded.
+        tapProcessor.setNeuralVADAvailable(isSileroVADActive)
+        tapProcessor.setSmartTurnAvailable(isSmartTurnActive)
+    }
+
+    /// Without the voice-processing unit iOS only cancels echo when the session asks for it (default mode, iOS 18.2+).
+    private func preferSessionEchoCancellation() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            guard #available(iOS 18.2, *), session.isEchoCancelledInputAvailable else {
+                audioStartLog.append("session echo cancellation: unavailable")
+                return
             }
+            try session.setPrefersEchoCancelledInput(true)
+            try session.setActive(true)
+            audioStartLog.append("session echo cancellation: requested, enabled=\(session.isEchoCancelledInputEnabled)")
+        } catch {
+            audioStartLog.append("session echo cancellation failed: \(error)")
         }
     }
 
@@ -502,6 +540,7 @@ final class CascadeFullDuplexAudioEngine {
                 try inputNode.setVoiceProcessingEnabled(true)
                 vpActive = true
             } catch {
+                audioStartLog.append("setVoiceProcessingEnabled failed: \(error)")
                 vpActive = false
             }
         }
@@ -668,7 +707,9 @@ final class CascadeFullDuplexAudioEngine {
         tapProcessor.reset()
         onOutputLevel?(0)
 
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        let session = AVAudioSession.sharedInstance()
+        if #available(iOS 18.2, *) { try? session.setPrefersEchoCancelledInput(false) }
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     /// Immediately halts any playing TTS audio (<10ms) without stopping the audio engine or AEC,
@@ -826,7 +867,9 @@ final class CascadeFullDuplexAudioEngine {
         // Reach back to where the interruption actually began; a fixed window clips the first syllable
         // whenever detection took longer than the window.
         let bargeInPreRoll = max(tuningParams.bargeInPreRollMs, tapProcessor.bargeInOnsetMsSnapshot + 120)
-        if tuningParams.softPauseEnabled && playbackQueueBuffer.hasQueuedAudio {
+        if tuningParams.softPauseEnabled {
+            // Also between phrases and while thinking, when nothing is queued: a "うん" there used to
+            // abort the whole reply. Audio that arrives meanwhile waits in the paused queue.
             // Phase 2 Soft-Pause: mute playback in <10ms WITHOUT discarding the queue yet.
             // If the candidate turns out to be a short backchannel ("うん", "なるほど"), cough/noise,
             // or high-similarity AI voiceprint echo, we seamlessly resume AI speech.
@@ -911,7 +954,7 @@ final class CascadeFullDuplexAudioEngine {
                     userRefDB: diag.userSpeechDB,
                     voiceprintThreshold: tuningParams.voiceprintRejectThreshold
                 )
-                if eval.shouldResumeAI && playbackQueueBuffer.hasQueuedAudio {
+                if eval.shouldResumeAI {
                     resumeFromSoftPause(reason: eval.reason)
                     return
                 }
@@ -941,7 +984,7 @@ final class CascadeFullDuplexAudioEngine {
                     userRefDB: diag.userSpeechDB,
                     voiceprintThreshold: tuningParams.voiceprintRejectThreshold
                 )
-                if eval.shouldResumeAI && playbackQueueBuffer.hasQueuedAudio {
+                if eval.shouldResumeAI {
                     resumeFromSoftPause(reason: eval.reason)
                     return
                 }
@@ -1240,10 +1283,15 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var latestNeuralSpeechProb: Float = 0
     private var recentNeuralProbs: [Float] = []
     private var detector = NearEndSpeechDetector()
+    private var echoCanceller = LinearEchoCanceller()
     private var bargeInOnsetMs: Double = 0
     private var utterancePeakDB: Float = -120
     private var softPauseStartedUptime: TimeInterval = 0
     private var softPauseMaxProb: Float = 0
+    private var resamplePhase: Double = 0
+    private var resampleSum: Float = 0
+    private var resampleCount: Float = 0
+    private var resampleLast: Float = 0
     private var tapeMic: [Float] = []
     private var tapeRef: [Float] = []
     private static let tapeCapacity = 30 * 16_000
@@ -1273,7 +1321,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         return NearEndDiagnostics(
             evidenceMs: detector.evidenceMs, score: detector.score, meanLeakDB: detector.meanLeakDB,
             converged: detector.isConverged, falseAlarmCount: detector.falseAlarmCount,
-            neuralVADInUse: neuralVADAvailable
+            neuralVADInUse: neuralVADAvailable, linearAECReductionDB: echoCanceller.reductionDB
         )
     }
 
@@ -1394,6 +1442,7 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.latestNeuralSpeechProb = 0
         self.recentNeuralProbs.removeAll()
         self.detector = NearEndSpeechDetector()
+        self.echoCanceller = LinearEchoCanceller()
         self.bargeInOnsetMs = 0
         self.lastBargeInEvent = ""
         self.tapeMic.removeAll()
@@ -1605,27 +1654,64 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         }
     }
 
-    /// Entry point from AVAudioSinkNode (dispatched onto captureQueue).
+    /// Entry point from AVAudioSinkNode (dispatched onto captureQueue, which serializes calls).
+    /// Removes linear echo first, so detection, pre-roll and speech recognition all get the cleaned audio.
     func processMonoFloat32(samples: [Float], sampleRate: Double) {
-        guard !samples.isEmpty,
-              let format = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: max(8_000, sampleRate),
-                channels: 1,
-                interleaved: false
-              ),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
-              let dst = buffer.floatChannelData?[0] else { return }
-        buffer.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { ptr in
-            if let base = ptr.baseAddress {
-                dst.update(from: base, count: samples.count)
-            }
+        let mic16k = resampleTo16k(samples, sampleRate: max(8_000, sampleRate))
+        guard !mic16k.isEmpty else { return }
+
+        lock.lock()
+        let rendered = playbackQueue?.drainRendered16k() ?? []
+        if tuning.debugTape {
+            tapeMic.append(contentsOf: mic16k)
+            tapeRef.append(contentsOf: rendered)
+            // Trim in 1 s steps; trimming every callback would shift 30 s of samples each time.
+            if tapeMic.count > Self.tapeCapacity + 16_000 { tapeMic.removeFirst(16_000) }
+            if tapeRef.count > Self.tapeCapacity + 16_000 { tapeRef.removeFirst(16_000) }
+        } else if !tapeMic.isEmpty {
+            tapeMic.removeAll()
+            tapeRef.removeAll()
         }
-        process(buffer: buffer)
+        var (clean, ref) = echoCanceller.process(mic: mic16k, ref: rendered)
+        if !tuning.linearAEC {
+            // Keep the canceller running so it can be compared live, but pass the microphone through.
+            clean = mic16k
+            ref = rendered
+        }
+        lock.unlock()
+
+        guard !clean.isEmpty,
+              let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(clean.count)),
+              let dst = buffer.floatChannelData?[0] else { return }
+        buffer.frameLength = AVAudioFrameCount(clean.count)
+        clean.withUnsafeBufferPointer { ptr in
+            if let base = ptr.baseAddress { dst.update(from: base, count: clean.count) }
+        }
+        process(buffer: buffer, ref: ref)
     }
 
-    func process(buffer: AVAudioPCMBuffer) {
+    /// Averaging decimator; carries its phase across callbacks so 44.1 kHz input does not drift.
+    private func resampleTo16k(_ samples: [Float], sampleRate: Double) -> [Float] {
+        if abs(sampleRate - 16_000) < 1 { return samples }
+        var out: [Float] = []
+        out.reserveCapacity(Int(Double(samples.count) * 16_000 / sampleRate) + 1)
+        for sample in samples {
+            resampleSum += sample
+            resampleCount += 1
+            resamplePhase += 16_000
+            while resamplePhase >= sampleRate {
+                resamplePhase -= sampleRate
+                if resampleCount > 0 { resampleLast = resampleSum / resampleCount }
+                out.append(resampleLast)
+                resampleSum = 0
+                resampleCount = 0
+            }
+        }
+        return out
+    }
+
+    private func process(buffer: AVAudioPCMBuffer, ref: [Float]) {
         let frameLength = Int(buffer.frameLength)
         guard frameLength > 0 else { return }
 
@@ -1658,17 +1744,6 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             ringBuffer8s16k.append(contentsOf: float16kSamples)
             if ringBuffer8s16k.count > SmartTurnCoreMLEngine.windowSamples {
                 ringBuffer8s16k.removeFirst(ringBuffer8s16k.count - SmartTurnCoreMLEngine.windowSamples)
-            }
-            let ref = playbackQueue?.drainRendered16k() ?? []
-            if tuning.debugTape {
-                tapeMic.append(contentsOf: float16kSamples)
-                tapeRef.append(contentsOf: ref)
-                // Trim in 1 s steps; trimming every callback would shift 30 s of samples each time.
-                if tapeMic.count > Self.tapeCapacity + 16_000 { tapeMic.removeFirst(16_000) }
-                if tapeRef.count > Self.tapeCapacity + 16_000 { tapeRef.removeFirst(16_000) }
-            } else if !tapeMic.isEmpty {
-                tapeMic.removeAll()
-                tapeRef.removeAll()
             }
             // Echo-suppressed audio, so Silero judges the residual human voice rather than the AI's own.
             let cleaned = detector.process(mic: float16kSamples, ref: ref, learn: !isUserSpeaking)
@@ -2065,6 +2140,7 @@ struct NearEndDiagnostics: Sendable {
     let converged: Bool
     let falseAlarmCount: Int
     let neuralVADInUse: Bool
+    let linearAECReductionDB: Float
 }
 
 /// Runs Silero off the main actor so UI work cannot delay barge-in.
@@ -2250,12 +2326,6 @@ private final class DuplexAudioPlaybackQueue: @unchecked Sendable {
         }
         isSoftPaused = false
         lock.unlock()
-    }
-
-    var hasQueuedAudio: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return !chunks.isEmpty
     }
 
     func setSoftPaused(_ paused: Bool) {

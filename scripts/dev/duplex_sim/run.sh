@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Offline check of App/NearEndSpeechDetector.swift against synthetic echo, compared with the previous RMS rule.
+# Offline check of the App/ barge-in DSP against synthetic echo, compared with the previous RMS rule.
 #   run.sh                 multi-seed sweep (~20 s)
 #   run.sh tape.wav        replay a recording made with debug_tape
 HERE="$(cd "$(dirname "$0")" && pwd)"; APP="$HERE/../../../App"
@@ -13,5 +13,5 @@ get silero.onnx https://github.com/snakers4/silero-vad/raw/master/src/silero_vad
 get ja.wav "$SV/ja.wav"; get ko.wav "$SV/zh.wav"
 [ -x "$WORK/venv/bin/python" ] || { python3 -m venv "$WORK/venv"; "$WORK/venv/bin/pip" -q install numpy scipy onnxruntime; }
 docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$(realpath "$APP"):/app:ro" -v "$HERE:/src:ro" -v "$WORK/sim:/out" \
-  swift:6.1 swiftc -static-executable -swift-version 5 -O -o /out/detsim /src/main.swift /app/NearEndSpeechDetector.swift
+  swift:6.1 swiftc -static-executable -swift-version 5 -O -o /out/detsim /src/main.swift /app/NearEndSpeechDetector.swift /app/LinearEchoCanceller.swift
 if [ $# -gt 0 ]; then "$WORK/venv/bin/python" "$HERE/replay.py" "$WORK" "$(realpath "$1")"; else "$WORK/venv/bin/python" "$HERE/sweep.py" "$WORK"; fi
