@@ -66,27 +66,27 @@ enum BargeInSensitivity: String, CaseIterable, Identifiable {
     /// Continuous speech duration (ms) required to confirm barge-in (prevents self-echo triggers).
     var bargeInHoldMs: Double {
         switch self {
-        case .low: return 200.0
-        case .medium: return 125.0
-        case .high: return 90.0
+        case .low: return 220.0
+        case .medium: return 160.0
+        case .high: return 110.0
         }
     }
 
     /// Silero neural VAD speech probability required (alongside echo-floor energy check) for barge-in.
     var bargeInVadThreshold: Float {
         switch self {
-        case .low: return 0.52
-        case .medium: return 0.40
-        case .high: return 0.30
+        case .low: return 0.58
+        case .medium: return 0.48
+        case .high: return 0.35
         }
     }
 
     /// Extra dB above the live AI-playback echo floor required to trigger barge-in.
     var bargeInEchoDeltaDB: Float {
         switch self {
-        case .low: return 9.5
-        case .medium: return 6.0
-        case .high: return 4.0
+        case .low: return 12.0
+        case .medium: return 8.5
+        case .high: return 5.5
         }
     }
 
@@ -113,7 +113,7 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     var bargeInEchoDeltaDBOverride: Float? = nil
     var bargeInUserLevelRatioOverride: Float? = nil
     var aiPlaybackEchoGuardMs: Double = 400.0
-    var playbackEnvelopeScale: Float = 0.38
+    var playbackEnvelopeScale: Float = 0.50
     var bargeInPreRollMs: Double = 220.0
     var allowEnergyOnlyBargeIn: Bool = false
     var softPauseEnabled: Bool = true
@@ -1657,12 +1657,8 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let learnedInterpThresh: Float = hasLearnedUserSpeech
             ? (aiEchoFloorDB + max(dynamicDelta + envelopeBoostDB, (userSpeechRefDB - aiEchoFloorDB) * effectiveUserRatio))
             : baseEchoThresh
-        let userFloorGuard: Float = (hasLearnedUserSpeech && pbSnap.isPlaying) ? (userSpeechRefDB - 9.0) : -58.0
-        var energyBargeInThreshold = max(-58.0, max(userFloorGuard, max(baseEchoThresh, learnedInterpThresh)))
-        if hasLearnedUserSpeech {
-            // Allow normal conversational volume (down to userSpeechRefDB - 2 dB) to interrupt without shouting.
-            energyBargeInThreshold = min(energyBargeInThreshold, userSpeechRefDB - 2.0)
-        }
+        let userFloorGuard: Float = (hasLearnedUserSpeech && pbSnap.isPlaying) ? (userSpeechRefDB - 7.0) : -58.0
+        let energyBargeInThreshold = max(-58.0, max(userFloorGuard, max(baseEchoThresh, learnedInterpThresh)))
         let aboveEchoFloor = (rmsDB >= energyBargeInThreshold)
         let strongEnergySpike = tuning.allowEnergyOnlyBargeIn && (rmsDB >= energyBargeInThreshold + 4.0)
 

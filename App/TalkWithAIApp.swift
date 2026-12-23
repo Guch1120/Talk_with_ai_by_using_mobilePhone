@@ -726,7 +726,17 @@ final class AudioProbe: ObservableObject {
         if hadHistory && LocalDreamingMemoryManager.shared.isAutoDreamingEnabled {
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                _ = await self.runDreamingNow(reason: "会話リセット")
+                if !self.isCascadeFullDuplexActive {
+                    self.standaloneStatus = "記憶を整理中（Dreaming）..."
+                }
+                let res = await self.runDreamingNow(reason: "会話リセット")
+                if !self.isCascadeFullDuplexActive {
+                    self.standaloneStatus = res.message
+                    try? await Task.sleep(for: .seconds(4))
+                    if self.standaloneStatus == res.message {
+                        self.standaloneStatus = "待機中"
+                    }
+                }
             }
         }
     }
@@ -789,7 +799,7 @@ final class AudioProbe: ObservableObject {
     private func triggerPrefixWarmup() {
         guard isLLMLoaded else { return }
         let system = systemPrompt()
-        let currentHistory = history
+        let currentHistory = Array(history.suffix(8))
         prefixWarmupTask?.cancel()
         prefixWarmupTask = Task {
             await languageModel.warmUpPrefix(system: system, history: currentHistory)
@@ -929,7 +939,7 @@ final class AudioProbe: ObservableObject {
         reply = finalReply
         lastWebSearchOutcome = llmResult.outcome
         await syncLoadedLLMState()
-        history = Array((history + [ConversationTurn(user: text, assistant: finalReply)]).suffix(8))
+        history = Array((history + [ConversationTurn(user: text, assistant: finalReply)]).suffix(100))
         broadcastDialogueEvent(transcript: text, reply: finalReply, outcome: llmResult.outcome)
         if !skipTTS {
             if shouldOffloadBetweenStages, !speechModels.synthesisEngine.isBuiltIn {
@@ -981,7 +991,7 @@ final class AudioProbe: ObservableObject {
         transcript = text
 
         let system = systemPrompt()
-        let currentHistory = history
+        let currentHistory = Array(history.suffix(8))
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let useAppleDirect = speechModels.synthesisEngine.isBuiltIn
         let allowFiller = isFillerEnabled
@@ -1198,7 +1208,7 @@ final class AudioProbe: ObservableObject {
         reply = finalReply
         lastWebSearchOutcome = llmResult.outcome
         await syncLoadedLLMState()
-        history = Array((history + [ConversationTurn(user: text, assistant: finalReply)]).suffix(8))
+        history = Array((history + [ConversationTurn(user: text, assistant: finalReply)]).suffix(100))
         broadcastDialogueEvent(transcript: text, reply: finalReply, outcome: llmResult.outcome)
 
         let totalSeconds = ProcessInfo.processInfo.systemUptime - turnStart
@@ -1408,7 +1418,7 @@ final class AudioProbe: ObservableObject {
             if !preserved.isEmpty {
                 let interruptedReply = "\(preserved)……（割り込みにより中断）"
                 reply = interruptedReply
-                history = Array((history + [ConversationTurn(user: userText, assistant: interruptedReply)]).suffix(8))
+                history = Array((history + [ConversationTurn(user: userText, assistant: interruptedReply)]).suffix(100))
             }
         }
         cascadeFullDuplexActiveUserText = nil
@@ -1632,7 +1642,7 @@ final class AudioProbe: ObservableObject {
                 try await self.cascadeFullDuplexEngine.playWAVChunk(wav, emotion: isIrodoriNative ? .neutral : prepared.emotion)
                 try Task.checkCancellation()
 
-                self.history = Array((self.history + [ConversationTurn(user: "（\(idleSeconds)秒の無音）", assistant: cleaned)]).suffix(8))
+                self.history = Array((self.history + [ConversationTurn(user: "（\(idleSeconds)秒の無音）", assistant: cleaned)]).suffix(100))
                 self.cascadeFullDuplexProactiveCount += 1
                 self.consecutiveProactiveCount += 1
                 self.cascadeFullDuplexActiveUserText = nil
@@ -1690,7 +1700,7 @@ final class AudioProbe: ObservableObject {
         lastDetectedEmotion = .neutral
 
         let system = systemPrompt()
-        let currentHistory = history
+        let currentHistory = Array(history.suffix(8))
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let isIrodoriGGUF = (speechModels.synthesisEngine == .irodoriV5)
         let isIrodoriNativeEmotion = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
@@ -1813,9 +1823,7 @@ final class AudioProbe: ObservableObject {
                     if !emittedFirstIrodoriChunk {
                         shouldFlush = (endsSentence && plainText.count >= 4) || (endsClause && plainText.count >= 8) || plainText.count >= 18
                     } else {
-                        // Batch subsequent sentences more generously so Irodori Core ML is invoked fewer times
-                        // per reply (reduces per-call overhead and GPU contention with LLM).
-                        shouldFlush = (endsSentence && plainText.count >= 18) || plainText.count >= 48
+                        shouldFlush = (endsSentence && plainText.count >= 6) || plainText.count >= 26
                     }
                 }
                 if shouldFlush {
@@ -1864,7 +1872,7 @@ final class AudioProbe: ObservableObject {
         reply = finalReply
         lastWebSearchOutcome = llmResult.outcome
         await syncLoadedLLMState()
-        history = Array((history + [ConversationTurn(user: userText, assistant: finalReply)]).suffix(8))
+        history = Array((history + [ConversationTurn(user: userText, assistant: finalReply)]).suffix(100))
         broadcastDialogueEvent(transcript: userText, reply: finalReply, outcome: llmResult.outcome)
 
         let totalSeconds = ProcessInfo.processInfo.systemUptime - turnStart
@@ -2408,7 +2416,7 @@ final class AudioProbe: ObservableObject {
             )
             reply = llmResult.reply
             lastWebSearchOutcome = llmResult.outcome
-            history = Array((history + [ConversationTurn(user: text, assistant: llmResult.reply)]).suffix(8))
+            history = Array((history + [ConversationTurn(user: text, assistant: llmResult.reply)]).suffix(100))
             await syncLoadedLLMState()
             broadcastDialogueEvent(transcript: text, reply: llmResult.reply, outcome: llmResult.outcome)
             let responseBody = Data((latestDialogueEvent?.jsonLine() ?? "{}").utf8)
@@ -2813,7 +2821,7 @@ final class AudioProbe: ObservableObject {
                 throw ConversationError.message("合成音声が長すぎます")
             }
         }
-        history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(8))
+        history = Array((history + [ConversationTurn(user: text, assistant: response)]).suffix(100))
         broadcastDialogueEvent(transcript: text, reply: response, outcome: lastWebSearchOutcome)
         return (text, response, wave)
     }
@@ -2827,10 +2835,10 @@ final class AudioProbe: ObservableObject {
         let isIrodoriEngine = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
         let directionEnabled = (language == "ja" && isIrodoriEngine && SpeechTextPreprocessor.isLLMDirectionPromptEnabled)
         let instructionLanguage = language == "en"
-            ? "Answer naturally and briefly in spoken English. Never use markdown symbols like **, ###, or bullet lists."
+            ? "Answer naturally and briefly in spoken English matching the user's language. Never mix unrelated scripts or use markdown symbols like **, ###, or bullet lists."
             : (directionEnabled
-                ? "日本語の話し言葉で短く自然に答えてください。音声読み上げ用なので、**太字**・###見出し・箇条書きなどのマークダウン記法は一切使わず、本文中の英単語は自然なカタカナで書いてください（ただし下記の英語演技タグだけはカタカナにせず半角英語のまま使用してください）。"
-                : "日本語の話し言葉で短く自然に答えてください。音声読み上げ用なので、**太字**・###見出し・箇条書きなどのマークダウン記法は一切使わず、英単語は自然なカタカナで書いてください。")
+                ? "ユーザーの入力言語に合わせて話し言葉で短く自然に答えてください（関係のない他言語の文字は混ぜないでください）。音声読み上げ用なので、**太字**・###見出し・箇条書きなどのマークダウン記法は一切使わず、本文中の英単語は自然なカタカナで書いてください（ただし下記の英語演技タグだけはカタカナにせず半角英語のまま使用してください）。"
+                : "ユーザーの入力言語に合わせて話し言葉で短く自然に答えてください（関係のない他言語の文字は混ぜないでください）。音声読み上げ用なので、**太字**・###見出し・箇条書きなどのマークダウン記法は一切使わず、英単語は自然なカタカナで書いてください。")
         let directionRule = directionEnabled
             ? "\n" + SpeechTextPreprocessor.irodoriDirectionSystemPrompt
             : ""
@@ -2915,7 +2923,7 @@ final class AudioProbe: ObservableObject {
             )
             lastWebSearchOutcome = llmResult.outcome
             reply = llmResult.reply
-            history = Array((priorHistory + [ConversationTurn(user: lastTurn.user, assistant: llmResult.reply)]).suffix(8))
+            history = Array((priorHistory + [ConversationTurn(user: lastTurn.user, assistant: llmResult.reply)]).suffix(100))
             broadcastDialogueEvent(transcript: lastTurn.user, reply: llmResult.reply, outcome: llmResult.outcome)
             await syncLoadedLLMState()
             standaloneStatus = "応答を再生中"
@@ -3301,7 +3309,7 @@ final class AudioProbe: ObservableObject {
                 reply = final
                 let event = try JSONEncoder().encode(["transcript": text, "reply": final])
                 try await stream.send(kind: 1, data: event)
-                history = Array((history + [ConversationTurn(user: text, assistant: final)]).suffix(8))
+                history = Array((history + [ConversationTurn(user: text, assistant: final)]).suffix(100))
                 broadcastDialogueEvent(transcript: text, reply: final, outcome: outcome)
             }
         }
