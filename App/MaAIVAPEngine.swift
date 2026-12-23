@@ -43,7 +43,7 @@ actor MaAIVAPCoreMLEngine {
     private(set) var lastLoadError: String = ""
 
     static var rootDirectory: URL {
-        URL.applicationSupportDirectory.appending(path: "MaAIVAPCoreML", directoryHint: .isDirectory)
+        URL.applicationSupportDirectory.appending(path: "MaAIVAPCoreML_v2", directoryHint: .isDirectory)
     }
 
     static var packageURL: URL {

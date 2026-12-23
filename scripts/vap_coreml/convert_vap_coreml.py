@@ -18,6 +18,7 @@ sys.modules["maai.models"] = _models_pkg
 
 from maai.models.config import VapConfig
 from maai.models.vap import VapGPT
+from maai.encoder_components import get_cnn_layer
 
 
 class StatelessVAPWrapper(nn.Module):
@@ -61,16 +62,39 @@ def main():
     vap = VapGPT(conf)
     vap.load_encoder(cpc_model="/out/cpc/60k_epoch4-d0f474de.pt")
 
-    sd = torch.load(ckpt_path, map_location="cpu")
+    sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if isinstance(sd, dict) and "state_dict" in sd:
         merged = {}
         merged.update(sd.get("encoder_state_dict") or {})
         merged.update(sd["state_dict"])
         sd = merged
-    missing, unexpected = vap.load_state_dict(sd, strict=False)
+    # Replace 50Hz default downsample (kernel=5, stride=2) with 10Hz downsample (kernel=10, stride=10)
+    # to match `vap_state_dict_jp_kyoto_10hz_20000msec.pt` (CPC outputs 100Hz -> 10Hz).
+    for enc in (vap.encoder1, vap.encoder2):
+        enc.downsample = get_cnn_layer(
+            dim=enc.output_dim,
+            kernel=[10],
+            stride=[10],
+            dilation=[1],
+            activation="GELU",
+        )
+        enc.downsample_ratio = 1600
+
+    # Map shared `encoder.*` checkpoint keys onto both `encoder1.*` and `encoder2.*`
+    remapped = {}
+    for k, v in sd.items():
+        if k.startswith("encoder."):
+            suffix = k[len("encoder."):]
+            remapped["encoder1." + suffix] = v
+            remapped["encoder2." + suffix] = v
+        else:
+            remapped[k] = v
+    missing, unexpected = vap.load_state_dict(remapped, strict=False)
     print(f"      Loaded state_dict (missing={len(missing)}, unexpected={len(unexpected)})")
     if missing:
         print("      Missing sample:", missing[:5])
+    if unexpected:
+        print("      Unexpected sample:", unexpected[:5])
     vap.eval()
     # Disable stateful GRU hidden caching so fixed-window Core ML inference is 100% deterministic
     for enc in (vap.encoder1, vap.encoder2):
