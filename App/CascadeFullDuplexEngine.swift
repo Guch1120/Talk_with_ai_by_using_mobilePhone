@@ -173,6 +173,7 @@ final class CascadeFullDuplexAudioEngine {
     var onUserUtteranceReady: ((FullDuplexUtterance) -> Void)?
     var onBackchannelWindow: (() -> Void)?
     var onBargeInDetected: (() -> Void)?
+    var onSoftPauseResumed: ((String) -> Void)?
     var onInputLevel: ((Float, Float) -> Void)? // (normalized 0...1, noiseFloorDB)
     var onOutputLevel: ((Float) -> Void)?       // (normalized 0...1 while AI is speaking)
     var onTurnTelemetry: ((String) -> Void)?    // e.g. "Silero VAD • SmartTurn p=0.86 (4ms)"
@@ -419,6 +420,7 @@ final class CascadeFullDuplexAudioEngine {
     private func startVAPLoop() {
         vapLoopTask?.cancel()
         vapLoopTask = Task { @MainActor [weak self] in
+            var lastBackchannelFireUptime: TimeInterval = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled, let self, self.isRunning, self.isVAPActive else { break }
@@ -429,6 +431,26 @@ final class CascadeFullDuplexAudioEngine {
                     self.lastVAPResult = res
                     self.tapProcessor.updateVAPSignal(vadUser: res.vadUser, pNowUser: res.pNowUser)
                     self.onTurnTelemetry?(res.summary)
+
+                    // MaAI VAP's true role: 2-channel predictive turn-taking & backchannel timing.
+                    // Never bypass barge-in VAD; instead predict end-of-turn / backchannel during user pauses.
+                    if self.tuningParams.vapAssistEnabled && !self.isSoftPauseVerifying {
+                        let pauseState = self.tapProcessor.userPauseStateForVAP
+                        if pauseState.isPaused && pauseState.speechActiveMs >= 350.0 && pauseState.silenceMs >= 180.0 {
+                            if res.pNowAI >= 0.68 && res.vadUser < 0.35 {
+                                // VAP predicts it's AI's turn now: commit immediately without waiting 850-1350ms!
+                                if let pcm = self.tapProcessor.commitTurnIfStillPaused() {
+                                    await self.handleDetectedSpeechEnd(capturedPCM16k: pcm)
+                                }
+                            } else if res.pNowUser >= 0.55 && res.vadUser < 0.35 && self.tapProcessor.isEligibleForBackchannel {
+                                let now = ProcessInfo.processInfo.systemUptime
+                                if now - lastBackchannelFireUptime >= 3.5 {
+                                    lastBackchannelFireUptime = now
+                                    self.onBackchannelWindow?()
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -837,7 +859,7 @@ final class CascadeFullDuplexAudioEngine {
         onBargeInDetected?()
     }
 
-    private func resumeFromSoftPause() {
+    private func resumeFromSoftPause(reason: String) {
         isSoftPauseVerifying = false
         tapProcessor.setSoftPauseMode(false)
         softPauseCommitTask?.cancel()
@@ -846,6 +868,7 @@ final class CascadeFullDuplexAudioEngine {
         cancelRecognitionSession()
         tapProcessor.setAIBusy(true)
         playbackQueueBuffer.setSoftPaused(false)
+        onSoftPauseResumed?(reason)
     }
 
     private func handleDetectedSpeechEnd(capturedPCM16k: Data) async {
@@ -871,7 +894,7 @@ final class CascadeFullDuplexAudioEngine {
                     voiceprintThreshold: tuningParams.voiceprintRejectThreshold
                 )
                 if eval.shouldResumeAI && playbackQueueBuffer.hasQueuedAudio {
-                    resumeFromSoftPause()
+                    resumeFromSoftPause(reason: eval.reason)
                     return
                 }
                 commitSoftPauseAsRealBargeIn()
@@ -900,7 +923,7 @@ final class CascadeFullDuplexAudioEngine {
                     voiceprintThreshold: tuningParams.voiceprintRejectThreshold
                 )
                 if eval.shouldResumeAI && playbackQueueBuffer.hasQueuedAudio {
-                    resumeFromSoftPause()
+                    resumeFromSoftPause(reason: eval.reason)
                     return
                 }
                 commitSoftPauseAsRealBargeIn()
@@ -1183,6 +1206,13 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return isUserSpeaking && !isAIBusy && speechActiveMs >= tuning.backchannelMinSpeechMs
+    }
+
+    var userPauseStateForVAP: (isPaused: Bool, silenceMs: Double, speechActiveMs: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        let paused = isUserSpeaking && !isAIBusy && silenceDurationMs > 0
+        return (paused, silenceDurationMs, speechActiveMs)
     }
 
     var debugDiagnosticsSnapshot: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float) {
@@ -1639,22 +1669,22 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         let isSpeechDetected: Bool
         let isSilenceDetected: Bool
         let bargeInConditionMet: Bool
-        let vapUserSpeaking = tuning.vapAssistEnabled && (latestVAPVadUser >= 0.65 && latestVAPPNowUser >= 0.58)
         if neuralVADAvailable {
-            isSpeechDetected = ((latestNeuralSpeechProb >= tuning.vadSpeechThreshold) && (rmsDB >= -66.0)) || vapUserSpeaking
+            isSpeechDetected = (latestNeuralSpeechProb >= tuning.vadSpeechThreshold) && (rmsDB >= -66.0)
             isSilenceDetected = (latestNeuralSpeechProb < tuning.vadSilenceThreshold) || (rmsDB < -68.0)
-            let neuralConfirmed = (latestNeuralSpeechProb >= effectiveBargeInVad) || vapUserSpeaking
+            let neuralConfirmed = (latestNeuralSpeechProb >= effectiveBargeInVad)
             if pbSnap.isPlaying {
-                // During active TTS playback, require echo-correlated energy + neural VAD, OR strong 2ch VAP user-turn signal.
-                bargeInConditionMet = (aboveEchoFloor && neuralConfirmed) || strongEnergySpike || (vapUserSpeaking && rmsDB >= noiseFloorDB + 5.0)
+                // During active TTS playback, require echo-correlated energy AND Silero VAD confirmation
+                // (never let keyboard taps or VAP bypass Silero VAD).
+                bargeInConditionMet = (aboveEchoFloor && neuralConfirmed) || strongEnergySpike
             } else {
                 // While AI is silently thinking, allow responsive interruption with standard speech detection.
                 bargeInConditionMet = isSpeechDetected || (aboveEchoFloor && neuralConfirmed)
             }
         } else {
-            isSpeechDetected = (rmsDB >= speechThreshold) || vapUserSpeaking
-            isSilenceDetected = (rmsDB < releaseThreshold) && !vapUserSpeaking
-            bargeInConditionMet = aboveEchoFloor || (vapUserSpeaking && rmsDB >= noiseFloorDB + 5.0)
+            isSpeechDetected = (rmsDB >= speechThreshold)
+            isSilenceDetected = (rmsDB < releaseThreshold)
+            bargeInConditionMet = aboveEchoFloor
         }
 
         if isAIBusy {

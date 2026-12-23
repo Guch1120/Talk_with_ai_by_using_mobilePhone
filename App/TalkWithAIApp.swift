@@ -1292,6 +1292,15 @@ final class AudioProbe: ObservableObject {
             guard let self, self.isCascadeFullDuplexActive else { return }
             self.handleCascadeFullDuplexBargeIn()
         }
+        cascadeFullDuplexEngine.onSoftPauseResumed = { [weak self] reason in
+            guard let self, self.isCascadeFullDuplexActive else { return }
+            self.standaloneStatus = "相槌・ノイズをスルーして発話再開（\(reason)）"
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexState == .aiSpeaking else { return }
+                self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+            }
+        }
         cascadeFullDuplexEngine.onInputLevel = { [weak self] level, floorDB in
             guard let self, self.isCascadeFullDuplexActive else { return }
             self.audioMeters.inputLevel = level

@@ -76,6 +76,7 @@ final class AIVoiceprintGuard: @unchecked Sendable {
             .replacingOccurrences(of: "[。、.,!！?？…・\\s]+", with: "", options: .regularExpression)
         guard !cleaned.isEmpty, cleaned.count <= 8 else { return false }
         let jaBackchannels: Set<String> = [
+            "ん", "んー", "あ", "お", "え", "ふっ",
             "うん", "うんうん", "うーん", "はい", "はいはい", "ええ", "えー", "へえ", "へー",
             "ほう", "ほー", "おお", "おー", "あー", "ああ", "なるほど", "そうなんだ", "そうなの",
             "そうか", "そっか", "たしかに", "確かに", "わかる", "わかるー", "ふーん", "ふん",

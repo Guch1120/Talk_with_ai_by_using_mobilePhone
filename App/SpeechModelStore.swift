@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import FluidAudio
 import Foundation
@@ -121,6 +122,7 @@ final class SpeechModelStore: ObservableObject {
     private var whisper: WhisperKit?
     private var kokoro: KokoroAneManager?
     private var pocket: PocketTtsManager?
+    private var warmupAudioPlayer: AVAudioPlayer?
     private var clonedVoice: PocketTtsVoiceData?
     private let irodoriEngine = IrodoriSpeechEngine()
     private let irodoriCoreMLEngine = IrodoriCoreMLEngine()
@@ -692,9 +694,9 @@ final class SpeechModelStore: ObservableObject {
                     case .preparing: return (0.12, "Core ML セッションを初期化中…")
                     case .reference: return (0.26, "参照音声エンコーダを準備中…")
                     case .style: return (0.38, "スタイルエンコーダを準備中…")
-                    case .text: return (0.54, "テキストエンコーダを ANE コンパイル中…")
-                    case .generation: return (0.76, "DiT 拡散モデルを ANE コンパイル中…")
-                    case .decoder(let n): return (min(0.96, 0.86 + Double(n) * 0.04), "デコーダを準備中…")
+                    case .text: return (0.54, "テキストエンコーダを ANE へロード中…")
+                    case .generation: return (0.76, "DiT 拡散モデルを ANE へロード中…")
+                    case .decoder(let n): return (min(0.92, 0.84 + Double(n) * 0.04), "デコーダを ANE へロード中…")
                     }
                 }()
                 Task { @MainActor in
@@ -702,6 +704,15 @@ final class SpeechModelStore: ObservableObject {
                     self.loadingOverlayProgress = frac
                     self.loadingOverlayDetail = "\(title)\n\(label)"
                 }
+            }
+            // Run first DiT + Decoder inference right now so ANE execution pipeline is fully warmed up
+            // before the user's first conversational turn, and speak "ロード完了！" as audible confirmation.
+            loadingOverlayProgress = 0.96
+            loadingOverlayDetail = "\(title)\n初回推論ウォームアップ中…"
+            let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
+            let readyPhrase = (language == "en") ? "Model ready!" : "ロード完了！"
+            if let readyWav = try? await irodoriCoreMLEngine.synthesize(text: readyPhrase, emotion: .neutral) {
+                playWarmupAnnouncementIfSafe(readyWav)
             }
             isIrodoriCoreMLLoaded = true
             isTTSLoaded = true
@@ -712,6 +723,22 @@ final class SpeechModelStore: ObservableObject {
             isIrodoriCoreMLLoaded = false
             isTTSLoaded = false
             status = error.localizedDescription
+        }
+    }
+
+    private func playWarmupAnnouncementIfSafe(_ wavData: Data) {
+        guard wavData.count > 44 else { return }
+        // Avoid disturbing an active Full-Duplex .playAndRecord session if switching mid-session.
+        let session = AVAudioSession.sharedInstance()
+        guard session.category != .playAndRecord else { return }
+        do {
+            try session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
+            try session.setActive(true)
+            let player = try AVAudioPlayer(data: wavData)
+            warmupAudioPlayer = player
+            player.play()
+        } catch {
+            // Non-fatal: warmup inference already succeeded even if audio playback is skipped.
         }
     }
 
