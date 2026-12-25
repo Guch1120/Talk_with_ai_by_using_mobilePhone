@@ -1,10 +1,4 @@
 import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
-#if canImport(CryptoKit)
-import CryptoKit
-#endif
 import IrodoriSpeechCpp
 
 /// One live MaAI VAP v3 prediction stream in speech.cpp.
@@ -82,21 +76,21 @@ final class MaAIVAPStream {
     }
 }
 
-/// Owns the MaAI VAP v3 model file and its live stream. To follow upstream, change `Model` and
+/// Owns the MaAI VAP v3 model file and its live stream. To follow upstream, change `file` and
 /// `scripts/ci/speech_cpp_version.txt`; nothing else depends on the model size or release.
 actor MaAIVAPStreamEngine {
     static let shared = MaAIVAPStreamEngine()
 
     /// Trained with noise ("mc"), Kyoto Japanese. MIT (MaAI) + CC BY 4.0 (Mimi encoder).
-    enum Model {
-        static let fileName = "MaAI-VAP-59M-medium-mc-jp-kyoto-v3-F32.gguf"
-        static let revision = "41fb7b468da7f0ed620099790bd1a5b60b08e4bb"
-        static let byteCount: Int64 = 235_793_440
-        static let sha256 = "52869bb223503aed7a9f92c8eddc3b4b28e0b81a0506350c5d242e5b325d31da"
-        static var url: URL? {
-            URL(string: "https://huggingface.co/sakasegawa/vap_jp_kyoto-GGUF/resolve/\(revision)/\(fileName)")
-        }
-    }
+    static let file = VerifiedModelFile(
+        title: "MaAI VAP v3",
+        repository: "sakasegawa/vap_jp_kyoto-GGUF",
+        revision: "41fb7b468da7f0ed620099790bd1a5b60b08e4bb",
+        fileName: "MaAI-VAP-59M-medium-mc-jp-kyoto-v3-F32.gguf",
+        byteCount: 235_793_440,
+        sha256: "52869bb223503aed7a9f92c8eddc3b4b28e0b81a0506350c5d242e5b325d31da",
+        folder: "MaAIVAPv3"
+    )
 
     static let useGPUKey = "vap.useGPU"
 
@@ -104,17 +98,8 @@ actor MaAIVAPStreamEngine {
     private var loadedDevice = ""
     private var downloadTask: Task<Void, Error>?
 
-    static var modelURL: URL {
-        URL.applicationSupportDirectory
-            .appending(path: "MaAIVAPv3", directoryHint: .isDirectory)
-            .appending(path: Model.fileName)
-    }
-
-    /// The file only gets its final name after its hash was checked, so its size is enough here.
-    static var isInstalled: Bool {
-        let size = (try? FileManager.default.attributesOfItem(atPath: modelURL.path))?[.size] as? NSNumber
-        return size?.int64Value == Model.byteCount
-    }
+    static var modelURL: URL { file.url }
+    static var isInstalled: Bool { file.isInstalled }
 
     static var preferredDevice: String {
         UserDefaults.standard.bool(forKey: useGPUKey) ? "gpu" : "cpu"
@@ -180,50 +165,9 @@ actor MaAIVAPStreamEngine {
     /// Downloads the model once, however many callers wait. Stopping a conversation does not cancel it.
     func ensureDownloaded() async throws {
         if Self.isInstalled { return }
-        let task = downloadTask ?? Task { try await Self.download() }
+        let task = downloadTask ?? Task { try await Self.file.download() }
         downloadTask = task
         defer { downloadTask = nil }
         try await task.value
     }
-
-    /// Downloads and verifies the model. Wi-Fi only: the file is 236 MB.
-    private static func download() async throws {
-        guard let remote = Model.url else { throw ConversationError.message("MaAI VAP v3 のURLが不正です") }
-        var request = URLRequest(url: remote, timeoutInterval: 120)
-        request.setValue("TalkWithAI/1.0", forHTTPHeaderField: "User-Agent")
-        request.allowsCellularAccess = false
-        let (temporary, response) = try await URLSession.shared.download(for: request)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-        guard (200..<300).contains(status) else {
-            throw ConversationError.message("MaAI VAP v3 のダウンロードに失敗しました (HTTP \(status))")
-        }
-        #if canImport(CryptoKit)
-        guard try hash(of: temporary) == Model.sha256 else {
-            throw ConversationError.message("MaAI VAP v3 のファイルが壊れています。次回の会話開始時に再取得します")
-        }
-        #endif
-        let fm = FileManager.default
-        var folder = modelURL.deletingLastPathComponent()
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        #if !os(Linux)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? folder.setResourceValues(values)
-        #endif
-        if fm.fileExists(atPath: modelURL.path) { try fm.removeItem(at: modelURL) }
-        try fm.moveItem(at: temporary, to: modelURL)
-    }
-
-    #if canImport(CryptoKit)
-    private static func hash(of file: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 4 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-    }
-    #endif
 }

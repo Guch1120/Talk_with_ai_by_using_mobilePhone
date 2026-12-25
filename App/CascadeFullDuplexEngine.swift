@@ -188,7 +188,8 @@ struct FullDuplexTuningParams: Sendable, Equatable {
 /// (Apple on-device SFSpeechRecognizer) or raw 16 kHz mono Int16 PCM for local ASR
 /// (WhisperKit / FluidAudio / fallback).
 enum FullDuplexUtterance: Sendable {
-    case text(String)
+    /// The live text, and the audio for a second, better transcription.
+    case text(String, pcm16k: Data)
     case pcm16k(Data)
 }
 
@@ -1208,7 +1209,7 @@ final class CascadeFullDuplexAudioEngine {
             }
 
             if !finalText.isEmpty {
-                onUserUtteranceReady?(.text(finalText))
+                onUserUtteranceReady?(.text(finalText, pcm16k: capturedPCM16k))
                 return
             }
             // If Apple Live ASR returned empty despite real audio (>200ms), fall back to PCM recognition.

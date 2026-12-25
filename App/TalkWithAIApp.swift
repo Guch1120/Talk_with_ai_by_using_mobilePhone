@@ -188,6 +188,9 @@ final class AudioProbe: ObservableObject {
     private var cascadeFullDuplexSpokenSoFar = ""
     /// Per-phrase timing of recent replies, to see whether pauses come from the LLM or from TTS.
     private var chunkTimeline: [String] = []
+    private var finalASRStatus = "not loaded"
+    /// Live against final transcripts, for `/api/fullduplex/status`.
+    private var transcriptLog: [String] = []
 
     @Published private(set) var modelStatus = FileManager.default.fileExists(
         atPath: LocalLanguageModel.modelURL.path
@@ -314,6 +317,7 @@ final class AudioProbe: ObservableObject {
         // Load TTS first while RAM is maximally free so Core ML ANE initialization / e5rt caching runs fastest,
         // then ASR, and finally the large LLM. Each load announces itself through the TTS voice.
         Task { try? await MaAIVAPStreamEngine.shared.ensureDownloaded() }
+        prepareFinalTranscriber()
         if !skipDeviceTTSForUSB, speechModels.needsTTSLoad {
             await speechModels.loadActiveTTS()
         }
@@ -327,6 +331,8 @@ final class AudioProbe: ObservableObject {
 
     func unloadAllForFullDuplex() async {
         await unloadModel()
+        await FinalTranscriber.shared.unload()
+        finalASRStatus = await FinalTranscriber.shared.status
         speechModels.unloadASR()
         speechModels.unloadTTS()
     }
@@ -1291,6 +1297,7 @@ final class AudioProbe: ObservableObject {
         transcript = ""
 
         languageModel.judges.prepare()
+        prepareFinalTranscriber()
         cascadeFullDuplexEngine.recognitionHints = { [weak self] in
             guard let self else { return [] }
             let turns = self.history.suffix(6).filter { !$0.user.hasPrefix(Self.silenceNotePrefix) }
@@ -1493,6 +1500,25 @@ final class AudioProbe: ObservableObject {
         }
     }
 
+    private func improvedTranscript(live: String, pcm16k: Data) async -> String {
+        // While the model loads, asking it would hold up the reply until it is ready.
+        guard finalASRStatus.hasPrefix("ready") else { return live }
+        do {
+            guard let result = try await FinalTranscriber.shared.transcribe(pcm16k: pcm16k) else { return live }
+            let chosen = FinalTranscriber.choose(live: live, final: result.text)
+            transcriptLog.append(String(
+                format: "%.0fms for %.1fs%@ | live: %@ | final: %@", result.elapsedMs, Double(pcm16k.count) / 32_000,
+                chosen == live ? " kept live" : "", live, result.text
+            ))
+            if transcriptLog.count > 20 { transcriptLog.removeFirst() }
+            return chosen
+        } catch {
+            transcriptLog.append("failed: \(error.localizedDescription)")
+            if transcriptLog.count > 20 { transcriptLog.removeFirst() }
+            return live
+        }
+    }
+
     private func handleCascadeFullDuplexUtterance(_ utterance: FullDuplexUtterance) {
         guard isCascadeFullDuplexActive else { return }
 
@@ -1521,11 +1547,19 @@ final class AudioProbe: ObservableObject {
             do {
                 let resolvedText: String
                 switch utterance {
-                case .text(let t):
-                    resolvedText = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                case .text(let live, let pcm):
+                    let liveText = live.trimmingCharacters(in: .whitespacesAndNewlines)
+                    resolvedText = await self.improvedTranscript(live: liveText, pcm16k: pcm)
+                    try Task.checkCancellation()
                 case .pcm16k(let pcm):
                     self.standaloneStatus = "音声を認識中..."
-                    resolvedText = try await self.recognizeTurn(pcm).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let improved = await self.improvedTranscript(live: "", pcm16k: pcm)
+                    try Task.checkCancellation()
+                    if improved.isEmpty {
+                        resolvedText = try await self.recognizeTurn(pcm).trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        resolvedText = improved
+                    }
                     try Task.checkCancellation()
                 }
                 guard !resolvedText.isEmpty else {
@@ -1601,9 +1635,17 @@ final class AudioProbe: ObservableObject {
         lines += cascadeFullDuplexEngine.bargeInLog
         lines += cascadeFullDuplexEngine.turnEndLog
         lines += languageModel.judges.log
-        lines += cascadeFullDuplexEngine.recognitionLog
+        lines += transcriptLog
         lines += speechModels.coreMLErrorLog
         UserDefaults.standard.set(lines, forKey: Self.sessionLogKey)
+    }
+
+    private func prepareFinalTranscriber() {
+        Task {
+            finalASRStatus = FinalTranscriber.file.isInstalled ? "loading" : "downloading"
+            await FinalTranscriber.shared.prepare()
+            finalASRStatus = await FinalTranscriber.shared.status
+        }
     }
 
     private func warmTTSIfIdle() {
@@ -2321,6 +2363,10 @@ final class AudioProbe: ObservableObject {
                 if let v = (json["reaction_max_vap_user"] as? NSNumber)?.floatValue { params.reactionMaxVAPUser = max(0, min(1.01, v)) }
                 if let v = (json["smart_turn_min_vap"] as? NSNumber)?.floatValue { params.smartTurnMinVAP = max(0, min(0.95, v)) }
                 if json["retry_voice_processing"] as? Bool == true { CascadeFullDuplexAudioEngine.retryVoiceProcessing() }
+                if let v = json["final_asr"] as? Bool { UserDefaults.standard.set(v, forKey: FinalTranscriber.enabledKey) }
+                if let v = json["final_asr_device"] as? String, ["gpu", "cpu"].contains(v) {
+                    UserDefaults.standard.set(v, forKey: FinalTranscriber.deviceKey)
+                }
                 if let v = json["vap_use_gpu"] as? Bool { UserDefaults.standard.set(v, forKey: MaAIVAPStreamEngine.useGPUKey) }
                 if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
                 if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }
@@ -2403,6 +2449,8 @@ final class AudioProbe: ObservableObject {
                 "turn_end_log": cascadeFullDuplexEngine.turnEndLog,
                 "judge_log": languageModel.judges.log,
                 "recognition_log": cascadeFullDuplexEngine.recognitionLog,
+                "transcript_log": transcriptLog,
+                "final_asr": finalASRStatus,
                 "tts_error_log": speechModels.coreMLErrorLog,
                 "memory": Self.memorySummary(),
                 "previous_session": Self.previousSessionLog,
@@ -2485,8 +2533,21 @@ final class AudioProbe: ObservableObject {
                             }
                         }
                     }
+                    var asr: [[String: Any]] = []
+                    if FinalTranscriber.file.isInstalled {
+                        for (device, threads) in [("gpu", Int32(2)), ("cpu", 2), ("cpu", 4)] {
+                            var entry: [String: Any] = ["device": device, "threads": Int(threads)]
+                            do {
+                                entry.merge(try await FinalTranscriber.shared.benchmark(device: device, threads: threads)) { $1 }
+                            } catch {
+                                entry["error"] = error.localizedDescription
+                            }
+                            asr.append(entry)
+                        }
+                    }
                     let payload: [String: Any] = [
                         "ok": true,
+                        "asr_3s": asr,
                         "v3": v3,
                         "load_ms": loadMs,
                         "runs": times.count,
