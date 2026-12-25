@@ -2269,6 +2269,7 @@ final class AudioProbe: ObservableObject {
                 if let v = (json["voiceprint_reject_threshold"] as? NSNumber)?.floatValue { params.voiceprintRejectThreshold = max(0.70, min(0.99, v)) }
                 if let v = json["vap_assist_enabled"] as? Bool { params.vapAssistEnabled = v }
                 if let v = (json["vap_commit_threshold"] as? NSNumber)?.floatValue { params.vapCommitThreshold = max(0.5, min(0.99, v)) }
+                if let v = (json["smart_turn_min_vap"] as? NSNumber)?.floatValue { params.smartTurnMinVAP = max(0, min(0.95, v)) }
                 if let v = json["vap_use_gpu"] as? Bool { UserDefaults.standard.set(v, forKey: MaAIVAPStreamEngine.useGPUKey) }
                 if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
                 if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }

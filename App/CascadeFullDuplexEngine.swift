@@ -138,6 +138,8 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     var vapAssistEnabled: Bool = true
     /// `p_now` of the AI side from which a pause counts as the end of the user's turn.
     var vapCommitThreshold: Float = 0.68
+    /// With VAP v3 running, Smart Turn's "complete" also needs this much `p_now` of the AI side. 0: Smart Turn alone.
+    var smartTurnMinVAP: Float = 0.6
     var vadSpeechThreshold: Float = 0.45
     var vadSilenceThreshold: Float = 0.28
     var sileroBoostMaxGain: Float = 8.0
@@ -164,6 +166,7 @@ struct FullDuplexTuningParams: Sendable, Equatable {
             "voiceprint_reject_threshold": Double(voiceprintRejectThreshold),
             "vap_assist_enabled": vapAssistEnabled,
             "vap_commit_threshold": Double(vapCommitThreshold),
+            "smart_turn_min_vap": Double(smartTurnMinVAP),
             "vad_speech_threshold": Double(vadSpeechThreshold),
             "vad_silence_threshold": Double(vadSilenceThreshold),
             "silero_boost_max_gain": Double(sileroBoostMaxGain),
@@ -237,6 +240,9 @@ final class CascadeFullDuplexAudioEngine {
     private(set) var vapMaxFrameMs: Double = 0
     private var vapLastBackchannelUptime: TimeInterval = 0
     private var vapShiftFrames = 0
+    private var vapAgreeFrames = 0
+    /// Smart Turn judged the current pause complete and waits for VAP v3 to agree.
+    private var smartTurnAwaitsVAP = false
     private(set) var softPauseResumedCount: Int = 0
     private var isSoftPauseVerifying = false
     private var softPauseCommitTask: Task<Void, Never>?
@@ -552,6 +558,8 @@ final class CascadeFullDuplexAudioEngine {
     private func startVAPStreamLoop() {
         vapLoopTask?.cancel()
         vapShiftFrames = 0
+        vapAgreeFrames = 0
+        smartTurnAwaitsVAP = false
         vapMaxFrameMs = 0
         vapLoopTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -563,10 +571,12 @@ final class CascadeFullDuplexAudioEngine {
                     guard !Task.isCancelled, self.isRunning else { break }
                     for (index, res) in results.enumerated() {
                         self.vapMaxFrameMs = max(self.vapMaxFrameMs, res.elapsedMs)
-                        // Two frames in a row: on a real two-speaker recording this cut mid-turn pauses
-                        // taken as the end of a turn from 13 to 9 of 71.
-                        let isShift = res.pNowAI >= self.tuningParams.vapCommitThreshold && res.vadUser < 0.35
+                        // Two frames in a row, so a single outlier does not end the user's turn.
+                        let userQuiet = res.vadUser < 0.35
+                        let isShift = userQuiet && res.pNowAI >= self.tuningParams.vapCommitThreshold
+                        let agrees = userQuiet && res.pNowAI >= self.tuningParams.smartTurnMinVAP
                         self.vapShiftFrames = isShift ? self.vapShiftFrames + 1 : 0
+                        self.vapAgreeFrames = agrees ? self.vapAgreeFrames + 1 : 0
                         if index == results.count - 1 {
                             await self.applyVAPResult(res, predictsShift: self.vapShiftFrames >= 2)
                         }
@@ -590,10 +600,12 @@ final class CascadeFullDuplexAudioEngine {
         tapProcessor.updateVAPSignal(vadUser: res.vadUser, pNowUser: res.pNowUser)
         onTurnTelemetry?(res.summary)
 
-        guard tuningParams.vapAssistEnabled, !isSoftPauseVerifying else { return }
         let pause = tapProcessor.userPauseStateForVAP
+        if !pause.isPaused { smartTurnAwaitsVAP = false }
+        guard tuningParams.vapAssistEnabled, !isSoftPauseVerifying else { return }
         guard pause.isPaused, pause.speechActiveMs >= 350.0, pause.silenceMs >= 180.0 else { return }
-        if predictsShift {
+        if predictsShift || (smartTurnAwaitsVAP && vapAgreeFrames >= 2) {
+            smartTurnAwaitsVAP = false
             // The AI's turn now: commit immediately without waiting 850-1350ms.
             if let pcm = tapProcessor.commitTurnIfStillPaused() {
                 await handleDetectedSpeechEnd(capturedPCM16k: pcm)
@@ -941,7 +953,13 @@ final class CascadeFullDuplexAudioEngine {
                 let summary = String(format: "%@ ・ SmartTurn %@ (p=%.2f, %.1fms)", vadTag, verdict, res.probability, res.elapsedMs)
                 self.lastSmartTurnSummary = summary
                 self.onTurnTelemetry?(summary)
-                if res.probability >= completeThresh {
+                let needsVAP = self.vapBackend.hasPrefix("v3") && self.tuningParams.vapAssistEnabled
+                    && self.tuningParams.smartTurnMinVAP > 0
+                if res.probability >= completeThresh, needsVAP, self.vapAgreeFrames < 2 {
+                    // On a two-speaker recording, 24 of 71 mid-turn pauses were cut when either model could end the
+                    // turn, and 13 when Smart Turn needed VAP to agree. The silence timer still ends the turn.
+                    self.smartTurnAwaitsVAP = true
+                } else if res.probability >= completeThresh {
                     if let pcm = self.tapProcessor.commitTurnIfStillPaused() {
                         await self.handleDetectedSpeechEnd(capturedPCM16k: pcm)
                     }
