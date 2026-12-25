@@ -67,6 +67,21 @@ final class AIVoiceprintGuard: @unchecked Sendable {
         return sim
     }
 
+    /// One or more reactions in a row, and nothing else: "そうそう", "へえそうなんですね", "うんうんでしょうね".
+    /// Requests ("待って", "違う"), real questions ("なんで") and answers with content do not match.
+    private static let jaReactionPattern: String = {
+        let units = [
+            "ふふ+", "はは+", "あはは+", "ふっ", "ん[ーん]*", "う+ん", "うー+ん", "あ[ーあっ]*", "お[ーおっ]*", "え[ーえっ]*",
+            "へ[ーえぇ]+", "ほ[ーうぉ]+", "ふー?ん", "はい", "ねー?",
+            "そう(そう|か|っか|ね|よ|よね|だね|だよ|だよね|だな|です|ですか|ですね|ですよね|なの|なのね|なんだ|なんだね|なんだよ|なんです|なんですか|なんですね|いうことか?|かも|かもね)*ー?",
+            "そっ?か+", "(だ|です)?よ?ねー?", "でしょう?ね?", "だろうね", "かもね?", "(たし|確)かにね?", "(なる|成る)(ほど|程)(ね|です|ですね)?ー?",
+            "(わか|分か|解)(る|るわ|るよ|ります|りました|った)ー?", "(いい|良い)(ね|よね|な|じゃん|ですね|ですよね)ー?", "いいね", "(すご|凄)(い|ー?い|っ)(ね|な|ですね)?",
+            "まじ(か|で|だ)?", "マジ(か|で|だ)?", "(ほんと|本当)(に|だ|だね|ですか|ですね)?", "やばい?(ね|な)?", "さすが(だね|ですね)?",
+            "(おもしろ|面白)い?(ね|な|ですね)?", "(たの|楽)しそう(だね|ですね)?", "(おい|美味)しそう(だね|ですね)?", "(オッケー|おっけー|ok|okay|りょうかい|了解)(です)?",
+        ]
+        return "^(?:" + units.joined(separator: "|") + ")+$"
+    }()
+
     /// Returns true if `text` is a short conversational backchannel (e.g. "うん", "なるほど", "へえ", "yeah")
     /// that should NOT abort the AI's ongoing utterance.
     static func isShortBackchannel(_ rawText: String) -> Bool {
@@ -74,20 +89,13 @@ final class AIVoiceprintGuard: @unchecked Sendable {
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "[。、.,!！?？…・\\s]+", with: "", options: .regularExpression)
-        guard !cleaned.isEmpty, cleaned.count <= 8 else { return false }
-        let jaBackchannels: Set<String> = [
-            "ん", "んー", "あ", "お", "え", "ふっ",
-            "うん", "うんうん", "うーん", "はい", "はいはい", "ええ", "えー", "へえ", "へー",
-            "ほう", "ほー", "おお", "おー", "あー", "ああ", "なるほど", "そうなんだ", "そうなの",
-            "そうか", "そっか", "たしかに", "確かに", "わかる", "わかるー", "ふーん", "ふん",
-            "いいね", "いいじゃん", "すごい", "すごーい", "まじ", "まじか", "ほんと", "本当",
-            "オッケー", "おっけー", "りょうかい", "了解"
-        ]
+        guard !cleaned.isEmpty, cleaned.count <= 20 else { return false }
+        if cleaned.range(of: jaReactionPattern, options: .regularExpression) != nil { return true }
         let enBackchannels: Set<String> = [
             "uhhuh", "mmhmm", "mhm", "yeah", "yep", "yes", "ok", "okay", "right",
             "sure", "nice", "cool", "wow", "oh", "ah", "isee", "gotit"
         ]
-        return jaBackchannels.contains(cleaned) || enBackchannels.contains(cleaned)
+        return enBackchannels.contains(cleaned)
     }
 
     /// Combined Phase-2 decision: checks short backchannel passthrough first, then guarded AI voiceprint echo rejection.

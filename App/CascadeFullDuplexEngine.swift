@@ -220,6 +220,10 @@ final class CascadeFullDuplexAudioEngine {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var latestPartialText = ""
+    private var softPauseStartedAt: TimeInterval = 0
+    private var softPauseTranscript = ""
+    /// The candidate has ended and its transcript is being finalized; that result decides, not the timeout.
+    private var isEvaluatingSoftPause = false
     private var recognitionGeneration: UInt64 = 0
     private var pendingFinalContinuation: CheckedContinuation<String, Never>?
 
@@ -255,8 +259,18 @@ final class CascadeFullDuplexAudioEngine {
     var nearEndDiagnostics: NearEndDiagnostics { tapProcessor.nearEndDiagnosticsSnapshot }
     func debugTapeWAV() -> Data? { tapProcessor.debugTapeWAV() }
 
+    /// How recent user turns were ended, for judging turn-taking from `/api/fullduplex/status`.
+    private(set) var turnEndLog: [String] = []
+
+    private func logTurnEnd(_ cause: String) {
+        let vap = lastVAPResult.map { String(format: "pNowAI=%.2f", $0.pNowAI) } ?? "no VAP"
+        turnEndLog.append("\(cause) \(vap)")
+        if turnEndLog.count > 20 { turnEndLog.removeFirst() }
+    }
+
     private func logBargeIn(_ outcome: String) {
-        bargeInLog.append("\(outcome) | \(lastBargeInEvent)")
+        let waitedMs = softPauseStartedAt > 0 ? (ProcessInfo.processInfo.systemUptime - softPauseStartedAt) * 1000 : 0
+        bargeInLog.append(String(format: "%@ after %.0fms heard=\"%@\" | %@", outcome, waitedMs, softPauseTranscript, lastBargeInEvent))
         if bargeInLog.count > 20 { bargeInLog.removeFirst() }
     }
 
@@ -347,8 +361,10 @@ final class CascadeFullDuplexAudioEngine {
         // (AVAudioSourceNode continuous output render + AVAudioSinkNode direct input capture).
         let built: (engine: AVAudioEngine, source: AVAudioSourceNode, sink: AVAudioSinkNode, format: AVAudioFormat, vpActive: Bool)
         audioStartLog = []
+        let useVoiceProcessing = !Self.voiceProcessingKnownBroken
         do {
-            built = try buildAndStartEngine(enableVoiceProcessing: true, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
+            if !useVoiceProcessing { preferSessionEchoCancellation() }
+            built = try buildAndStartEngine(enableVoiceProcessing: useVoiceProcessing, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
             audioStartLog.append("start: voice_processing=\(built.vpActive)")
         } catch {
             audioStartLog.append("start: voice processing failed: \(error)")
@@ -381,9 +397,26 @@ final class CascadeFullDuplexAudioEngine {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled, let self, self.isRunning else { return }
                 guard self.tapCallbackCount == 0, self.isVoiceProcessingActive else { return }
+                if !useVoiceProcessing {
+                    UserDefaults.standard.set(
+                        ProcessInfo.processInfo.operatingSystemVersionString, forKey: Self.voiceProcessingBrokenKey
+                    )
+                }
                 await self.rebuildEngine(voiceProcessing: useVoiceProcessing, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
             }
         }
+    }
+
+    /// The iOS build on which voice processing delivered no microphone audio even after a rebuild. Trying it again
+    /// at every start would cost the first 3 s of each conversation. An iOS update triggers a new attempt.
+    private static let voiceProcessingBrokenKey = "fullDuplex.voiceProcessingBrokenOn"
+
+    private static var voiceProcessingKnownBroken: Bool {
+        UserDefaults.standard.string(forKey: voiceProcessingBrokenKey) == ProcessInfo.processInfo.operatingSystemVersionString
+    }
+
+    static func retryVoiceProcessing() {
+        UserDefaults.standard.removeObject(forKey: voiceProcessingBrokenKey)
     }
 
     private func rebuildEngine(voiceProcessing: Bool, sensitivity: BargeInSensitivity, endOfTurnSilenceMs: Double) async {
@@ -605,9 +638,11 @@ final class CascadeFullDuplexAudioEngine {
         guard tuningParams.vapAssistEnabled, !isSoftPauseVerifying else { return }
         guard pause.isPaused, pause.speechActiveMs >= 350.0, pause.silenceMs >= 180.0 else { return }
         if predictsShift || (smartTurnAwaitsVAP && vapAgreeFrames >= 2) {
+            let cause = predictsShift ? "vap" : "smart_turn+vap"
             smartTurnAwaitsVAP = false
             // The AI's turn now: commit immediately without waiting 850-1350ms.
             if let pcm = tapProcessor.commitTurnIfStillPaused() {
+                logTurnEnd(String(format: "%@ silence=%.0fms", cause, pause.silenceMs))
                 await handleDetectedSpeechEnd(capturedPCM16k: pcm)
             }
         } else if res.pNowUser >= 0.55 && res.vadUser < 0.35 && tapProcessor.isEligibleForBackchannel {
@@ -709,6 +744,7 @@ final class CascadeFullDuplexAudioEngine {
             },
             onSpeechEnd: { [weak self] pcm16k in
                 Task { @MainActor [weak self] in
+                    self?.logTurnEnd("silence_timer")
                     await self?.handleDetectedSpeechEnd(capturedPCM16k: pcm16k)
                 }
             },
@@ -961,6 +997,7 @@ final class CascadeFullDuplexAudioEngine {
                     self.smartTurnAwaitsVAP = true
                 } else if res.probability >= completeThresh {
                     if let pcm = self.tapProcessor.commitTurnIfStillPaused() {
+                        self.logTurnEnd("smart_turn")
                         await self.handleDetectedSpeechEnd(capturedPCM16k: pcm)
                     }
                 } else if res.probability < bcMaxProb && self.tapProcessor.isEligibleForBackchannel {
@@ -993,6 +1030,9 @@ final class CascadeFullDuplexAudioEngine {
             // If the candidate turns out to be a short backchannel ("うん", "なるほど"), cough/noise,
             // or high-similarity AI voiceprint echo, we seamlessly resume AI speech.
             isSoftPauseVerifying = true
+            softPauseStartedAt = ProcessInfo.processInfo.systemUptime
+            softPauseTranscript = ""
+            isEvaluatingSoftPause = false
             tapProcessor.setSoftPauseMode(true)
             playbackQueueBuffer.setSoftPaused(true)
             if isUsingAppleLiveASR {
@@ -1003,8 +1043,18 @@ final class CascadeFullDuplexAudioEngine {
             softPauseCommitTask?.cancel()
             softPauseCommitTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(1400))
-                guard !Task.isCancelled, let self, self.isRunning, self.isSoftPauseVerifying else { return }
-                // Sustained speech past 1400ms without finishing: commit as a real user barge-in.
+                guard let self else { return }
+                // "そうなんですね" plus 350 ms of silence plus final recognition takes longer than 1400 ms.
+                // Give it up to 1 s more while all that was heard so far is a reaction.
+                let deadline = ProcessInfo.processInfo.systemUptime + 1.0
+                while !Task.isCancelled, self.isSoftPauseVerifying, !self.isEvaluatingSoftPause,
+                      AIVoiceprintGuard.isShortBackchannel(self.latestPartialText),
+                      ProcessInfo.processInfo.systemUptime < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                guard !Task.isCancelled, self.isRunning, self.isSoftPauseVerifying, !self.isEvaluatingSoftPause else { return }
+                // Sustained speech without finishing: commit as a real user barge-in.
+                self.softPauseTranscript = self.latestPartialText
                 self.commitSoftPauseAsRealBargeIn()
             }
             return
@@ -1052,6 +1102,8 @@ final class CascadeFullDuplexAudioEngine {
 
     private func handleDetectedSpeechEnd(capturedPCM16k: Data) async {
         guard isRunning else { return }
+        isEvaluatingSoftPause = isSoftPauseVerifying
+        defer { isEvaluatingSoftPause = false }
 
         if isUsingAppleLiveASR {
             // Always signal endAudio and wait for SFSpeechRecognizer's `isFinal` rescoring
@@ -1064,6 +1116,7 @@ final class CascadeFullDuplexAudioEngine {
             cancelRecognitionSession()
 
             if isSoftPauseVerifying {
+                softPauseTranscript = finalText
                 let diag = tapProcessor.debugDiagnosticsSnapshot
                 let eval = AIVoiceprintGuard.shared.evaluateSoftPauseCandidate(
                     transcript: finalText,

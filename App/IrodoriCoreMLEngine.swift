@@ -16,6 +16,8 @@ struct IrodoriCoreMLMetricsSummary: Sendable, Equatable {
     let sampleRate: Int
     let usedFastDecoder: Bool
     let ditComputeUnits: String?
+    /// How often a failed synthesis forced a full engine reload since launch. Each one takes many seconds.
+    let engineReloads: Int
 
     var formatted: String {
         let khz = sampleRate / 1000
@@ -86,6 +88,7 @@ actor IrodoriCoreMLEngine {
     private var loadedCompactMemory: Bool?
     private var preloadedDecoder: IrodoriV5Decoder?
     private var lastMetrics: IrodoriCoreMLMetricsSummary?
+    private var engineReloads = 0
 
     static var maxCachedSpeakers: Int {
         let mem = ProcessInfo.processInfo.physicalMemory
@@ -279,6 +282,7 @@ actor IrodoriCoreMLEngine {
         } catch {
             // Core ML execution plan compilation (e.g. style_condition) can fail transiently under
             // ANE/memory pressure. Release all cached speaker engines and retry once cleanly.
+            if Task.isCancelled || error is CancellationError { throw error }
             await unload()
             try? await Task.sleep(for: .milliseconds(150))
             let freshEngine = await getOrCreateEngine(pack: pack, kind: kind, compact: compact, refKey: refKey)
@@ -355,6 +359,9 @@ actor IrodoriCoreMLEngine {
         } catch {
             // Core ML / ANE execution plans (e.g. style_condition) can fail transiently under memory pressure
             // or after lock transitions. Release all cached engines and retry once cleanly.
+            // A barge-in cancels the synthesis. Unloading here made the next reply reload everything.
+            if Task.isCancelled || error is CancellationError { throw error }
+            engineReloads += 1
             await unload()
             try? await Task.sleep(for: .milliseconds(150))
             try await loadAndWarmup(kind: kind, useFastDecoder: wantFast, referenceURLOverride: refURL)
@@ -374,7 +381,8 @@ actor IrodoriCoreMLEngine {
             audioSeconds: result.metrics.audioSeconds,
             sampleRate: result.sampleRate,
             usedFastDecoder: wantFast,
-            ditComputeUnits: result.metrics.ditComputeUnits
+            ditComputeUnits: result.metrics.ditComputeUnits,
+            engineReloads: engineReloads
         )
 
         let cleanedSamples = Self.trimEdgeArtifactsAndFade(

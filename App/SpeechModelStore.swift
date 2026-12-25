@@ -713,6 +713,13 @@ final class SpeechModelStore: ObservableObject {
             if let readyWav = try? await irodoriCoreMLEngine.synthesize(text: LoadedModelKind.tts.readyPhrase, emotion: .neutral) {
                 enqueueAnnouncement(readyWav)
             }
+            // The short phrase does not touch the model variants for long sentences. Without this the first
+            // long reply loads them, which can take many seconds right after an install.
+            loadingOverlayDetail = "\(title)\n長い文章用のウォームアップ中…"
+            for text in ["今日はとてもいい天気なので、散歩に行きませんか？",
+                         "今日はとてもいい天気なので、駅前の公園まで散歩に行って、帰りに美味しいコーヒーでも飲みませんか？"] {
+                _ = try? await irodoriCoreMLEngine.synthesize(text: text, emotion: .neutral)
+            }
             isIrodoriCoreMLLoaded = true
             isTTSLoaded = true
             activeCoreMLModel = kind

@@ -1304,7 +1304,6 @@ final class AudioProbe: ObservableObject {
             guard let self, self.isCascadeFullDuplexActive else { return }
             self.proactiveTimerTask?.cancel()
             self.proactiveTimerTask = nil
-            self.consecutiveProactiveCount = 0
             self.warmTTSIfIdle()
             self.cascadeFullDuplexState = .userSpeaking
             self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
@@ -1518,6 +1517,7 @@ final class AudioProbe: ObservableObject {
                     self.scheduleProactiveCheck()
                     return
                 }
+                self.consecutiveProactiveCount = 0
                 self.cascadeFullDuplexActiveUserText = resolvedText
                 try await self.runCascadeFullDuplexTurn(userText: resolvedText)
                 guard !Task.isCancelled, self.isCascadeFullDuplexActive else { return }
@@ -1722,10 +1722,12 @@ final class AudioProbe: ObservableObject {
         case 0:
             lines.append("- 軽いあいさつか、答えやすい質問をひとつ。")
         case 1:
-            lines.append("- 同じ話題の別の面に触れる。同じ質問や言い回しは繰り返さない。")
+            lines.append("- 上の「返事なし」の言葉と同じ題材・同じ質問は使わず、最後のやり取りの別の部分に触れる。")
         default:
-            lines.append("- 返事を求める質問はしない。これまでの会話から連想したことを、独り言のように1文だけ。")
+            lines.append("- 上の「返事なし」の言葉に出てきた題材はもう話さない。少し離れた別の題材に移る。")
+            lines.append("- 返事を求める質問はしない。独り言のように1文だけ。")
         }
+        if !unanswered.isEmpty { lines.append("- 前と同じ言い出し（「ふふ」など）で始めない。") }
         lines.append("- 長期メモリの「（推測）」は確かではないので、会話に出ていなければ話題にしない。")
         lines.append("- この指示や無音の秒数には触れない。")
         return lines.joined(separator: "\n")
@@ -1917,9 +1919,11 @@ final class AudioProbe: ObservableObject {
                     let wav = try await synthesizeTurn(chunk, emotion: activeEmotion)
                     let ttsEnd = ProcessInfo.processInfo.systemUptime
                     chunkTimeline.append(String(
-                        format: "text@%.2fs tts=%.2fs ready@%.2fs audio=%.2fs chars=%d",
+                        format: "text@%.2fs tts=%.2fs ready@%.2fs audio=%.2fs chars=%d model_load=%.2fs reloads=%d",
                         ttsStart - turnStart, ttsEnd - ttsStart, ttsEnd - turnStart,
-                        Self.wavSeconds(wav), plainText.count
+                        Self.wavSeconds(wav), plainText.count,
+                        (speechModels.lastCoreMLMetricsDetail?.loadMS ?? 0) / 1000,
+                        speechModels.lastCoreMLMetricsDetail?.engineReloads ?? 0
                     ))
                     if chunkTimeline.count > 60 { chunkTimeline.removeFirst() }
                     if firstTTSSynthesisSeconds == nil {
@@ -2270,6 +2274,7 @@ final class AudioProbe: ObservableObject {
                 if let v = json["vap_assist_enabled"] as? Bool { params.vapAssistEnabled = v }
                 if let v = (json["vap_commit_threshold"] as? NSNumber)?.floatValue { params.vapCommitThreshold = max(0.5, min(0.99, v)) }
                 if let v = (json["smart_turn_min_vap"] as? NSNumber)?.floatValue { params.smartTurnMinVAP = max(0, min(0.95, v)) }
+                if json["retry_voice_processing"] as? Bool == true { CascadeFullDuplexAudioEngine.retryVoiceProcessing() }
                 if let v = json["vap_use_gpu"] as? Bool { UserDefaults.standard.set(v, forKey: MaAIVAPStreamEngine.useGPUKey) }
                 if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
                 if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }
@@ -2349,6 +2354,7 @@ final class AudioProbe: ObservableObject {
                 "linear_aec_reduction_db": nearEnd.linearAECReductionDB,
                 "chunk_timeline": chunkTimeline,
                 "barge_in_log": cascadeFullDuplexEngine.bargeInLog,
+                "turn_end_log": cascadeFullDuplexEngine.turnEndLog,
                 "near_end_evidence_ms": nearEnd.evidenceMs,
                 "near_end_score": nearEnd.score,
                 "echo_leak_db": nearEnd.meanLeakDB,
