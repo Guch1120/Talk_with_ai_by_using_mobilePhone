@@ -282,6 +282,21 @@ enum ToolCallDialect: String, Sendable, Equatable {
     /// Lightweight heuristic for queries that unmistakably require live/real-time web facts,
     /// helping small 1B-3B models avoid skipping web search in `.auto` mode without hijacking
     /// general knowledge or casual conversation.
+    /// The reply ends with the promise to look something up ("調べてみますね"), which small models give instead of a
+    /// tool call. A question ("調べてみましょうか？") leaves the decision to the user.
+    static func promisesSearch(_ reply: String) -> Bool {
+        let tail = String(reply.suffix(90))
+        let promise = "(調べ|検索し|探し|確認し|チェックし)て(み|き)(ます|るね|るわ|るよ|る。|る！)(?!か)|(調べ|検索し)ます(ね|。|！)"
+        guard tail.range(of: promise, options: .regularExpression) == nil else { return true }
+        return tail.range(of: "検索|調べ", options: .regularExpression) != nil
+            && tail.range(of: "(ちょっと|少し|少々)(だけ)?(待って|お待ち)", options: .regularExpression) != nil
+    }
+
+    /// The last reply talked about looking something up, so a short "はい" may accept that.
+    static func offersSearch(_ reply: String) -> Bool {
+        reply.suffix(120).range(of: "検索|調べ", options: .regularExpression) != nil
+    }
+
     /// The user names the search itself, so there is nothing to judge.
     static func explicitlyRequestsSearch(_ text: String) -> Bool {
         ["検索して", "調べて", "ググって"].contains { text.contains($0) }
@@ -452,10 +467,13 @@ actor DuckDuckGoSearchClient {
             // Enrich top hit with a short on-device page excerpt (2.5s timeout, <= 450 chars)
             // so weather/news sites whose search snippet is only a generic meta description
             // still provide actual live numbers and facts without bloating the prompt.
-            if let first = hits.first, let pageURL = first.resolvedURL {
-                if let excerpt = await Self.fetchPageExcerpt(from: pageURL) {
-                    hits[0].pageExcerpt = excerpt
+            // The first pages together: "best shops" articles name the shops in their headings, long after the intro.
+            let pages = hits.prefix(3).enumerated().compactMap { index, hit in hit.resolvedURL.map { (index, $0) } }
+            await withTaskGroup(of: (Int, String?).self) { group in
+                for (index, url) in pages {
+                    group.addTask { (index, await Self.fetchPageExcerpt(from: url, textLimit: index == 0 ? 450 : 160)) }
                 }
+                for await (index, excerpt) in group { hits[index].pageExcerpt = excerpt }
             }
             return .success(hits)
         } catch {
@@ -463,7 +481,7 @@ actor DuckDuckGoSearchClient {
         }
     }
 
-    private static func fetchPageExcerpt(from url: URL) async -> String? {
+    private static func fetchPageExcerpt(from url: URL, textLimit: Int) async -> String? {
         var request = URLRequest(url: url, timeoutInterval: 2.5)
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
@@ -496,12 +514,36 @@ actor DuckDuckGoSearchClient {
             if let mainRange = cleaned.range(of: "<(?:main|article)\\b[^>]*>([\\s\\S]*?)</(?:main|article)>", options: [.regularExpression, .caseInsensitive]) {
                 cleaned = String(cleaned[mainRange])
             }
-            let text = cleanHTML(cleaned)
-            guard text.count >= 20 else { return nil }
-            return String(text.prefix(450))
+            return excerpt(fromArticle: cleaned, textLimit: textLimit)
         } catch {
             return nil
         }
+    }
+
+    static func excerpt(fromArticle html: String, textLimit: Int) -> String? {
+        let text = cleanHTML(html)
+        guard text.count >= 20 else { return nil }
+        let headings = headings(in: html)
+        let intro = String(text.prefix(textLimit))
+        return headings.count >= 2 ? "見出し: \(headings.joined(separator: " / "))\n    \(intro)" : intro
+    }
+
+    /// Distinct h2-h4 headings, at most 12 and 360 characters.
+    private static func headings(in html: String) -> [String] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"<h([2-4])\b[^>]*>([\s\S]*?)</h\1>"#, options: [.caseInsensitive]
+        ) else { return [] }
+        var found: [String] = []
+        var length = 0
+        for match in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let range = Range(match.range(at: 2), in: html) else { continue }
+            let heading = String(cleanHTML(String(html[range])).prefix(50))
+            guard heading.count >= 2, !found.contains(heading) else { continue }
+            length += heading.count
+            guard found.count < 12, length <= 360 else { break }
+            found.append(heading)
+        }
+        return found
     }
 
     static func formatContextBlock(query: String, hits: [WebSearchHit]) -> String {

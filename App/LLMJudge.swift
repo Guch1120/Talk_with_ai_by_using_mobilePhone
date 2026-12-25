@@ -50,9 +50,11 @@ final class LLMJudge: @unchecked Sendable {
     }
 
     static let searchMinScore: Float = 1
+    /// After the AI offered to look something up: a yes scored 0.8 to 1.6, a no below -0.5.
+    static let acceptedOfferMinScore: Float = 0.2
 
     static func searchPrompt(text: String, history: [(user: String, assistant: String)]) -> String {
-        let lines = history.map { "相手: \($0.user.prefix(120))\nあなた: \($0.assistant.prefix(120))" }
+        let lines = history.map { "相手: \($0.user.prefix(120))\nあなた: \($0.assistant.suffix(120))" }
         return (lines + ["相手: \(text.prefix(300))"]).joined(separator: "\n") + "\n\n判定:"
     }
 

@@ -89,6 +89,14 @@ actor IrodoriCoreMLEngine {
     private var preloadedDecoder: IrodoriV5Decoder?
     private var lastMetrics: IrodoriCoreMLMetricsSummary?
     private var engineReloads = 0
+    /// Errors of failed syntheses with the memory left at that moment, for `/api/fullduplex/status`.
+    private(set) var errorLog: [String] = []
+
+    private func logError(_ error: Error, step: String, text: String) {
+        let availableMB = os_proc_available_memory() / 1_048_576
+        errorLog.append("\(step) chars=\(text.count) available=\(availableMB)MB: \(String(describing: error).prefix(240))")
+        if errorLog.count > 10 { errorLog.removeFirst() }
+    }
 
     static var maxCachedSpeakers: Int {
         let mem = ProcessInfo.processInfo.physicalMemory
@@ -361,12 +369,25 @@ actor IrodoriCoreMLEngine {
             // or after lock transitions. Release all cached engines and retry once cleanly.
             // A barge-in cancels the synthesis. Unloading here made the next reply reload everything.
             if Task.isCancelled || error is CancellationError { throw error }
-            engineReloads += 1
-            await unload()
-            try? await Task.sleep(for: .milliseconds(150))
-            try await loadAndWarmup(kind: kind, useFastDecoder: wantFast, referenceURLOverride: refURL)
-            guard let reloadedEngine = enginesByRefKey[refKey] else { throw error }
-            result = try await reloadedEngine.synthesize(request)
+            logError(error, step: "synthesize", text: text)
+            // Reloading everything takes 3 to 9 s in the middle of a reply, so try the same engine once more first.
+            try await Task.sleep(for: .milliseconds(60))
+            if let second = try? await targetEngine.synthesize(request) {
+                result = second
+            } else {
+                try Task.checkCancellation()
+                engineReloads += 1
+                await unload()
+                try? await Task.sleep(for: .milliseconds(150))
+                try await loadAndWarmup(kind: kind, useFastDecoder: wantFast, referenceURLOverride: refURL)
+                guard let reloadedEngine = enginesByRefKey[refKey] else { throw error }
+                do {
+                    result = try await reloadedEngine.synthesize(request)
+                } catch {
+                    logError(error, step: "after reload", text: text)
+                    throw error
+                }
+            }
         }
         lastMetrics = IrodoriCoreMLMetricsSummary(
             synthesisMS: result.metrics.synthesisMS,

@@ -162,6 +162,15 @@ jobs:
             -authenticationKeyIssuerID "$APPSTORE_ISSUER_ID"
           ls -lh "$RUNNER_TEMP/export"
 
+      # The export signs again and silently drops entitlements the App ID does not have. Without these two the app
+      # ran out of memory in the middle of a conversation.
+      - name: Verify entitlements of the exported app
+        run: |
+          set -euo pipefail
+          unzip -q "$RUNNER_TEMP"/export/*.ipa -d "$RUNNER_TEMP/exported-app"
+          bash scripts/ci/verify_entitlements.sh \
+            "$RUNNER_TEMP/exported-app/Payload/TalkWithAI.app" App/TalkWithAI.entitlements
+
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:

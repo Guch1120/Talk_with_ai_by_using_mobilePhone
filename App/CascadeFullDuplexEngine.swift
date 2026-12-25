@@ -202,6 +202,10 @@ final class CascadeFullDuplexAudioEngine {
     var onPartialTranscript: ((String) -> Void)?
     /// How surely this interjection is only a reaction to what the AI says (log-odds). nil: no judgement available.
     var judgeReaction: ((String) async -> Float?)?
+    /// Words the user is likely to say next. They steer the recognizer between homophones and towards names.
+    var recognitionHints: (() -> [String])?
+    /// Final transcripts with the recognizer's other candidates, for judging what a better choice could gain.
+    private(set) var recognitionLog: [String] = []
     var onCalibrationFinished: (() -> Void)?
     var onUserSpeechStarted: (() -> Void)?
     var onUserSpeechDiscarded: (() -> Void)?
@@ -1277,6 +1281,7 @@ final class CascadeFullDuplexAudioEngine {
         if #available(iOS 16.0, *) {
             request.addsPunctuation = true
         }
+        request.contextualStrings = recognitionHints?() ?? []
 
         recognitionGeneration &+= 1
         let generation = recognitionGeneration
@@ -1299,6 +1304,9 @@ final class CascadeFullDuplexAudioEngine {
                         self.onPartialTranscript?(text)
                     }
                     if result.isFinal {
+                        let candidates = result.transcriptions.prefix(4).map(\.formattedString)
+                        self.recognitionLog.append(candidates.joined(separator: " | "))
+                        if self.recognitionLog.count > 20 { self.recognitionLog.removeFirst() }
                         self.resolvePendingFinal(with: self.latestPartialText)
                     }
                 }

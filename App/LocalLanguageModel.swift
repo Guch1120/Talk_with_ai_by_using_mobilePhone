@@ -549,8 +549,10 @@ actor LocalLanguageModel {
             timeoutMs: 1200
         )
         try Task.checkCancellation()
+        let wasOffered = history.last.map { ToolCallDialect.offersSearch($0.assistant) } ?? false
+        let minScore = wasOffered ? LLMJudge.acceptedOfferMinScore : LLMJudge.searchMinScore
         let needsSearch = ToolCallDialect.explicitlyRequestsSearch(text)
-            || (judged.map { $0 >= LLMJudge.searchMinScore } ?? ToolCallDialect.requiresFreshWebSearch(for: text))
+            || (judged.map { $0 >= minScore } ?? ToolCallDialect.requiresFreshWebSearch(for: text))
         if needsSearch {
             onStatus?("検索クエリを作成中...")
             let decision = try? runtime.decideSearchWithRouter(
@@ -612,6 +614,29 @@ actor LocalLanguageModel {
             }
             // No tool call emitted — phrases were already streamed live via onPhrase.
             let cleaned = Self.stripControlTokens(firstOutput)
+            if ToolCallDialect.promisesSearch(cleaned) {
+                // Keep the promise now; the answer follows the words already being spoken.
+                try Task.checkCancellation()
+                let turn = ConversationTurn(user: text, assistant: cleaned)
+                let decision = try? runtime.decideSearchWithRouter(
+                    user: "お願い、調べて。", history: history + [turn], currentDate: currentDateText, forceQuery: true
+                )
+                let query = decision?.query ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let answer = try await executeSearchAndAnswer(
+                    runtime: runtime,
+                    text: "\(datedUserText)\n（あなたは今「\(cleaned.suffix(60))」と言って調べ終えたところです。前置きや同じ言葉を繰り返さず、分かったことから話してください。）",
+                    baseSystem: system,
+                    history: history,
+                    query: query,
+                    mode: .auto,
+                    strategyLabel: "自動（調べると言った続き）",
+                    maxResults: searchSettings.maxResults,
+                    onStatus: onStatus,
+                    onPartialText: { onPartialText?(cleaned + " " + $0) },
+                    onPhrase: onPhrase
+                )
+                return (cleaned + " " + answer.reply, answer.outcome)
+            }
             let outcome = WebSearchOutcome(
                 mode: .auto,
                 strategyLabel: runtime.toolDialect.displayName,
@@ -1142,6 +1167,8 @@ private final class GGUFSession: @unchecked Sendable {
             routerSystem = """
             現在日時: \(currentDate)
             ユーザーの発言をDuckDuckGoで調べるための最適な日本語検索クエリを1つだけ作ってください。
+            短い返事のときは、直前の会話で調べると言った内容にしてください。
+            「来月」「昨日」などは現在日時から具体的な年月日に直してください。音声認識の誤字は直してください。
             必ずJSONのみで {"search":true,"query":"検索キーワード"} の形式で出力してください。
             """
         } else {

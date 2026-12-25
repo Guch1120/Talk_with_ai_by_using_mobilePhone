@@ -1291,6 +1291,15 @@ final class AudioProbe: ObservableObject {
         transcript = ""
 
         languageModel.judges.prepare()
+        cascadeFullDuplexEngine.recognitionHints = { [weak self] in
+            guard let self else { return [] }
+            let turns = self.history.suffix(6).filter { !$0.user.hasPrefix(Self.silenceNotePrefix) }
+            return RecognitionHints.words(
+                userWords: UserDefaults.standard.string(forKey: "asr.userWords") ?? "",
+                // Not the user's transcripts: a word heard wrong once would be favoured from then on.
+                texts: turns.map(\.assistant) + [self.reply]
+            )
+        }
         cascadeFullDuplexEngine.judgeReaction = { [weak self] text in
             guard let self else { return nil }
             let spoken = self.cascadeFullDuplexSpokenSoFar
@@ -1577,6 +1586,27 @@ final class AudioProbe: ObservableObject {
 
     /// The first synthesis after a pause took 2.4 s on the phone against 0.2-0.6 s when warm. Run a throwaway
     /// one while the user is still talking, so the reply does not pay for it.
+    private static func memorySummary() -> String {
+        let memory = DeviceMemorySnapshot.capture()
+        return "used=\(memory.appFootprint / 1_048_576)MB free=\(memory.availableBudget / 1_048_576)MB"
+    }
+
+    private static let sessionLogKey = "fullDuplex.sessionLog"
+    /// The log of the app's previous run, read once at launch: after a crash it is all that is left.
+    private static let previousSessionLog = UserDefaults.standard.stringArray(forKey: sessionLogKey) ?? []
+
+    private func saveSessionLog() {
+        _ = Self.previousSessionLog
+        var lines: [String] = Array(chunkTimeline.suffix(12))
+        lines += cascadeFullDuplexEngine.audioStartLog
+        lines += cascadeFullDuplexEngine.bargeInLog
+        lines += cascadeFullDuplexEngine.turnEndLog
+        lines += languageModel.judges.log
+        lines += cascadeFullDuplexEngine.recognitionLog
+        lines += speechModels.coreMLErrorLog
+        UserDefaults.standard.set(lines, forKey: Self.sessionLogKey)
+    }
+
     private func warmTTSIfIdle() {
         guard ProcessInfo.processInfo.systemUptime - lastTTSUptime > 20 else { return }
         lastTTSUptime = ProcessInfo.processInfo.systemUptime
@@ -1689,7 +1719,9 @@ final class AudioProbe: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         func short(_ text: String) -> String {
-            text.count > 120 ? "\(text.prefix(120))…" : text
+            // The model copies the opening laugh of whatever it is shown.
+            let plain = text.replacingOccurrences(of: "^(ふふ|うふふ|えへへ)っ?[、！!。 ]*", with: "", options: .regularExpression)
+            return plain.count > 120 ? "\(plain.prefix(120))…" : plain
         }
         // What the AI already said into the silence, and the exchange before that.
         let unanswered = Array(history.reversed().prefix(while: { $0.user.hasPrefix(Self.silenceNotePrefix) }).reversed())
@@ -1930,12 +1962,14 @@ final class AudioProbe: ObservableObject {
                     let wav = try await synthesizeTurn(chunk, emotion: activeEmotion)
                     let ttsEnd = ProcessInfo.processInfo.systemUptime
                     chunkTimeline.append(String(
-                        format: "text@%.2fs tts=%.2fs ready@%.2fs audio=%.2fs chars=%d model_load=%.2fs reloads=%d",
+                        format: "text@%.2fs tts=%.2fs ready@%.2fs audio=%.2fs chars=%d model_load=%.2fs reloads=%d %@",
                         ttsStart - turnStart, ttsEnd - ttsStart, ttsEnd - turnStart,
                         Self.wavSeconds(wav), plainText.count,
                         (speechModels.lastCoreMLMetricsDetail?.loadMS ?? 0) / 1000,
-                        speechModels.lastCoreMLMetricsDetail?.engineReloads ?? 0
+                        speechModels.lastCoreMLMetricsDetail?.engineReloads ?? 0,
+                        Self.memorySummary()
                     ))
+                    saveSessionLog()
                     if chunkTimeline.count > 60 { chunkTimeline.removeFirst() }
                     if firstTTSSynthesisSeconds == nil {
                         firstTTSSynthesisSeconds = ProcessInfo.processInfo.systemUptime - ttsStart
@@ -2288,6 +2322,7 @@ final class AudioProbe: ObservableObject {
                 if let v = (json["reaction_max_vap_user"] as? NSNumber)?.floatValue { params.reactionMaxVAPUser = max(0, min(1.01, v)) }
                 if let v = (json["smart_turn_min_vap"] as? NSNumber)?.floatValue { params.smartTurnMinVAP = max(0, min(0.95, v)) }
                 if json["retry_voice_processing"] as? Bool == true { CascadeFullDuplexAudioEngine.retryVoiceProcessing() }
+                if let words = json["recognition_words"] as? String { UserDefaults.standard.set(words, forKey: "asr.userWords") }
                 if let v = json["vap_use_gpu"] as? Bool { UserDefaults.standard.set(v, forKey: MaAIVAPStreamEngine.useGPUKey) }
                 if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
                 if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }
@@ -2369,6 +2404,10 @@ final class AudioProbe: ObservableObject {
                 "barge_in_log": cascadeFullDuplexEngine.bargeInLog,
                 "turn_end_log": cascadeFullDuplexEngine.turnEndLog,
                 "judge_log": languageModel.judges.log,
+                "recognition_log": cascadeFullDuplexEngine.recognitionLog,
+                "tts_error_log": speechModels.coreMLErrorLog,
+                "memory": Self.memorySummary(),
+                "previous_session": Self.previousSessionLog,
                 "near_end_evidence_ms": nearEnd.evidenceMs,
                 "near_end_score": nearEnd.score,
                 "echo_leak_db": nearEnd.meanLeakDB,

@@ -114,6 +114,7 @@ final class SpeechModelStore: ObservableObject {
     @Published private(set) var activeCoreMLDownloadItem: CoreMLDownloadItem?
     @Published private(set) var lastCoreMLMetricsSummary: String?
     @Published private(set) var lastCoreMLMetricsDetail: IrodoriCoreMLMetricsSummary?
+    private(set) var coreMLErrorLog: [String] = []
 
     private static let root = URL.applicationSupportDirectory.appending(path: "SpeechModels")
     private static let installedWhisperKey = "asr.installedMap"
@@ -718,6 +719,8 @@ final class SpeechModelStore: ObservableObject {
             loadingOverlayDetail = "\(title)\n長い文章用のウォームアップ中…"
             for text in ["今日はとてもいい天気なので、散歩に行きませんか？",
                          "今日はとてもいい天気なので、駅前の公園まで散歩に行って、帰りに美味しいコーヒーでも飲みませんか？"] {
+                let available = DeviceMemorySnapshot.capture().availableBudget
+                if available > 0, available < 1_000 * 1_048_576 { break }
                 _ = try? await irodoriCoreMLEngine.synthesize(text: text, emotion: .neutral)
             }
             isIrodoriCoreMLLoaded = true
@@ -1302,11 +1305,18 @@ final class SpeechModelStore: ObservableObject {
     ) async throws -> Data? {
         guard synthesisEngine != .apple else { return nil }
         if synthesisEngine == .irodoriCoreML {
-            let wav = try await irodoriCoreMLEngine.synthesize(
-                text: text,
-                emotion: emotion,
-                referenceURLOverride: referenceURLOverride
-            )
+            let wav: Data
+            do {
+                wav = try await irodoriCoreMLEngine.synthesize(
+                    text: text,
+                    emotion: emotion,
+                    referenceURLOverride: referenceURLOverride
+                )
+            } catch {
+                coreMLErrorLog = await irodoriCoreMLEngine.errorLog
+                throw error
+            }
+            coreMLErrorLog = await irodoriCoreMLEngine.errorLog
             isIrodoriCoreMLLoaded = true
             isTTSLoaded = true
             cachedCoreMLSpeakerCount = await irodoriCoreMLEngine.cachedSpeakerCount()
