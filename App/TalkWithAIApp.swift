@@ -53,6 +53,13 @@ struct TalkWithAIApp: App {
     var body: some Scene {
         WindowGroup {
             MainTabs(probe: probe, speechModels: probe.speechModels, fullDuplex: probe.fullDuplex)
+                .task {
+                    // Only a developer launch over USB can pass these (see scripts/dev/usb_launch.sh).
+                    // They never start the microphone.
+                    let arguments = ProcessInfo.processInfo.arguments
+                    if arguments.contains("--start-server"), !probe.isRunning { probe.start() }
+                    if arguments.contains("--load-models") { await probe.loadAllPendingModels() }
+                }
         }
     }
 }

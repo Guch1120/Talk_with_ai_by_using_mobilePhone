@@ -327,6 +327,8 @@ final class CascadeFullDuplexAudioEngine {
         activeASRModeLabel = isUsingAppleLiveASR ? "Apple Live ASR" : "ローカルASR (PCM)"
 
         let session = AVAudioSession.sharedInstance()
+        // The load announcements leave a playback session active. Voice processing should start from a clean one.
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
@@ -373,18 +375,31 @@ final class CascadeFullDuplexAudioEngine {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled, let self, self.isRunning else { return }
                 guard self.tapCallbackCount == 0, self.isVoiceProcessingActive else { return }
-                self.rebuildEngine(voiceProcessing: useVoiceProcessing, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
+                await self.rebuildEngine(voiceProcessing: useVoiceProcessing, sensitivity: sensitivity, endOfTurnSilenceMs: endOfTurnSilenceMs)
             }
         }
     }
 
-    private func rebuildEngine(voiceProcessing: Bool, sensitivity: BargeInSensitivity, endOfTurnSilenceMs: Double) {
+    private func rebuildEngine(voiceProcessing: Bool, sensitivity: BargeInSensitivity, endOfTurnSilenceMs: Double) async {
         if let oldEngine = engine {
             oldEngine.stop()
             if let sink = inputSinkNode { oldEngine.detach(sink) }
             if let source = outputSourceNode { oldEngine.detach(source) }
         }
+        // While the old engine still holds the microphone, a new one reports an input format of 0 Hz.
+        engine = nil
+        outputSourceNode = nil
+        inputSinkNode = nil
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(false)
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled, isRunning else { return }
         if !voiceProcessing { preferSessionEchoCancellation() }
+        do {
+            try session.setActive(true)
+        } catch {
+            audioStartLog.append("session reactivation failed: \(error)")
+        }
         do {
             let rebuilt = try buildAndStartEngine(
                 enableVoiceProcessing: voiceProcessing,
@@ -403,6 +418,7 @@ final class CascadeFullDuplexAudioEngine {
         // Rebuilding reconfigured the processor, which forgets models that had already loaded.
         tapProcessor.setNeuralVADAvailable(isSileroVADActive)
         tapProcessor.setSmartTurnAvailable(isSmartTurnActive)
+        tapProcessor.setVAPFeedEnabled(vapBackend.hasPrefix("v3"))
     }
 
     /// Without the voice-processing unit iOS only cancels echo when the session asks for it (default mode, iOS 18.2+).

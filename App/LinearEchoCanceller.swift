@@ -131,7 +131,8 @@ struct LinearEchoCanceller {
                 constrainNext = (constrainNext + 1) % parts
             }
             if refEnergy > 1e-3 {
-                let db = 10 * log10f((micEnergy + 1e-9) / (errorEnergy + 1e-9))
+                // Blocks the filter would make worse are passed through unchanged, so they count as 0 dB.
+                let db = max(0, 10 * log10f((micEnergy + 1e-9) / (errorEnergy + 1e-9)))
                 reductionDB = 0.98 * reductionDB + 0.02 * db
             }
         }
