@@ -5,7 +5,7 @@ The GPSR commands follow the sentence patterns of RoboCupAtHome/CommandGenerator
 reached, not the official score: grasping, folding, driving and recognition always work unless a mishap is planned.
 
     python3 athome.py                               check the tasks themselves
-    python3 athome.py NAME BACKEND [SEEDS] [TASKS]  BACKEND: a llama-server port, or the iPhone app as http://127.0.0.1:PORT
+    python3 athome.py NAME BACKEND [SEEDS] [TASKS]  BACKEND: a llama-server port, or http://127.0.0.1:PORT of the iPhone app, which then plans and acts by itself
 """
 import copy, json, os, random, re, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -556,19 +556,25 @@ def export(task):
 
 # ---------------------------------------------------------------- running
 
-def server(backend, seed):
-    phone = backend.startswith("http")
+def server(port, seed):
     def think(system, user, rules):
-        if phone:
-            body, url = dict(system=system, user=user, grammar=rules, max_tokens=480, temperature=.3, seed=seed), backend + "/api/llm/complete"
-        else:
-            body = dict(messages=[dict(role="system", content=system), dict(role="user", content=user)], temperature=.3, seed=seed, max_tokens=480, chat_template_kwargs=dict(enable_thinking=False), grammar=rules)
-            url = f"http://127.0.0.1:{backend}/v1/chat/completions"
-        d = json.load(urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=300))
-        if phone: return d["text"], d["output_tokens"], d["prompt_tokens"], round(d["prompt_ms"] + d["generate_ms"])
+        body = dict(messages=[dict(role="system", content=system), dict(role="user", content=user)], temperature=.3, seed=seed, max_tokens=480, chat_template_kwargs=dict(enable_thinking=False), grammar=rules)
+        d = post(f"http://127.0.0.1:{port}/v1/chat/completions", body)
         t = d.get("timings", {})
         return d["choices"][0]["message"]["content"], d["usage"]["completion_tokens"], d["usage"]["prompt_tokens"], round(t.get("prompt_ms", 0) + t.get("predicted_ms", 0))
     return think
+
+def post(url, body):
+    return json.load(urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=600))
+
+def on_phone(url, task, index, seed):
+    d = post(url + "/api/robot/athome", dict(task=index, seed=seed))
+    if d.get("request") != task["request"]: raise SystemExit(f"the app has other tasks: {d.get('error') or d.get('request')}")
+    w, end = task["world"], d["end"]
+    w.things, w.closed, w.folded, w.log = {n: at for n, at in end["things"]}, set(end["closed"]), set(end["folded"]), [tuple(x) for x in end["log"]]
+    for k, room, at in end["people"]: w.people.setdefault(k, {}).update(room=room, at=at or None)
+    points = [(name, bool(check(w))) for name, check in task["goals"]]
+    return dict(points=points, share=sum(p for _, p in points) / len(points), ok=all(p for _, p in points), finished=d["finished"], rounds=d["rounds"])
 
 def main(name, backend, seeds=1, only=None):
     jobs = [(k, i, sd) for k, (_, n) in MAKE.items() if not only or k in only.split(",") for i in range(n) for sd in range(seeds)]
@@ -577,7 +583,8 @@ def main(name, backend, seeds=1, only=None):
     def one(j):
         task = MAKE[j[0]][0](j[1])
         start = time.time()
-        r = run(task, server(backend, j[2]))
+        index = sum(MAKE[k][1] for k in list(MAKE)[:list(MAKE).index(j[0])]) + j[1]
+        r = on_phone(backend, task, index, j[2]) if backend.startswith("http") else run(task, server(backend, j[2]))
         return dict(task=j[0], case=j[1], seed=j[2], request=task["request"], seconds=round(time.time() - start, 1), **r)
     with ThreadPoolExecutor(1 if backend.startswith("http") else 4) as pool:
         for r in pool.map(one, jobs):

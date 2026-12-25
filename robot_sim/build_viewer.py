@@ -1,5 +1,6 @@
 """Builds viewer.html from template.html and results/*.json. The plans are executed here, so the page only replays them."""
 import glob, json, os
+import athome as ah
 import planner as pl
 import recovery as rc
 import robot_sim as rs
@@ -99,7 +100,35 @@ for path in sorted(glob.glob(os.path.join(HERE, "results", "*.json"))):
     models.append(dict(name=NAMES.get(name, name), gb=GB.get(name, "?"), marks=marks, plans=plans, speed=speed, walk=walk))
 models.sort(key=lambda m: -sum(v > 0 for k in ((5, 6, 7) if any(m["marks"][5]) else (1,)) for c in m["marks"][k] for v in c) - 1000 * any(m["marks"][5]))
 cases = [dict(k=c[0], h=c[1], u=c[2]) for c in rs.C] + [dict(k=x[0], h=[], u=x[1], s=1) for x in rc.SURPRISES + pl.HELD]
-data = dict(cases=cases, start=rs.W0["obj"], people=rs.W0["people"], models=models, first=9)
+def arena():
+    """The RoboCup@Home runs: every try's score, and the first try step by step."""
+    jobs = [(k, i) for k, (_, n) in ah.MAKE.items() for i in range(n)]
+    tasks = []
+    for k, i in jobs:
+        t = ah.MAKE[k][0](i)
+        w = t["world"]
+        tasks.append(dict(k=t["kind"], u=t["request"], f=[[r, f] for r, f in w.furniture.items()], r=w.room, o=dict(w.things), p={n: [p["room"], p["at"]] for n, p in w.people.items()}, c=sorted(w.closed)))
+    out = []
+    for path in sorted(glob.glob(os.path.join(HERE, "results", "athome", "*.json"))):
+        name = os.path.basename(path)[:-5]
+        if name not in NAMES: continue
+        marks, plays = [[] for _ in jobs], [None] * len(jobs)
+        for row in json.load(open(path))["rows"]:
+            n = jobs.index((row["task"], row["case"]))
+            marks[n].append(round(row["share"], 2))
+            if row["seed"]: continue
+            steps, start = [], tasks[n]
+            for q, one in enumerate(row["rounds"]):
+                for x in one["steps"]:
+                    s = x.get("state")
+                    s = s and dict(r=s["room"], h=s["hand"], o={a: b for a, b in s["things"].items() if start["o"].get(a) != b}, p={a: b for a, b in s["people"].items() if start["p"].get(a) != b}, c=s["closed"])
+                    steps.append(dict(k=x["action"], t=x.get("target", ""), x=x.get("text", ""), q=q, **({"s": s} if s else {}), **({"e": x["error"]} if x["error"] else {}), **({"auto": 1} if x.get("auto") else {})))
+            plays[n] = dict(steps=steps, whys=[x["why"] for x in row["rounds"]], points=row["points"], ok=row["ok"])
+        out.append(dict(name=NAMES[name], gb=GB.get(name, "?"), marks=marks, plays=plays))
+    average = lambda m: sum(map(sum, m["marks"])) / max(1, sum(map(len, m["marks"])))
+    return dict(tasks=tasks, models=sorted(out, key=average, reverse=True))
+
+data = dict(arena=arena(), cases=cases, start=rs.W0["obj"], people=rs.W0["people"], models=models, first=9)
 page = open(os.path.join(HERE, "template.html")).read()
 page = page.replace("/*DATA*/null", json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c"))
 open(os.path.join(HERE, "viewer.html"), "w").write(page)

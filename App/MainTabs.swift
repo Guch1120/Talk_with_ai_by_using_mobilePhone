@@ -14,6 +14,9 @@ struct MainTabs: View {
     @AppStorage(SpeechEmotion.prosodyEnabledKey) private var ttsEmotionProsodyEnabled = true
     @AppStorage("conversation.fillerEnabled") private var fillerEnabled = true
 
+    /// `--show-robot` opens the robot tab, for screenshots over USB.
+    @State private var tab = ProcessInfo.processInfo.arguments.contains("--show-robot") ? 2 : 0
+
     private var memoryMode: MemoryManagementMode {
         MemoryManagementMode.resolve(memoryModeRaw)
     }
@@ -32,26 +35,30 @@ struct MainTabs: View {
     }
 
     var body: some View {
-        TabView {
+        TabView(selection: $tab) {
             NavigationStack {
                 ConversationTab(probe: probe, speechModels: speechModels, fullDuplex: fullDuplex)
             }
             .tabItem { Label("会話", systemImage: "bubble.left.and.text.bubble.right") }
+            .tag(0)
 
             NavigationStack {
                 ModelsTab(probe: probe, speechModels: speechModels, fullDuplex: fullDuplex)
             }
             .tabItem { Label("モデル", systemImage: "cpu") }
+            .tag(1)
 
             NavigationStack {
                 RobotView(probe: probe)
             }
             .tabItem { Label("ロボット", systemImage: "house") }
+            .tag(2)
 
             NavigationStack {
                 ConnectionTab(probe: probe, speechModels: speechModels)
             }
             .tabItem { Label("接続", systemImage: "cable.connector") }
+            .tag(3)
 
             NavigationStack {
                 Form {
@@ -161,6 +168,7 @@ struct MainTabs: View {
                 .navigationTitle("設定")
             }
             .tabItem { Label("設定", systemImage: "gearshape") }
+            .tag(4)
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             guard phase == .active else { return }
