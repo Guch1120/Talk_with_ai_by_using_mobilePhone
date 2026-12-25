@@ -54,11 +54,12 @@ if [ -z "$IPA_FILE" ]; then
 fi
 
 echo "[4/4] Installing $(basename "$IPA_FILE") onto USB iPhone via Docker (pymobiledevice3)..."
-# The device sometimes never reports the end of an install after the upload; a second try then works.
+# The install never finishes while the app is open on the iPhone. Close it there first: closing it from here could
+# cut off a conversation.
 installed=""
 for attempt in 1 2 3; do
   name="talkwithai-usb-install-$$-$attempt"
-  if timeout --foreground 120 docker run --rm --name "$name" \
+  if timeout --foreground -k 5 120 docker run --rm --name "$name" \
     -v /var/run/usbmuxd:/var/run/usbmuxd \
     -v /var/lib/lockdown:/var/lib/lockdown:ro \
     -v "$OUT_DIR":/ipa:ro \
@@ -67,7 +68,7 @@ for attempt in 1 2 3; do
     break
   fi
   docker stop -t 2 "$name" >/dev/null 2>&1 || true
-  echo "Install attempt $attempt did not finish."
+  echo "Install attempt $attempt did not finish. Close TalkWithAI on the iPhone."
   sleep 3
 done
 if [ -z "$installed" ]; then

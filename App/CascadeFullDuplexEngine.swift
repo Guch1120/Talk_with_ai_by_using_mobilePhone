@@ -290,6 +290,8 @@ final class CascadeFullDuplexAudioEngine {
     }
 
     var lastBargeInEvent: String { tapProcessor.lastBargeInEventSnapshot }
+    /// Possible interruptions the voice check delayed ("interrupted") or never let through ("missed").
+    var blockedBargeInLog: [String] { tapProcessor.blockedBargeInSnapshot }
     var debugDiagnostics: (rmsDB: Float, sileroProb: Float, echoFloorDB: Float, userSpeechDB: Float, playbackEnvelopeDB: Float, isPlaybackActive: Bool) {
         let base = tapProcessor.debugDiagnosticsSnapshot
         let pb = playbackQueueBuffer.outputEnvelopeSnapshot()
@@ -1496,6 +1498,29 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
     private var lastLevelReportTime: TimeInterval = 0
     private var tapCallbackCount: Int = 0
     private var lastBargeInEvent: String = ""
+    /// Sound the echo model could not explain while the AI spoke, but that the voice check held back.
+    private var blockedMs: Double = 0
+    private var blockedPeakProb: Float = 0
+    private var blockedPeakDB: Float = -120
+    private var blockedLog: [String] = []
+    var blockedBargeInSnapshot: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return blockedLog
+    }
+
+    private func finishBlockedBargeInLocked(_ outcome: String) {
+        if blockedMs >= 150 {
+            blockedLog.append(String(
+                format: "%@ held %.0fms silero_max=%.2f rms_max=%.1fdB user_ref=%.1fdB",
+                outcome, blockedMs, blockedPeakProb, blockedPeakDB, userSpeechRefDB
+            ))
+            if blockedLog.count > 20 { blockedLog.removeFirst() }
+        }
+        blockedMs = 0
+        blockedPeakProb = 0
+        blockedPeakDB = -120
+    }
 
     var lastBargeInEventSnapshot: String {
         lock.lock()
@@ -2191,6 +2216,17 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
                     && (recentNeuralProbs.max() ?? 0) >= effectiveBargeInVad
             } else {
                 nearEndConfirmed = detector.evidenceMs >= evidenceNeeded * 2
+            }
+            if useEchoModel, neuralVADAvailable, detector.evidenceMs >= evidenceNeeded {
+                blockedPeakProb = max(blockedPeakProb, recentNeuralProbs.max() ?? 0)
+                blockedPeakDB = max(blockedPeakDB, rmsDB)
+                if nearEndConfirmed && detector.isConverged {
+                    finishBlockedBargeInLocked("interrupted")
+                } else {
+                    blockedMs += durationMs
+                }
+            } else {
+                finishBlockedBargeInLocked("missed")
             }
             if useEchoModel ? (detector.isConverged && nearEndConfirmed) : bargeInConditionMet {
                 bargeInHoldAccumMs += durationMs

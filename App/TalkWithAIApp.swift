@@ -1633,6 +1633,7 @@ final class AudioProbe: ObservableObject {
         var lines: [String] = Array(chunkTimeline.suffix(12))
         lines += cascadeFullDuplexEngine.audioStartLog
         lines += cascadeFullDuplexEngine.bargeInLog
+        lines += cascadeFullDuplexEngine.blockedBargeInLog
         lines += cascadeFullDuplexEngine.turnEndLog
         lines += languageModel.judges.log
         lines += transcriptLog
@@ -2446,6 +2447,7 @@ final class AudioProbe: ObservableObject {
                 "linear_aec_reduction_db": nearEnd.linearAECReductionDB,
                 "chunk_timeline": chunkTimeline,
                 "barge_in_log": cascadeFullDuplexEngine.bargeInLog,
+                "barge_in_blocked": cascadeFullDuplexEngine.blockedBargeInLog,
                 "turn_end_log": cascadeFullDuplexEngine.turnEndLog,
                 "judge_log": languageModel.judges.log,
                 "recognition_log": cascadeFullDuplexEngine.recognitionLog,
