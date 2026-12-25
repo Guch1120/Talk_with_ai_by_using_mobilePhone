@@ -158,6 +158,7 @@ final class AudioProbe: ObservableObject {
     private let backchannelEngine = BackchannelEngine()
     private var proactiveTimerTask: Task<Void, Never>?
     private var consecutiveProactiveCount = 0
+    private var lastTTSUptime: TimeInterval = 0
     @Published var cascadeFullDuplexBargeInSensitivity: BargeInSensitivity = BargeInSensitivity.load() {
         didSet {
             UserDefaults.standard.set(cascadeFullDuplexBargeInSensitivity.rawValue, forKey: BargeInSensitivity.userDefaultsKey)
@@ -304,7 +305,8 @@ final class AudioProbe: ObservableObject {
 
     func loadAllPendingModels() async {
         // Load TTS first while RAM is maximally free so Core ML ANE initialization / e5rt caching runs fastest,
-        // then ASR, and finally the large LLM.
+        // then ASR, and finally the large LLM. Each load announces itself through the TTS voice.
+        Task { try? await MaAIVAPStreamEngine.shared.ensureDownloaded() }
         if !skipDeviceTTSForUSB, speechModels.needsTTSLoad {
             await speechModels.loadActiveTTS()
         }
@@ -689,6 +691,7 @@ final class AudioProbe: ObservableObject {
             let baseMessage = "\(model.name)（\(notes.joined(separator: "・"))）をロードしました"
             modelStatus = extraNotices.isEmpty ? baseMessage : "\(baseMessage)。\(extraNotices.joined(separator: "。"))"
             triggerPrefixWarmup()
+            Task { await speechModels.announceLoaded(.llm) }
         } catch {
             await syncLoadedLLMState()
             modelStatus = error.localizedDescription
@@ -800,10 +803,27 @@ final class AudioProbe: ObservableObject {
         speechAuthorization = SFSpeechRecognizer.authorizationStatus()
     }
 
+    private var promptWindowStartID: UUID?
+
+    /// The recent turns given to the LLM. The window keeps its start until it is full, then drops to 8 turns:
+    /// sliding by one turn each time would change the start of the prompt and throw away the whole KV cache.
+    private func promptHistory() -> [ConversationTurn] {
+        if let start = history.firstIndex(where: { $0.id == promptWindowStartID }) {
+            let window = history[start...]
+            let characters = window.reduce(0) { $0 + $1.user.count + $1.assistant.count }
+            if window.count <= 8 || (window.count <= 16 && characters <= (loadedContextSize ?? 4_096) / 3) {
+                return Array(window)
+            }
+        }
+        let window = Array(history.suffix(8))
+        promptWindowStartID = window.first?.id
+        return window
+    }
+
     private func triggerPrefixWarmup() {
         guard isLLMLoaded else { return }
         let system = systemPrompt()
-        let currentHistory = Array(history.suffix(8))
+        let currentHistory = promptHistory()
         prefixWarmupTask?.cancel()
         prefixWarmupTask = Task {
             await languageModel.warmUpPrefix(system: system, history: currentHistory)
@@ -995,7 +1015,7 @@ final class AudioProbe: ObservableObject {
         transcript = text
 
         let system = systemPrompt()
-        let currentHistory = Array(history.suffix(8))
+        let currentHistory = promptHistory()
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let useAppleDirect = speechModels.synthesisEngine.isBuiltIn
         let allowFiller = isFillerEnabled
@@ -1278,6 +1298,7 @@ final class AudioProbe: ObservableObject {
             self.proactiveTimerTask?.cancel()
             self.proactiveTimerTask = nil
             self.consecutiveProactiveCount = 0
+            self.warmTTSIfIdle()
             self.cascadeFullDuplexState = .userSpeaking
             self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
         }
@@ -1368,6 +1389,8 @@ final class AudioProbe: ObservableObject {
                 self.scheduleProactiveCheck()
             }
 
+            warmTTSIfIdle()
+
             // Pre-synthesize cached backchannel clips in the active speaker's voice (~0.3s total on Irodori Core ML).
             if cascadeFullDuplexBackchannelEnabled {
                 prewarmBackchannelsForCurrentVoice()
@@ -1418,7 +1441,9 @@ final class AudioProbe: ObservableObject {
         if let userText = cascadeFullDuplexActiveUserText {
             let spoken = cascadeFullDuplexSpokenSoFar.trimmingCharacters(in: .whitespacesAndNewlines)
             let fallbackPartial = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-            let preserved = !spoken.isEmpty ? spoken : fallbackPartial
+            // A proactive remark that was never heard is not part of the conversation.
+            let isProactive = userText.hasPrefix(Self.silenceNotePrefix)
+            let preserved = !spoken.isEmpty ? spoken : (isProactive ? "" : fallbackPartial)
             if !preserved.isEmpty {
                 let interruptedReply = "\(preserved)……（割り込みにより中断）"
                 reply = interruptedReply
@@ -1532,6 +1557,14 @@ final class AudioProbe: ObservableObject {
 
     // MARK: - Step 3 (Backchannel Prewarm) & Step 4 (Proactive Scheduler)
 
+    /// The first synthesis after a pause took 2.4 s on the phone against 0.2-0.6 s when warm. Run a throwaway
+    /// one while the user is still talking, so the reply does not pay for it.
+    private func warmTTSIfIdle() {
+        guard ProcessInfo.processInfo.systemUptime - lastTTSUptime > 20 else { return }
+        lastTTSUptime = ProcessInfo.processInfo.systemUptime
+        Task { _ = try? await self.synthesizeTurn("はい。", emotion: .neutral, recordForExport: false) }
+    }
+
     private func prewarmBackchannelsForCurrentVoice() {
         // Defer backchannel prewarm slightly and never run while an active turn is synthesizing,
         // so the very first conversational turn is never delayed behind 8 backchannel TTS jobs.
@@ -1543,7 +1576,8 @@ final class AudioProbe: ObservableObject {
             try? await Task.sleep(for: .seconds(6))
             guard let self, self.isCascadeFullDuplexActive, !self.isStandaloneBusy else { return }
             self.backchannelEngine.prewarmIfNeeded(voiceSignature: sig, language: language) { [weak self] text in
-                guard let self, !self.isStandaloneBusy else { return Data() }
+                guard let self, self.isCascadeFullDuplexActive else { throw CancellationError() }
+                guard !self.isStandaloneBusy, self.cascadeFullDuplexState == .listening else { return Data() }
                 return try await self.synthesizeTurn(text, emotion: .gentle, recordForExport: false)
             }
         }
@@ -1554,20 +1588,25 @@ final class AudioProbe: ObservableObject {
         proactiveTimerTask = nil
         guard isCascadeFullDuplexActive,
               cascadeFullDuplexProactiveEnabled,
-              cascadeFullDuplexState == .listening,
-              consecutiveProactiveCount < 2 else {
+              cascadeFullDuplexState == .listening else {
             return
         }
+        // Without an answer the gaps grow (10, 20, 40, 60 s, ... then 3 min), but the AI never goes silent for good.
         let baseSec = max(10.0, min(60.0, cascadeFullDuplexProactiveIdleSeconds))
-        let delaySec = baseSec * pow(2.0, Double(consecutiveProactiveCount))
+        let delaySec = consecutiveProactiveCount >= 6
+            ? 180.0
+            : min(max(60.0, baseSec), baseSec * pow(2.0, Double(consecutiveProactiveCount)))
         proactiveTimerTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delaySec))
             guard !Task.isCancelled,
                   let self,
                   self.isCascadeFullDuplexActive,
                   self.cascadeFullDuplexProactiveEnabled,
-                  self.cascadeFullDuplexState == .listening,
-                  !self.isStandaloneBusy else { return }
+                  self.cascadeFullDuplexState == .listening else { return }
+            guard !self.isStandaloneBusy else {
+                self.scheduleProactiveCheck()
+                return
+            }
             self.triggerProactiveUtterance(idleSeconds: Int(delaySec))
         }
     }
@@ -1575,99 +1614,114 @@ final class AudioProbe: ObservableObject {
     private func triggerProactiveUtterance(idleSeconds: Int) {
         cascadeFullDuplexTurnTask?.cancel()
         cascadeFullDuplexEngine.setAIBusy(true)
-        cascadeFullDuplexActiveUserText = "（\(idleSeconds)秒間の無音）"
+        let silenceNote = Self.silenceNote(seconds: idleSeconds)
+        cascadeFullDuplexActiveUserText = silenceNote
         cascadeFullDuplexSpokenSoFar = ""
+        // Otherwise a barge-in while thinking would store the previous reply a second time.
+        reply = ""
         isStandaloneBusy = true
         cascadeFullDuplexState = .aiThinking
         standaloneStatus = "自発発話を検討中（割り込み可）..."
+        let prompt = proactivePrompt(idleSeconds: idleSeconds)
 
-        let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
-        let hour = Calendar.current.component(.hour, from: Date())
-        let timeOfDayJA: String = switch hour {
+        cascadeFullDuplexTurnTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let spoke = try await self.runCascadeFullDuplexTurn(userText: silenceNote, proactivePrompt: prompt)
+                try Task.checkCancellation()
+                if spoke { self.cascadeFullDuplexProactiveCount += 1 }
+            } catch is CancellationError {
+                // User started speaking / barge-in: yield immediately.
+                return
+            } catch {
+                self.cascadeFullDuplexLastError = "自発発話: \(error.localizedDescription)"
+            }
+            guard !Task.isCancelled, self.isCascadeFullDuplexActive else { return }
+            self.consecutiveProactiveCount += 1
+            self.cascadeFullDuplexActiveUserText = nil
+            self.cascadeFullDuplexSpokenSoFar = ""
+            self.isStandaloneBusy = false
+            self.cascadeFullDuplexEngine.setAIBusy(false)
+            self.cascadeFullDuplexState = .listening
+            self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+            self.triggerPrefixWarmup()
+            self.scheduleProactiveCheck()
+        }
+    }
+
+    private static let silenceNotePrefix = "（無音 "
+
+    private static func silenceNote(seconds: Int) -> String {
+        "\(silenceNotePrefix)\(seconds)秒）"
+    }
+
+    /// The instruction for speaking up unprompted: the user's own prompt (or the default), then what was last said.
+    private func proactivePrompt(idleSeconds: Int) -> String {
+        let defaults = UserDefaults.standard
+        let english = defaults.string(forKey: "conversation.language") == "en"
+        let timeOfDay: String = switch Calendar.current.component(.hour, from: Date()) {
         case 5..<11: "朝"
         case 11..<17: "昼"
         case 17..<22: "夕方・夜"
         default: "深夜"
         }
-        let jaAngles = [
-            "直前の話題から連想するちょっとした疑問や別の切り口を1つ投げかけてください。",
-            "今は\(timeOfDayJA)なので、時間帯に合うちょっとした雑談や面白い豆知識を1文だけ話してみてください。",
-            "相手が思わず答えやすい軽い質問（最近のマイブーム、好きな食べ物、気になっていること等）を1つ聞いてみてください。",
-            "あなたのキャラクターらしいちょっとした独り言や、ふと思いついた面白い話を1文だけ話しかけてください。"
-        ]
-        let angle = jaAngles.randomElement() ?? jaAngles[0]
-        let customProactive = (UserDefaults.standard.string(forKey: CharacterSettingsView.proactivePromptKey) ?? "")
+        let custom = (defaults.string(forKey: CharacterSettingsView.proactivePromptKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let longTermMemory = (UserDefaults.standard.string(forKey: "character.longTermMemory") ?? "")
+        let memory = (defaults.string(forKey: "character.longTermMemory") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let proactivePrompt: String
-        if !customProactive.isEmpty {
-            proactivePrompt = customProactive
-                .replacingOccurrences(of: "{idle_seconds}", with: "\(idleSeconds)")
-                .replacingOccurrences(of: "{time_of_day}", with: timeOfDayJA)
-                .replacingOccurrences(of: "{long_term_memory}", with: longTermMemory.isEmpty ? "（未登録）" : longTermMemory)
-        } else if language == "en" {
-            proactivePrompt = "(It has been quiet for about \(idleSeconds) seconds. Bring up a fresh, interesting 1-sentence remark or lighthearted question fitting your character. Do not repeat earlier greetings. Output [SILENT] only if speaking now would clearly interrupt.)"
-        } else {
-            proactivePrompt = "（約\(idleSeconds)秒間静かな時間が続いています。\(angle) ※直前の自分の発言と同じ表現や「ゆっくりしていってね」等の定型挨拶は繰り返さず、1〜2文で自然に話しかけてください。どうしても話しかけるべきでない場合だけ「[SILENT]」と出力してください。）"
+
+        func short(_ text: String) -> String {
+            text.count > 120 ? "\(text.prefix(120))…" : text
         }
+        // What the AI already said into the silence, and the exchange before that.
+        let unanswered = Array(history.reversed().prefix(while: { $0.user.hasPrefix(Self.silenceNotePrefix) }).reversed())
+        let lastExchange = history.dropLast(unanswered.count).last
 
-        cascadeFullDuplexTurnTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let rawReply = try await self.languageModel.reply(
-                    to: proactivePrompt,
-                    system: self.systemPrompt(),
-                    history: self.history
-                )
-                try Task.checkCancellation()
-                let cleaned = SpeechTextPreprocessor.cleanForDisplay(rawReply)
-                if rawReply.uppercased().contains("[SILENT]") || cleaned.isEmpty {
-                    self.cascadeFullDuplexActiveUserText = nil
-                    self.isStandaloneBusy = false
-                    self.cascadeFullDuplexEngine.setAIBusy(false)
-                    self.cascadeFullDuplexState = .listening
-                    self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
-                    self.consecutiveProactiveCount += 1
-                    self.scheduleProactiveCheck()
-                    return
-                }
-
-                self.reply = cleaned
-                let isIrodoriNative = (self.speechModels.synthesisEngine == .irodoriV5 || self.speechModels.synthesisEngine == .irodoriCoreML)
-                let prepared = SpeechTextPreprocessor.prepareWithEmotion(rawReply, language: language, preserveIrodoriMarkup: isIrodoriNative)
-                let ttsInput = prepared.spokenText.isEmpty ? cleaned : prepared.spokenText
-                let wav = try await self.synthesizeTurn(ttsInput, emotion: prepared.emotion)
-                try Task.checkCancellation()
-
-                self.cascadeFullDuplexState = .aiSpeaking
-                self.standaloneStatus = "AIから自発発話中（話しかけると割り込み）"
-                self.cascadeFullDuplexSpokenSoFar = cleaned
-                try await self.cascadeFullDuplexEngine.playWAVChunk(wav, emotion: isIrodoriNative ? .neutral : prepared.emotion)
-                try Task.checkCancellation()
-
-                self.history = Array((self.history + [ConversationTurn(user: "（\(idleSeconds)秒の無音）", assistant: cleaned)]).suffix(100))
-                self.cascadeFullDuplexProactiveCount += 1
-                self.consecutiveProactiveCount += 1
-                self.cascadeFullDuplexActiveUserText = nil
-                self.cascadeFullDuplexSpokenSoFar = ""
-                self.isStandaloneBusy = false
-                self.cascadeFullDuplexEngine.setAIBusy(false)
-                self.cascadeFullDuplexState = .listening
-                self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
-                self.scheduleProactiveCheck()
-            } catch is CancellationError {
-                // User started speaking / barge-in: yield immediately.
-            } catch {
-                guard self.isCascadeFullDuplexActive else { return }
-                self.cascadeFullDuplexActiveUserText = nil
-                self.cascadeFullDuplexSpokenSoFar = ""
-                self.isStandaloneBusy = false
-                self.cascadeFullDuplexEngine.setAIBusy(false)
-                self.cascadeFullDuplexState = .listening
-                self.standaloneStatus = self.cascadeFullDuplexState.displayLabel
+        if english {
+            var lines = custom.isEmpty
+                ? ["(It has been quiet for about \(idleSeconds) seconds. Say one or two natural sentences in character.)"]
+                : [custom
+                    .replacingOccurrences(of: "{idle_seconds}", with: "\(idleSeconds)")
+                    .replacingOccurrences(of: "{time_of_day}", with: timeOfDay)
+                    .replacingOccurrences(of: "{long_term_memory}", with: memory)]
+            if let lastExchange {
+                lines.append("Last exchange - they said: \"\(short(lastExchange.user))\" You said: \"\(short(lastExchange.assistant))\"")
             }
+            lines += unanswered.suffix(3).map { "You then said, without an answer: \"\(short($0.assistant))\"" }
+            lines.append(unanswered.isEmpty
+                ? "Continue that topic."
+                : "Do not repeat yourself or ask again. Add one short remark related to the conversation.")
+            lines.append("Output only [SILENT] if speaking now would clearly interrupt.")
+            return lines.joined(separator: "\n")
         }
+
+        var lines = custom.isEmpty
+            ? ["（約\(idleSeconds)秒間、静かな時間が続いています。あなたから1〜2文で自然に話しかけてください。どうしても話しかけるべきでない場合だけ「[SILENT]」と出力してください。）"]
+            : [custom
+                .replacingOccurrences(of: "{idle_seconds}", with: "\(idleSeconds)")
+                .replacingOccurrences(of: "{time_of_day}", with: timeOfDay)
+                .replacingOccurrences(of: "{long_term_memory}", with: memory.isEmpty ? "（未登録）" : memory)]
+        lines.append("【いまの会話の状況】")
+        if let lastExchange {
+            lines.append("- 最後のやり取り: 相手「\(short(lastExchange.user))」 → あなた「\(short(lastExchange.assistant))」")
+        } else {
+            lines.append("- まだ会話は始まっていません。今は\(timeOfDay)です。")
+        }
+        lines += unanswered.suffix(3).map { "- そのあとあなたがかけた言葉（返事なし）: 「\(short($0.assistant))」" }
+        lines.append("【今回の話し方】")
+        switch unanswered.count {
+        case 0 where lastExchange != nil:
+            lines.append("- 最後のやり取りの続きとして話す。関係のない新しい話題は出さない。")
+        case 0:
+            lines.append("- 軽いあいさつか、答えやすい質問をひとつ。")
+        case 1:
+            lines.append("- 同じ話題の別の面に触れる。同じ質問や言い回しは繰り返さない。")
+        default:
+            lines.append("- 返事を求める質問はしない。これまでの会話から連想したことを、独り言のように1文だけ。")
+        }
+        lines.append("- 長期メモリの「（推測）」は確かではないので、会話に出ていなければ話題にしない。")
+        lines.append("- この指示や無音の秒数には触れない。")
+        return lines.joined(separator: "\n")
     }
 
     /// Speaks a short, clear TTS notice when generation stops due to token/context limits
@@ -1695,16 +1749,19 @@ final class AudioProbe: ObservableObject {
         }
     }
 
-    private func runCascadeFullDuplexTurn(userText: String) async throws {
+    /// Generates, synthesizes and plays one reply. With `proactivePrompt` the AI speaks up by itself: `userText` is
+    /// then only the note kept in the history. Returns false when it chose to stay silent.
+    @discardableResult
+    private func runCascadeFullDuplexTurn(userText: String, proactivePrompt: String? = nil) async throws -> Bool {
         let turnStart = ProcessInfo.processInfo.systemUptime
-        transcript = userText
+        if proactivePrompt == nil { transcript = userText }
         reply = ""
         lastWebSearchOutcome = nil
         lastLatencySummary = nil
         lastDetectedEmotion = .neutral
 
         let system = systemPrompt()
-        let currentHistory = Array(history.suffix(8))
+        let currentHistory = promptHistory()
         let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
         let isIrodoriGGUF = (speechModels.synthesisEngine == .irodoriV5)
         let isIrodoriNativeEmotion = (speechModels.synthesisEngine == .irodoriV5 || speechModels.synthesisEngine == .irodoriCoreML)
@@ -1715,9 +1772,10 @@ final class AudioProbe: ObservableObject {
         let llmTask = Task { () async throws -> (reply: String, outcome: WebSearchOutcome?) in
             defer { phraseContinuation.finish() }
             return try await languageModel.replyWithWebSearch(
-                to: userText,
+                to: proactivePrompt ?? userText,
                 system: system,
                 history: currentHistory,
+                allowSearch: proactivePrompt == nil,
                 onStatus: { [weak self] message in
                     Task { @MainActor in
                         guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexState == .aiThinking else { return }
@@ -1726,7 +1784,7 @@ final class AudioProbe: ObservableObject {
                 },
                 onPartialText: { [weak self] partial in
                     let display = SpeechTextPreprocessor.cleanForDisplay(partial)
-                    guard !display.isEmpty else { return }
+                    guard !display.isEmpty, !(proactivePrompt != nil && partial.contains("[S")) else { return }
                     Task { @MainActor in
                         guard let self, !Task.isCancelled else { return }
                         self.reply = display
@@ -1801,8 +1859,13 @@ final class AudioProbe: ObservableObject {
             return false
         }
 
+        var choseSilence = false
         for await phrase in phraseStream {
             try Task.checkCancellation()
+            if proactivePrompt != nil, choseSilence || phrase.uppercased().contains("SILENT") {
+                choseSilence = true
+                continue
+            }
             let prepared = SpeechTextPreprocessor.prepareWithEmotion(
                 phrase,
                 language: language,
@@ -1884,13 +1947,23 @@ final class AudioProbe: ObservableObject {
 
         let llmResult = try await llmTask.value
         try Task.checkCancellation()
+        if proactivePrompt != nil, choseSilence || llmResult.reply.uppercased().contains("[SILENT]") {
+            // Keep what was already said aloud, if the marker came after some speech.
+            let spoken = cascadeFullDuplexSpokenSoFar.trimmingCharacters(in: .whitespacesAndNewlines)
+            reply = spoken
+            guard !spoken.isEmpty else { return false }
+            history = Array((history + [ConversationTurn(user: userText, assistant: spoken)]).suffix(100))
+            return true
+        }
         let displayReply = SpeechTextPreprocessor.cleanForDisplay(llmResult.reply)
         let finalReply = displayReply.isEmpty ? llmResult.reply : displayReply
         reply = finalReply
         lastWebSearchOutcome = llmResult.outcome
         await syncLoadedLLMState()
         history = Array((history + [ConversationTurn(user: userText, assistant: finalReply)]).suffix(100))
-        broadcastDialogueEvent(transcript: userText, reply: finalReply, outcome: llmResult.outcome)
+        if proactivePrompt == nil {
+            broadcastDialogueEvent(transcript: userText, reply: finalReply, outcome: llmResult.outcome)
+        }
 
         let totalSeconds = ProcessInfo.processInfo.systemUptime - turnStart
         if let ttfa = firstAudioSeconds {
@@ -1902,6 +1975,7 @@ final class AudioProbe: ObservableObject {
         } else {
             lastLatencySummary = String(format: "全体 %.2f秒（全二重）", totalSeconds)
         }
+        return true
     }
 
     func start() {
@@ -2187,6 +2261,8 @@ final class AudioProbe: ObservableObject {
                 if let v = json["soft_pause_enabled"] as? Bool { params.softPauseEnabled = v }
                 if let v = (json["voiceprint_reject_threshold"] as? NSNumber)?.floatValue { params.voiceprintRejectThreshold = max(0.70, min(0.99, v)) }
                 if let v = json["vap_assist_enabled"] as? Bool { params.vapAssistEnabled = v }
+                if let v = (json["vap_commit_threshold"] as? NSNumber)?.floatValue { params.vapCommitThreshold = max(0.5, min(0.99, v)) }
+                if let v = json["vap_use_gpu"] as? Bool { UserDefaults.standard.set(v, forKey: MaAIVAPStreamEngine.useGPUKey) }
                 if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
                 if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }
                 if let v = (json["silero_boost_max_gain"] as? NSNumber)?.floatValue { params.sileroBoostMaxGain = max(1.0, min(16.0, v)) }
@@ -2277,6 +2353,9 @@ final class AudioProbe: ObservableObject {
                 "last_voiceprint_decision": vpDiag.lastDecision,
                 "vap_active": cascadeFullDuplexEngine.isVAPActive,
                 "vap_init_error": cascadeFullDuplexEngine.vapInitError,
+                "vap_backend": cascadeFullDuplexEngine.vapBackend,
+                "vap_max_frame_ms": cascadeFullDuplexEngine.vapMaxFrameMs,
+                "vap_v3_installed": MaAIVAPStreamEngine.isInstalled,
                 "vap_last_summary": cascadeFullDuplexEngine.lastVAPResult?.summary ?? "",
                 "vap_elapsed_ms": cascadeFullDuplexEngine.lastVAPResult?.elapsedMs ?? 0,
                 "vap_p_now_user": cascadeFullDuplexEngine.lastVAPResult?.pNowUser ?? 0,
@@ -2331,8 +2410,19 @@ final class AudioProbe: ObservableObject {
                     let avgMs = times.reduce(0, +) / Double(max(1, times.count))
                     let minMs = times.min() ?? 0
                     let maxMs = times.max() ?? 0
+                    var v3: [[String: Any]] = []
+                    if MaAIVAPStreamEngine.isInstalled {
+                        for (device, threads) in [("cpu", Int32(1)), ("cpu", 2), ("cpu", 4), ("gpu", 2)] {
+                            do {
+                                v3.append(try await MaAIVAPStreamEngine.shared.benchmark(device: device, threads: threads).dictionary)
+                            } catch {
+                                v3.append(["device": device, "threads": Int(threads), "error": error.localizedDescription])
+                            }
+                        }
+                    }
                     let payload: [String: Any] = [
                         "ok": true,
+                        "v3": v3,
                         "load_ms": loadMs,
                         "runs": times.count,
                         "min_ms": minMs,
@@ -2935,6 +3025,7 @@ final class AudioProbe: ObservableObject {
         } else {
             wav = try await speech.synthesize(target, emotion: effectiveEmotion)
         }
+        lastTTSUptime = ProcessInfo.processInfo.systemUptime
         if recordForExport && wav.count > 44 {
             currentTurnAudioChunks.append(wav)
             AIVoiceprintGuard.shared.enrollAITTSWav(wav)

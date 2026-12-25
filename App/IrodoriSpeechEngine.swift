@@ -124,7 +124,7 @@ private final class AudioCollectorBox {
     var cancelled = false
 }
 
-/// On-device Irodori-TTS v5 engine powered by `speech.cpp v0.20.0` (GGML + Metal).
+/// On-device Irodori-TTS v5 engine powered by `speech.cpp` (GGML + Metal).
 actor IrodoriSpeechEngine {
     static let directory = URL.applicationSupportDirectory.appending(path: "IrodoriModels")
     static let activeModelKey = "irodori.activeGGUF"

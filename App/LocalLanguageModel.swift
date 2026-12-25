@@ -457,6 +457,7 @@ actor LocalLanguageModel {
         system: String,
         history: [ConversationTurn],
         forceSearch: Bool = false,
+        allowSearch: Bool = true,
         overrideQuery: String? = nil,
         onStatus: (@Sendable (String) -> Void)? = nil,
         onPartialText: (@Sendable (String) -> Void)? = nil,
@@ -465,6 +466,26 @@ actor LocalLanguageModel {
         let runtime = try await ensureSession()
         let searchSettings = WebSearchSettings.load()
         let effectiveMode: WebSearchMode = forceSearch ? .always : searchSettings.mode
+
+        if !allowSearch {
+            // The app wrote this prompt, not the user, so it must not trigger a search. The system prompt still
+            // has to equal the one `warmUpPrefix` caches.
+            let dialect = runtime.toolDialect
+            let hasTools = searchSettings.mode == .auto
+                && searchSettings.strategy == .nativeToolFirst
+                && dialect.supportsNativeLazyGrammar
+            let reply = try runtime.generate(
+                system: hasTools ? "\(system)\n\n\(dialect.toolSystemInstruction())" : system,
+                user: "[現在日時: \(ToolCallDialect.formattedCurrentDate())]\n\(text)",
+                history: history,
+                includeSpecialTokens: hasTools,
+                toolTriggerLiteral: hasTools ? dialect.triggerLiteral : nil,
+                onPartialText: onPartialText,
+                onPhrase: onPhrase
+            )
+            if hasTools, dialect.extractQuery(from: reply) != nil { return ("[SILENT]", nil) }
+            return (Self.stripControlTokens(reply), nil)
+        }
 
         if effectiveMode == .off {
             let reply = try runtime.generate(

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Builds nyosegawa/speech.cpp (v0.20.0) as an iOS dynamic XCFramework for Irodori-TTS v5, MF, and PDD.
+# Builds nyosegawa/speech.cpp as an iOS dynamic XCFramework for Irodori-TTS v5, MF, PDD, and MaAI VAP v3.
+# To follow a new upstream release, change scripts/ci/speech_cpp_version.txt (it is part of the CI cache key).
 # Exports only `_speech_*` symbols (hiding internal ggml) so it coexists cleanly with
 # LlamaFramework and HaruSpeechCpp.
 set -euo pipefail
 
-SPEECH_CPP_TAG="${SPEECH_CPP_TAG:-v0.20.0}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SPEECH_CPP_TAG="${SPEECH_CPP_TAG:-$(tr -d '[:space:]' < "$ROOT/scripts/ci/speech_cpp_version.txt")}"
 OUT_XCFRAMEWORK="$ROOT/Packages/IrodoriSpeechCpp/IrodoriSpeechCpp.xcframework"
 
 if [[ -d "$OUT_XCFRAMEWORK/ios-arm64/IrodoriSpeechCpp.framework" ]]; then
@@ -62,16 +63,11 @@ python3 - "$SRC/include/speech.h" "$FRAMEWORK/Headers/irodori_speech.h" <<'PY'
 import re, sys
 src, dst = sys.argv[1], sys.argv[2]
 text = open(src, "r", encoding="utf-8").read()
-types = [
-    "speech_status", "speech_log_level", "speech_log_callback",
-    "speech_device_kind", "speech_option", "speech_type",
-    "speech_load_params", "speech_task", "speech_model_info",
-    "speech_model", "speech_voice_params", "speech_request",
-    "speech_progress_callback", "speech_audio_callback",
-    "speech_transcription", "speech_detection", "speech_diarization", "speech_enhancement",
-    "speech_dialogue", "speech_dialogue_callback", "speech_stop",
-    "speech_result",
-]
+# Every typedef of the header, so types added upstream are namespaced without a change here.
+types = re.findall(r"^typedef (?:enum|struct) (speech_\w+)", text, re.M)
+types += re.findall(r"^typedef [^;{]*?\(\*\s*(speech_\w+)\)", text, re.M)
+if not {"speech_model", "speech_audio_callback", "speech_turn", "speech_turn_frame", "speech_turn_callback"} <= set(types):
+    sys.exit("speech.h changed its typedef style; update the type scan")
 for t in types:
     text = re.sub(rf"\b{t}\b", f"irodori_{t}", text)
 text = re.sub(r"\bSPEECH_([A-Z0-9_]+)\b", r"IRODORI_SPEECH_\1", text)

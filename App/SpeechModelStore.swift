@@ -123,6 +123,7 @@ final class SpeechModelStore: ObservableObject {
     private var kokoro: KokoroAneManager?
     private var pocket: PocketTtsManager?
     private var warmupAudioPlayer: AVAudioPlayer?
+    private var announcementTask: Task<Void, Never>?
     private var clonedVoice: PocketTtsVoiceData?
     private let irodoriEngine = IrodoriSpeechEngine()
     private let irodoriCoreMLEngine = IrodoriCoreMLEngine()
@@ -706,13 +707,11 @@ final class SpeechModelStore: ObservableObject {
                 }
             }
             // Run first DiT + Decoder inference right now so ANE execution pipeline is fully warmed up
-            // before the user's first conversational turn, and speak "ロード完了！" as audible confirmation.
+            // before the user's first conversational turn, and say which model is ready.
             loadingOverlayProgress = 0.96
             loadingOverlayDetail = "\(title)\n初回推論ウォームアップ中…"
-            let language = UserDefaults.standard.string(forKey: "conversation.language") ?? "ja"
-            let readyPhrase = (language == "en") ? "Model ready!" : "ロード完了！"
-            if let readyWav = try? await irodoriCoreMLEngine.synthesize(text: readyPhrase, emotion: .neutral) {
-                playWarmupAnnouncementIfSafe(readyWav)
+            if let readyWav = try? await irodoriCoreMLEngine.synthesize(text: LoadedModelKind.tts.readyPhrase, emotion: .neutral) {
+                enqueueAnnouncement(readyWav)
             }
             isIrodoriCoreMLLoaded = true
             isTTSLoaded = true
@@ -723,6 +722,38 @@ final class SpeechModelStore: ObservableObject {
             isIrodoriCoreMLLoaded = false
             isTTSLoaded = false
             status = error.localizedDescription
+        }
+    }
+
+    enum LoadedModelKind {
+        case tts, asr, llm
+
+        var readyPhrase: String {
+            let english = UserDefaults.standard.string(forKey: "conversation.language") == "en"
+            switch self {
+            case .tts: return english ? "Voice model ready!" : "音声モデル、ロード完了！"
+            case .asr: return english ? "Speech recognition ready!" : "音声認識、ロード完了！"
+            case .llm: return english ? "Language model ready!" : "言語モデル、ロード完了！"
+            }
+        }
+    }
+
+    /// Says through the loaded TTS voice which model finished loading. Silent while no TTS model is loaded.
+    func announceLoaded(_ kind: LoadedModelKind) async {
+        guard isTTSLoaded, AVAudioSession.sharedInstance().category != .playAndRecord else { return }
+        guard let wav = try? await synthesize(kind.readyPhrase) else { return }
+        enqueueAnnouncement(wav)
+    }
+
+    /// Plays announcements one after another, so a fast load does not cut off the previous one.
+    private func enqueueAnnouncement(_ wavData: Data) {
+        let previous = announcementTask
+        announcementTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            self.playWarmupAnnouncementIfSafe(wavData)
+            guard let player = self.warmupAudioPlayer, player.isPlaying else { return }
+            try? await Task.sleep(for: .seconds(player.duration + 0.15))
         }
     }
 
@@ -847,6 +878,8 @@ final class SpeechModelStore: ObservableObject {
     func loadActiveTTS() async {
         guard !synthesisEngine.isBuiltIn, !isTTSLoaded else { return }
         await prepareSynthesis(synthesisEngine)
+        // The Core ML engine already spoke as part of its warm-up.
+        if synthesisEngine != .irodoriCoreML { await announceLoaded(.tts) }
     }
 
     func selectInstalledWhisper(_ model: InstalledWhisperModel) async {
@@ -890,6 +923,7 @@ final class SpeechModelStore: ObservableObject {
             map[model.id] = relative
             UserDefaults.standard.set(map, forKey: Self.installedWhisperKey)
             status = "\(model.displayName) をロードしました"
+            await announceLoaded(.asr)
         } catch {
             status = error.localizedDescription
         }

@@ -136,6 +136,8 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     var softPauseEnabled: Bool = true
     var voiceprintRejectThreshold: Float = 0.93
     var vapAssistEnabled: Bool = true
+    /// `p_now` of the AI side from which a pause counts as the end of the user's turn.
+    var vapCommitThreshold: Float = 0.68
     var vadSpeechThreshold: Float = 0.45
     var vadSilenceThreshold: Float = 0.28
     var sileroBoostMaxGain: Float = 8.0
@@ -161,6 +163,7 @@ struct FullDuplexTuningParams: Sendable, Equatable {
             "soft_pause_enabled": softPauseEnabled,
             "voiceprint_reject_threshold": Double(voiceprintRejectThreshold),
             "vap_assist_enabled": vapAssistEnabled,
+            "vap_commit_threshold": Double(vapCommitThreshold),
             "vad_speech_threshold": Double(vadSpeechThreshold),
             "vad_silence_threshold": Double(vadSilenceThreshold),
             "silero_boost_max_gain": Double(sileroBoostMaxGain),
@@ -228,6 +231,12 @@ final class CascadeFullDuplexAudioEngine {
     private(set) var vadInitError = ""
     private(set) var vapInitError = ""
     private(set) var lastVAPResult: MaAIVAPResult?
+    /// "v3 (cpu)" / "v3 (gpu)" for the speech.cpp stream, "v2 Core ML" for the fallback, "" when off.
+    private(set) var vapBackend = ""
+    /// Slowest v3 frame since the conversation started; a frame must stay well under 80 ms.
+    private(set) var vapMaxFrameMs: Double = 0
+    private var vapLastBackchannelUptime: TimeInterval = 0
+    private var vapShiftFrames = 0
     private(set) var softPauseResumedCount: Int = 0
     private var isSoftPauseVerifying = false
     private var softPauseCommitTask: Task<Void, Never>?
@@ -461,22 +470,31 @@ final class CascadeFullDuplexAudioEngine {
                 self.tapProcessor.setSmartTurnAvailable(false)
             }
 
-            do {
-                try await MaAIVAPCoreMLEngine.shared.ensureLoaded { [weak self] status in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isRunning else { return }
-                        self.lastSmartTurnSummary = status
-                        self.onTurnTelemetry?(status)
-                        self.onWarmupProgress?("全二重AIモデルを準備中", status)
+            self.vapInitError = ""
+            if MaAIVAPStreamEngine.isInstalled {
+                self.onWarmupProgress?("全二重AIモデルを準備中", "MaAI VAP v3 をロード中...")
+                await self.startVAPStream()
+            }
+            guard !Task.isCancelled, self.isRunning else { return }
+            if !self.isVAPActive {
+                // Keep turn prediction working with the older Core ML model until v3 is on the phone.
+                do {
+                    try await MaAIVAPCoreMLEngine.shared.ensureLoaded { [weak self] status in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isRunning else { return }
+                            self.lastSmartTurnSummary = status
+                            self.onTurnTelemetry?(status)
+                            self.onWarmupProgress?("全二重AIモデルを準備中", status)
+                        }
                     }
+                    guard !Task.isCancelled, self.isRunning else { return }
+                    self.isVAPActive = true
+                    self.vapBackend = "v2 Core ML"
+                    self.startVAPLoop()
+                } catch {
+                    self.isVAPActive = false
+                    self.vapInitError = error.localizedDescription
                 }
-                guard !Task.isCancelled, self.isRunning else { return }
-                self.isVAPActive = true
-                self.vapInitError = ""
-                self.startVAPLoop()
-            } catch {
-                self.isVAPActive = false
-                self.vapInitError = error.localizedDescription
             }
 
             guard !Task.isCancelled, self.isRunning else { return }
@@ -484,13 +502,98 @@ final class CascadeFullDuplexAudioEngine {
             let turnTag = self.isVAPActive ? "MaAI VAP 2ch" : (self.isSmartTurnActive ? "SmartTurn v3.2" : "無音タイマー")
             self.lastSmartTurnSummary = "\(vadTag) ・ \(turnTag)"
             self.onTurnTelemetry?(self.lastSmartTurnSummary)
+
+            if !MaAIVAPStreamEngine.isInstalled {
+                self.onWarmupProgress?(nil, nil)
+                do {
+                    try await MaAIVAPStreamEngine.shared.ensureDownloaded()
+                    guard !Task.isCancelled, self.isRunning else { return }
+                    await self.startVAPStream()
+                } catch {
+                    // Not an error for the conversation: the Core ML model keeps running.
+                    guard !Task.isCancelled else { return }
+                    self.vapInitError = "v3: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// Switches turn prediction to the stateful v3 stream. On failure whatever ran before keeps running.
+    private func startVAPStream() async {
+        do {
+            let device = try await MaAIVAPStreamEngine.shared.begin()
+            guard !Task.isCancelled, isRunning else { return }
+            tapProcessor.setVAPFeedEnabled(true)
+            isVAPActive = true
+            vapBackend = "v3 (\(device))"
+            vapInitError = ""
+            startVAPStreamLoop()
+        } catch {
+            vapInitError = "v3: \(error.localizedDescription)"
+        }
+    }
+
+    private func startVAPStreamLoop() {
+        vapLoopTask?.cancel()
+        vapShiftFrames = 0
+        vapMaxFrameMs = 0
+        vapLoopTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(40))
+                guard !Task.isCancelled, let self, self.isRunning, self.isVAPActive else { break }
+                guard let feed = self.tapProcessor.drainVAPFeed() else { continue }
+                do {
+                    let results = try await MaAIVAPStreamEngine.shared.push(user: feed.user, ai: feed.ai)
+                    guard !Task.isCancelled, self.isRunning else { break }
+                    for (index, res) in results.enumerated() {
+                        self.vapMaxFrameMs = max(self.vapMaxFrameMs, res.elapsedMs)
+                        // Two frames in a row: on a real two-speaker recording this cut mid-turn pauses
+                        // taken as the end of a turn from 13 to 9 of 71.
+                        let isShift = res.pNowAI >= self.tuningParams.vapCommitThreshold && res.vadUser < 0.35
+                        self.vapShiftFrames = isShift ? self.vapShiftFrames + 1 : 0
+                        if index == results.count - 1 {
+                            await self.applyVAPResult(res, predictsShift: self.vapShiftFrames >= 2)
+                        }
+                    }
+                } catch {
+                    // The stream takes no more audio after an error; Smart Turn and the silence timer remain.
+                    self.tapProcessor.setVAPFeedEnabled(false)
+                    self.isVAPActive = false
+                    self.vapBackend = ""
+                    self.vapInitError = "v3: \(error.localizedDescription)"
+                    break
+                }
+            }
+        }
+    }
+
+    /// MaAI VAP's role: predictive end of turn and backchannel timing during the user's pauses.
+    /// It never bypasses the barge-in detector.
+    private func applyVAPResult(_ res: MaAIVAPResult, predictsShift: Bool) async {
+        lastVAPResult = res
+        tapProcessor.updateVAPSignal(vadUser: res.vadUser, pNowUser: res.pNowUser)
+        onTurnTelemetry?(res.summary)
+
+        guard tuningParams.vapAssistEnabled, !isSoftPauseVerifying else { return }
+        let pause = tapProcessor.userPauseStateForVAP
+        guard pause.isPaused, pause.speechActiveMs >= 350.0, pause.silenceMs >= 180.0 else { return }
+        if predictsShift {
+            // The AI's turn now: commit immediately without waiting 850-1350ms.
+            if let pcm = tapProcessor.commitTurnIfStillPaused() {
+                await handleDetectedSpeechEnd(capturedPCM16k: pcm)
+            }
+        } else if res.pNowUser >= 0.55 && res.vadUser < 0.35 && tapProcessor.isEligibleForBackchannel {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - vapLastBackchannelUptime >= 3.5 {
+                vapLastBackchannelUptime = now
+                onBackchannelWindow?()
+            }
         }
     }
 
     private func startVAPLoop() {
         vapLoopTask?.cancel()
         vapLoopTask = Task { @MainActor [weak self] in
-            var lastBackchannelFireUptime: TimeInterval = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled, let self, self.isRunning, self.isVAPActive else { break }
@@ -498,29 +601,10 @@ final class CascadeFullDuplexAudioEngine {
                 let ai5s = self.playbackQueueBuffer.snapshotAIRing5s16k()
                 if let res = try? await MaAIVAPCoreMLEngine.shared.predict(userSamples16k: user5s, aiSamples16k: ai5s) {
                     guard !Task.isCancelled, self.isRunning else { break }
-                    self.lastVAPResult = res
-                    self.tapProcessor.updateVAPSignal(vadUser: res.vadUser, pNowUser: res.pNowUser)
-                    self.onTurnTelemetry?(res.summary)
-
-                    // MaAI VAP's true role: 2-channel predictive turn-taking & backchannel timing.
-                    // Never bypass barge-in VAD; instead predict end-of-turn / backchannel during user pauses.
-                    if self.tuningParams.vapAssistEnabled && !self.isSoftPauseVerifying {
-                        let pauseState = self.tapProcessor.userPauseStateForVAP
-                        if pauseState.isPaused && pauseState.speechActiveMs >= 350.0 && pauseState.silenceMs >= 180.0 {
-                            if res.pNowAI >= 0.68 && res.vadUser < 0.35 {
-                                // VAP predicts it's AI's turn now: commit immediately without waiting 850-1350ms!
-                                if let pcm = self.tapProcessor.commitTurnIfStillPaused() {
-                                    await self.handleDetectedSpeechEnd(capturedPCM16k: pcm)
-                                }
-                            } else if res.pNowUser >= 0.55 && res.vadUser < 0.35 && self.tapProcessor.isEligibleForBackchannel {
-                                let now = ProcessInfo.processInfo.systemUptime
-                                if now - lastBackchannelFireUptime >= 3.5 {
-                                    lastBackchannelFireUptime = now
-                                    self.onBackchannelWindow?()
-                                }
-                            }
-                        }
-                    }
+                    await self.applyVAPResult(
+                        res,
+                        predictsShift: res.pNowAI >= self.tuningParams.vapCommitThreshold && res.vadUser < 0.35
+                    )
                 }
             }
         }
@@ -680,6 +764,7 @@ final class CascadeFullDuplexAudioEngine {
         smartTurnCheckTask = nil
         vapLoopTask?.cancel()
         vapLoopTask = nil
+        vapBackend = ""
         softPauseCommitTask?.cancel()
         softPauseCommitTask = nil
         isSoftPauseVerifying = false
@@ -1371,6 +1456,10 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         return wav
     }
     private var latestVAPVadUser: Float = 0
+    private var vapFeedEnabled = false
+    private var vapFeedUser: [Float] = []
+    private var vapFeedAI: [Float] = []
+    private static let vapFeedCapacity = 16_000 // drop the oldest audio if prediction stalls for 1 s
     private var latestVAPPNowUser: Float = 0
     private var smartTurnAvailable = false
     private var smartTurnTriggeredForPause = false
@@ -1447,6 +1536,9 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         self.lastBargeInEvent = ""
         self.tapeMic.removeAll()
         self.tapeRef.removeAll()
+        self.vapFeedEnabled = false
+        self.vapFeedUser.removeAll()
+        self.vapFeedAI.removeAll()
         self.smartTurnAvailable = false
         self.smartTurnTriggeredForPause = false
         self.vadAccumulator16k.removeAll(keepingCapacity: false)
@@ -1480,6 +1572,27 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         latestVAPVadUser = vadUser
         latestVAPPNowUser = pNowUser
         lock.unlock()
+    }
+
+    func setVAPFeedEnabled(_ enabled: Bool) {
+        lock.lock()
+        vapFeedEnabled = enabled
+        vapFeedUser.removeAll()
+        vapFeedAI.removeAll()
+        lock.unlock()
+    }
+
+    /// Whole 80 ms frames of both speakers captured since the last call, or nil before the next one is complete.
+    func drainVAPFeed() -> (user: [Float], ai: [Float])? {
+        lock.lock()
+        defer { lock.unlock() }
+        let frame = MaAIVAPStream.frameSamples
+        let count = vapFeedUser.count / frame * frame
+        guard count > 0 else { return nil }
+        let out = (user: Array(vapFeedUser.prefix(count)), ai: Array(vapFeedAI.prefix(count)))
+        vapFeedUser.removeFirst(count)
+        vapFeedAI.removeFirst(count)
+        return out
     }
 
     func snapshotUserRing5s16k() -> [Float] {
@@ -1673,6 +1786,16 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
             tapeRef.removeAll()
         }
         var (clean, ref) = echoCanceller.process(mic: mic16k, ref: rendered)
+        if vapFeedEnabled {
+            // Equal lengths by construction, which keeps the two speakers of the VAP stream aligned.
+            vapFeedUser.append(contentsOf: clean)
+            vapFeedAI.append(contentsOf: ref)
+            if vapFeedUser.count > Self.vapFeedCapacity {
+                let excess = vapFeedUser.count - Self.vapFeedCapacity
+                vapFeedUser.removeFirst(excess)
+                vapFeedAI.removeFirst(excess)
+            }
+        }
         if !tuning.linearAEC {
             // Keep the canceller running so it can be compared live, but pass the microphone through.
             clean = mic16k

@@ -77,16 +77,24 @@ final class BackchannelEngine {
 
         let defs = (language == "en") ? Self.enDefinitions : Self.jaDefinitions
         prewarmTask = Task { @MainActor [weak self] in
-            var built: [BackchannelCategory: [BackchannelClip]] = [:]
             for def in defs {
-                guard !Task.isCancelled else { return }
-                if let wav = try? await synthesize(def.text), !wav.isEmpty {
-                    let clip = BackchannelClip(text: def.text, category: def.category, wavData: wav)
-                    built[def.category, default: []].append(clip)
+                // `synthesize` returns empty data while a turn needs the TTS engine; wait for a quiet moment.
+                var wav = Data()
+                while wav.isEmpty {
+                    guard !Task.isCancelled else { return }
+                    guard let result = try? await synthesize(def.text) else { break }
+                    wav = result
+                    if wav.isEmpty { try? await Task.sleep(for: .seconds(1)) }
                 }
+                guard !Task.isCancelled, let self, self.cachedSignature == sig else { return }
+                guard !wav.isEmpty else {
+                    // Conversation stopped or synthesis failed: start over next time instead of keeping a partial set.
+                    self.cachedSignature = nil
+                    return
+                }
+                self.clipsByCategory[def.category, default: []]
+                    .append(BackchannelClip(text: def.text, category: def.category, wavData: wav))
             }
-            guard !Task.isCancelled, let self, self.cachedSignature == sig else { return }
-            self.clipsByCategory = built
         }
     }
 
