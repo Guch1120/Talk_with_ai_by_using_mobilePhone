@@ -1,5 +1,6 @@
 """Builds viewer.html from template.html and results/*.json. The plans are executed here, so the page only replays them."""
 import glob, json, os
+import planner as pl
 import recovery as rc
 import robot_sim as rs
 import unknown as un
@@ -24,7 +25,7 @@ def recovered(row, truth=None):
     for n, one in enumerate(row["rounds"]):
         for x in one["steps"]:
             state = dict(r=x["r"], f=x["f"], o=moved(x["o"], rs.W0["obj"]), p=moved(x["p"], rs.W0["people"]))
-            steps.append(dict(a=step(x["a"]), s=state, q=n, **({"e": x["e"]} if x["e"] else {})))
+            steps.append(dict(a=step(x["a"]), s=state, q=n, **({"e": x["e"]} if x["e"] else {}), **({"auto": 1} if x["a"].get("auto") else {})))
     last = row["rounds"][-1]
     return dict(steps=steps, ok=row["ok"], redo=len(row["rounds"]) - 1, e=last["error"] or "", whys=[x["why"] for x in row["rounds"]])
 
@@ -53,11 +54,14 @@ def replay(case, plan, filled):
     world, log, err = rs.simulate(full)
     return dict(steps=steps, ok=err is None and bool(rs.C[case][3](world, log)), e=error, left=[step(a) for a in full[used:]])
 
+CASES = len(rc.TASKS) + len(pl.HELD)
+PLACE = {"known": (5, 0), "surprise": (5, rc.FIRST), "held": (5, len(rc.TASKS)), "usual": (6, 0), "odd": (7, 0)}
+
 models = []
 for path in sorted(glob.glob(os.path.join(HERE, "results", "*.json"))):
     data = json.load(open(path))
-    marks = [[[] for _ in rc.TASKS] for _ in range(5)]
-    plans = [[None] * 5 for _ in rc.TASKS]
+    marks = [[[] for _ in range(CASES)] for _ in range(8)]
+    plans = [[None] * 8 for _ in range(CASES)]
     for row in data["rows"]:
         r, c = int(row["reason"]), row["case"]
         marks[r][c].append(2 if row["ok"] else 1 if row["ok_filled"] else 0)
@@ -81,11 +85,20 @@ for path in sorted(glob.glob(os.path.join(HERE, "results", "*.json"))):
             marks[mode][row["case"]].append(2 if row["ok"] else 0)
             if row["ok"]: walk.setdefault(mode, []).append((sum(len(x["steps"]) for x in row["rounds"]), len(row["rounds"])))
             if row["seed"] == 0: plans[row["case"]][mode] = recovered(row, un.HOMES[row["home"]])
+    more = os.path.join(HERE, "results", "planner", os.path.basename(path))
+    if os.path.exists(more):
+        T = pl.tasks()
+        for row in json.load(open(more))["rows"]:
+            mode, shift = PLACE[row["set"]]
+            case = row["case"] + shift
+            marks[mode][case].append(2 if row["ok"] else 0)
+            if row["ok"]: walk.setdefault(mode, []).append((sum(len(x["steps"]) for x in row["rounds"]), len(row["rounds"])))
+            if row["seed"] == 0: plans[case][mode] = recovered(row, T[row["set"], row["case"]][2])
     walk = {m: [round(sum(x[i] for x in v) / len(v), 1) for i in (0, 1)] for m, v in walk.items()}
     name = data["model"]
     models.append(dict(name=NAMES.get(name, name), gb=GB.get(name, "?"), marks=marks, plans=plans, speed=speed, walk=walk))
-models.sort(key=lambda m: -sum(v > 0 for c in m["marks"][1] for v in c))
-cases = [dict(k=c[0], h=c[1], u=c[2]) for c in rs.C] + [dict(k=x[0], h=[], u=x[1], s=1) for x in rc.SURPRISES]
+models.sort(key=lambda m: -sum(v > 0 for k in ((5, 6, 7) if any(m["marks"][5]) else (1,)) for c in m["marks"][k] for v in c) - 1000 * any(m["marks"][5]))
+cases = [dict(k=c[0], h=c[1], u=c[2]) for c in rs.C] + [dict(k=x[0], h=[], u=x[1], s=1) for x in rc.SURPRISES + pl.HELD]
 data = dict(cases=cases, start=rs.W0["obj"], people=rs.W0["people"], models=models, first=9)
 page = open(os.path.join(HERE, "template.html")).read()
 page = page.replace("/*DATA*/null", json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c"))

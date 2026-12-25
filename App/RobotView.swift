@@ -138,72 +138,243 @@ final class RobotDemo: ObservableObject {
     }
 }
 
+/// The same for the RoboCup@Home tasks.
+@MainActor
+final class AtHomeDemo: ObservableObject {
+    @Published var taskID = 0 { didSet { reset() } }
+    @Published var request = ""
+    @Published private(set) var entries: [RobotDemo.Entry] = []
+    @Published private(set) var isRunning = false
+    @Published private(set) var isThinking = false
+    @Published private(set) var world: AtHomeWorld?
+    let tasks = AtHomeTask.library.tasks
+    private var work: Task<Void, Never>?
+
+    init() { reset() }
+
+    var kinds: [String] { tasks.reduce(into: []) { if !$0.contains($1.kind) { $0.append($1.kind) } } }
+
+    private func reset() {
+        guard !isRunning, tasks.indices.contains(taskID) else { return }
+        request = tasks[taskID].request
+        world = tasks[taskID].world
+        entries = []
+    }
+
+    func run(brain: @escaping () async throws -> RobotPlanner.Think) {
+        let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isRunning, !text.isEmpty, tasks.indices.contains(taskID) else { return }
+        var task = tasks[taskID]
+        task.request = text
+        world = task.world
+        entries = []
+        isRunning = true
+        work = Task { [weak self] in
+            do {
+                var planner = AtHomePlanner(task: task, facts: AtHomeTask.library.facts, catalog: AtHomeTask.library.things)
+                let (rounds, finished) = try await planner.run(think: brain()) { event in await self?.handle(event) }
+                let seconds = rounds.reduce(0) { $0 + $1.thought.promptMs + $1.thought.generateMs } / 1000
+                self?.add(.result, "\(finished ? "終わりました" : "\(task.maxRounds)回考えても終わりませんでした")（考えた回数 \(rounds.count)回、合計 \(String(format: "%.1f", seconds))秒）")
+            } catch is CancellationError {
+                self?.add(.result, "止めました")
+            } catch {
+                self?.add(.failure, error.localizedDescription)
+            }
+            self?.isRunning = false
+            self?.isThinking = false
+        }
+    }
+
+    func stop() { work?.cancel() }
+
+    private func add(_ kind: RobotDemo.Entry.Kind, _ text: String) { entries.append(.init(kind: kind, text: text)) }
+
+    private func handle(_ event: AtHomePlanner.Event) async {
+        switch event {
+        case .thinking: isThinking = true
+        case .planned(let round):
+            isThinking = false
+            add(.thought, "\(round.reason)（\(String(format: "%.1f", (round.thought.promptMs + round.thought.generateMs) / 1000))秒）")
+        case .performed(let step, let error, let now):
+            world = now
+            add(error == nil ? .step : .failure, Self.label(step) + (error.map { "\n失敗: \($0)" } ?? ""))
+            try? await Task.sleep(nanoseconds: 450_000_000)
+        }
+    }
+
+    private static func label(_ step: AtHomeStep) -> String {
+        let (first, second) = AtHomePlanner.halves(step.target)
+        return switch step.action {
+        case "move": "\(first)へ移動"
+        case "open": "\(first)を開ける"
+        case "close": "\(first)を閉める"
+        case "pick": "\(first)を取る"
+        case "place": "\(first)に置く"
+        case "give": "\(first)に渡す"
+        case "guide": "\(first)を\(second)へ案内"
+        case "follow": "\(first)について行く"
+        case "fold": "\(first)をたたむ"
+        case "ask": "\(first)に質問「\(step.text)」"
+        default: "\(first)に「\(step.text)」"
+        }
+    }
+}
+
 struct RobotView: View {
+    enum Arena: String, CaseIterable, Identifiable {
+        case home = "いつもの家", atHome = "RoboCup@Home"
+        var id: String { rawValue }
+    }
+
     @ObservedObject var probe: AudioProbe
     @StateObject private var demo = RobotDemo()
+    @StateObject private var atHome = AtHomeDemo()
+    @AppStorage("robot.environment") private var environment = Arena.home
     @State private var reply = ""
     @FocusState private var isTyping: Bool
 
     var body: some View {
         List {
             Section {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    ForEach(demo.rooms, id: \.self, content: roomCard)
+                Picker("環境", selection: $environment) {
+                    ForEach(Arena.allCases) { Text($0.rawValue).tag($0) }
                 }
-                .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
-            } footer: {
-                Text("小さな家の中で、いまロード中のLLMがロボットの行動計画を立てます。失敗したら原因を考えて計画を立て直します。")
+                .pickerStyle(.segmented)
+                .disabled(demo.isRunning || atHome.isRunning)
             }
-
-            Section("頼みごと") {
-                TextField("例: 冷蔵庫のお水をケンに渡して", text: $demo.request, axis: .vertical)
-                    .focused($isTyping)
-                    .disabled(demo.isRunning)
-                Toggle("物と人の場所を教えておく", isOn: $demo.knowsLayout).disabled(demo.isRunning)
-                Picker("想定外の出来事", selection: $demo.mishap) {
-                    ForEach(RobotDemo.Mishap.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .disabled(demo.isRunning)
-                Button {
-                    isTyping = false
-                    if demo.isRunning { demo.stop() } else { demo.run { try await probe.robotBrain() } }
-                } label: {
-                    Label(demo.isRunning ? "止める" : "動かす", systemImage: demo.isRunning ? "stop.fill" : "play.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .disabled(!demo.isRunning && probe.loadedModelID == nil)
-                if probe.loadedModelID == nil {
-                    Text("「モデル」タブでLLMをロードすると動かせます").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-
-            if let question = demo.question {
-                Section("ロボットからの質問") {
-                    Text(question)
-                    TextField("答え（空なら「分からない」）", text: $reply)
-                    Button("答える") {
-                        demo.answer(reply)
-                        reply = ""
-                    }
-                }
-            }
-
-            if !demo.entries.isEmpty || demo.isThinking {
-                Section("考えと行動") {
-                    ForEach(demo.entries) { entry in
-                        Label { Text(entry.text).font(.subheadline) } icon: { icon(entry.kind) }
-                    }
-                    if demo.isThinking {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                            Text("考えています…").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    }
-                }
+            switch environment {
+            case .home: homeSections
+            case .atHome: atHomeSections
             }
         }
         .navigationTitle("ロボット")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private var atHomeSections: some View {
+        Section {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                if let world = atHome.world { ForEach(world.rooms, id: \.self) { arenaCard($0, world) } }
+            }
+            .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
+        } footer: {
+            Text("ロボット競技会RoboCup@Homeの2026年の競技から、行動計画と会話の部分を試します。つかむ・見分ける・移動する動作は、必ず成功するものとしています。")
+        }
+
+        Section("競技") {
+            Picker("問題", selection: $atHome.taskID) {
+                ForEach(atHome.kinds, id: \.self) { kind in
+                    Section(kind) {
+                        ForEach(atHome.tasks.filter { $0.kind == kind }) { Text("\($0.id + 1). \($0.request)").lineLimit(2).tag($0.id) }
+                    }
+                }
+            }
+            .pickerStyle(.navigationLink)
+            .disabled(atHome.isRunning)
+            TextField("依頼（英語）", text: $atHome.request, axis: .vertical)
+                .focused($isTyping)
+                .disabled(atHome.isRunning)
+            runButton(isRunning: atHome.isRunning, stop: atHome.stop) {
+                atHome.run { try await probe.robotBrain(maxTokens: AtHomePlanner.maxOutputTokens) }
+            }
+        }
+
+        entrySection(atHome.entries, isThinking: atHome.isThinking)
+    }
+
+    @ViewBuilder
+    private func runButton(isRunning: Bool, stop: @escaping () -> Void, run: @escaping () -> Void) -> some View {
+        Button {
+            isTyping = false
+            if isRunning { stop() } else { run() }
+        } label: {
+            Label(isRunning ? "止める" : "動かす", systemImage: isRunning ? "stop.fill" : "play.fill").frame(maxWidth: .infinity)
+        }
+        .disabled(!isRunning && probe.loadedModelID == nil)
+        if probe.loadedModelID == nil {
+            Text("「モデル」タブでLLMをロードすると動かせます").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func entrySection(_ entries: [RobotDemo.Entry], isThinking: Bool) -> some View {
+        if !entries.isEmpty || isThinking {
+            Section("考えと行動") {
+                ForEach(entries) { entry in
+                    Label { Text(entry.text).font(.subheadline) } icon: { icon(entry.kind) }
+                }
+                if isThinking {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("考えています…").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func arenaCard(_ name: String, _ world: AtHomeWorld) -> some View {
+        let places = (world.furniture.first { $0.room == name }?.places ?? []) + [name, "\(name) floor"]
+        let isHere = world.room == name
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(name).font(.subheadline.weight(.semibold))
+            if isHere {
+                Label(world.holding.map { "\($0) を持っている" } ?? "ロボット", systemImage: "figure.walk")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            ForEach(world.people.pairs.filter { $0.value.room == name }, id: \.key) { key, person in
+                let holds = world.things.pairs.filter { $0.value == key }.map(\.key)
+                Label("\(key)（\(person.at ?? person.pose)）" + (holds.isEmpty ? "" : ": \(holds.joined(separator: "、"))"), systemImage: "person.fill").font(.caption)
+            }
+            ForEach(places, id: \.self) { place in
+                let here = world.things.pairs.filter { $0.value == place }.map(\.key)
+                if !here.isEmpty { Text("\(place): \(here.joined(separator: "、"))").font(.caption).foregroundStyle(.secondary) }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
+        .padding(10)
+        .background(isHere ? Color.accentColor.opacity(0.16) : Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var homeSections: some View {
+        Section {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                ForEach(demo.rooms, id: \.self, content: roomCard)
+            }
+            .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
+        } footer: {
+            Text("小さな家の中で、いまロード中のLLMがロボットの行動計画を立てます。失敗したら原因を考えて計画を立て直します。")
+        }
+
+        Section("頼みごと") {
+            TextField("例: 冷蔵庫のお水をケンに渡して", text: $demo.request, axis: .vertical)
+                .focused($isTyping)
+                .disabled(demo.isRunning)
+            Toggle("物と人の場所を教えておく", isOn: $demo.knowsLayout).disabled(demo.isRunning)
+            Picker("想定外の出来事", selection: $demo.mishap) {
+                ForEach(RobotDemo.Mishap.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .disabled(demo.isRunning)
+            runButton(isRunning: demo.isRunning, stop: demo.stop) { demo.run { try await probe.robotBrain() } }
+        }
+
+        if let question = demo.question {
+            Section("ロボットからの質問") {
+                Text(question)
+                TextField("答え（空なら「分からない」）", text: $reply)
+                Button("答える") {
+                    demo.answer(reply)
+                    reply = ""
+                }
+            }
+        }
+
+        entrySection(demo.entries, isThinking: demo.isThinking)
     }
 
     private func roomCard(_ name: String) -> some View {

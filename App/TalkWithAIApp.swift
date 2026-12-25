@@ -712,11 +712,11 @@ final class AudioProbe: ObservableObject {
     }
 
     /// The loaded LLM as the brain of `RobotPlanner`.
-    func robotBrain(seed: UInt32 = .random(in: 0..<UInt32.max)) async throws -> RobotPlanner.Think {
+    func robotBrain(seed: UInt32 = .random(in: 0..<UInt32.max), maxTokens: Int = RobotPlanner.maxOutputTokens) async throws -> RobotPlanner.Think {
         let tasks = try await languageModel.taskContext()
         return { system, user, grammar in
             let out = try await tasks.generate(
-                system: system, user: user, grammar: grammar, maxTokens: RobotPlanner.maxOutputTokens, seed: seed
+                system: system, user: user, grammar: grammar, maxTokens: maxTokens, seed: seed
             )
             return RobotPlanner.Thought(
                 text: out.text, promptTokens: out.promptTokens, cachedTokens: out.cachedTokens,
@@ -2664,6 +2664,12 @@ final class AudioProbe: ObservableObject {
             respond(on: connection, to: request) { json in
                 let think = try await self.robotBrain(seed: UInt32(clamping: json["seed"] as? Int ?? 0))
                 return try await RobotRunJSON.run(json, think: think)
+            }
+
+        case ("POST", "/api/robot/athome"):
+            respond(on: connection, to: request) { json in
+                let think = try await self.robotBrain(seed: UInt32(clamping: json["seed"] as? Int ?? 0), maxTokens: AtHomePlanner.maxOutputTokens)
+                return try await AtHomeRunJSON.run(json, think: think)
             }
 
         case ("GET", "/api/transcripts"):
