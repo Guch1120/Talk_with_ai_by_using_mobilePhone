@@ -54,10 +54,25 @@ if [ -z "$IPA_FILE" ]; then
 fi
 
 echo "[4/4] Installing $(basename "$IPA_FILE") onto USB iPhone via Docker (pymobiledevice3)..."
-docker run --rm \
-  -v /var/run/usbmuxd:/var/run/usbmuxd \
-  -v /var/lib/lockdown:/var/lib/lockdown:ro \
-  -v "$OUT_DIR":/ipa:ro \
-  "$IMAGE_NAME" apps install "/ipa/$(basename "$IPA_FILE")"
+# The device sometimes never reports the end of an install after the upload; a second try then works.
+installed=""
+for attempt in 1 2 3; do
+  name="talkwithai-usb-install-$$-$attempt"
+  if timeout --foreground 120 docker run --rm --name "$name" \
+    -v /var/run/usbmuxd:/var/run/usbmuxd \
+    -v /var/lib/lockdown:/var/lib/lockdown:ro \
+    -v "$OUT_DIR":/ipa:ro \
+    "$IMAGE_NAME" apps install "/ipa/$(basename "$IPA_FILE")"; then
+    installed=1
+    break
+  fi
+  docker stop -t 2 "$name" >/dev/null 2>&1 || true
+  echo "Install attempt $attempt did not finish."
+  sleep 3
+done
+if [ -z "$installed" ]; then
+  echo "Error: could not install. Unlock the iPhone, close the app and run: bash scripts/dev/usb_deploy.sh --latest" >&2
+  exit 1
+fi
 
 echo "Done! App installed directly over USB."

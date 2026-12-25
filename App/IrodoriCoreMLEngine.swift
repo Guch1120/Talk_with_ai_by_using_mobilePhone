@@ -374,8 +374,8 @@ actor IrodoriCoreMLEngine {
             try await Task.sleep(for: .milliseconds(60))
             // The style model loads when an emotion is first used and can fail while the LLM is resident ("error code
             // -14" with 2.6 GB free), even after a reload. A plain voice right away beats seconds of silence.
-            var plain = request
-            plain.style = ""
+            var plain = IrodoriV5Request(text: request.text, seed: request.seed, referenceURL: request.referenceURL)
+            plain.decoder = request.decoder
             if !request.style.isEmpty, let unstyled = try? await targetEngine.synthesize(plain) {
                 result = unstyled
             } else if let second = try? await targetEngine.synthesize(request) {
