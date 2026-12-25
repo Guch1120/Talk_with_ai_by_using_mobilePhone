@@ -282,6 +282,11 @@ enum ToolCallDialect: String, Sendable, Equatable {
     /// Lightweight heuristic for queries that unmistakably require live/real-time web facts,
     /// helping small 1B-3B models avoid skipping web search in `.auto` mode without hijacking
     /// general knowledge or casual conversation.
+    /// The user names the search itself, so there is nothing to judge.
+    static func explicitlyRequestsSearch(_ text: String) -> Bool {
+        ["検索して", "調べて", "ググって"].contains { text.contains($0) }
+    }
+
     static func requiresFreshWebSearch(for text: String) -> Bool {
         let normalized = text.lowercased()
         let liveTriggers = [

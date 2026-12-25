@@ -140,6 +140,10 @@ struct FullDuplexTuningParams: Sendable, Equatable {
     var vapCommitThreshold: Float = 0.68
     /// With VAP v3 running, Smart Turn's "complete" also needs this much `p_now` of the AI side. 0: Smart Turn alone.
     var smartTurnMinVAP: Float = 0.6
+    /// Score from which the LLM's judgement "just a reaction" lets the AI talk on.
+    var reactionMinScore: Float = 2.0
+    /// ... unless VAP v3 is this sure that the user takes the turn. (Recorded talk: 0 of 12 reactions, 9 of 18 turns.)
+    var reactionMaxVAPUser: Float = 0.85
     var vadSpeechThreshold: Float = 0.45
     var vadSilenceThreshold: Float = 0.28
     var sileroBoostMaxGain: Float = 8.0
@@ -167,6 +171,8 @@ struct FullDuplexTuningParams: Sendable, Equatable {
             "vap_assist_enabled": vapAssistEnabled,
             "vap_commit_threshold": Double(vapCommitThreshold),
             "smart_turn_min_vap": Double(smartTurnMinVAP),
+            "reaction_min_score": Double(reactionMinScore),
+            "reaction_max_vap_user": Double(reactionMaxVAPUser),
             "vad_speech_threshold": Double(vadSpeechThreshold),
             "vad_silence_threshold": Double(vadSilenceThreshold),
             "silero_boost_max_gain": Double(sileroBoostMaxGain),
@@ -194,6 +200,8 @@ final class CascadeFullDuplexAudioEngine {
     static let defaultEndOfTurnSilenceMs: Double = 850.0
 
     var onPartialTranscript: ((String) -> Void)?
+    /// How surely this interjection is only a reaction to what the AI says (log-odds). nil: no judgement available.
+    var judgeReaction: ((String) async -> Float?)?
     var onCalibrationFinished: (() -> Void)?
     var onUserSpeechStarted: (() -> Void)?
     var onUserSpeechDiscarded: (() -> Void)?
@@ -222,6 +230,8 @@ final class CascadeFullDuplexAudioEngine {
     private var latestPartialText = ""
     private var softPauseStartedAt: TimeInterval = 0
     private var softPauseTranscript = ""
+    private var reactionJudgement: (text: String, score: Float)?
+    private var isJudgingPartial = false
     /// The candidate has ended and its transcript is being finalized; that result decides, not the timeout.
     private var isEvaluatingSoftPause = false
     private var recognitionGeneration: UInt64 = 0
@@ -1032,6 +1042,7 @@ final class CascadeFullDuplexAudioEngine {
             isSoftPauseVerifying = true
             softPauseStartedAt = ProcessInfo.processInfo.systemUptime
             softPauseTranscript = ""
+            reactionJudgement = nil
             isEvaluatingSoftPause = false
             tapProcessor.setSoftPauseMode(true)
             playbackQueueBuffer.setSoftPaused(true)
@@ -1048,7 +1059,7 @@ final class CascadeFullDuplexAudioEngine {
                 // Give it up to 1 s more while all that was heard so far is a reaction.
                 let deadline = ProcessInfo.processInfo.systemUptime + 1.0
                 while !Task.isCancelled, self.isSoftPauseVerifying, !self.isEvaluatingSoftPause,
-                      AIVoiceprintGuard.isShortBackchannel(self.latestPartialText),
+                      self.soundsLikeReaction(self.latestPartialText),
                       ProcessInfo.processInfo.systemUptime < deadline {
                     try? await Task.sleep(for: .milliseconds(50))
                 }
@@ -1070,6 +1081,59 @@ final class CascadeFullDuplexAudioEngine {
             tapProcessor.beginUtteranceFromPreRoll(maxPreRollMs: bargeInPreRoll)
         }
         onBargeInDetected?()
+    }
+
+    private func soundsLikeReaction(_ text: String) -> Bool {
+        if AIVoiceprintGuard.isShortBackchannel(text) { return true }
+        guard let judged = reactionJudgement else { return false }
+        return judged.text == text && judged.score >= tuningParams.reactionMinScore
+    }
+
+    /// While the user still speaks: stop for good as soon as the words ask for something. In tests on partial
+    /// transcripts no reaction fell below 0, and most requests did before they were finished.
+    private func judgePartialDuringSoftPause() {
+        guard let judgeReaction, latestPartialText.count <= Self.longestReaction else {
+            commitSoftPauseAsRealBargeIn()
+            return
+        }
+        guard !isJudgingPartial else { return }
+        isJudgingPartial = true
+        let text = latestPartialText
+        let pause = softPauseStartedAt
+        Task { @MainActor [weak self] in
+            let score = await judgeReaction(text)
+            guard let self else { return }
+            self.isJudgingPartial = false
+            // Once the utterance has ended, its final transcript decides.
+            guard self.isRunning, self.isSoftPauseVerifying, !self.isEvaluatingSoftPause,
+                  self.softPauseStartedAt == pause else { return }
+            guard let score, score >= 0 else {
+                self.softPauseTranscript = text
+                self.commitSoftPauseAsRealBargeIn()
+                return
+            }
+            self.reactionJudgement = (text, score)
+            if self.latestPartialText != text, self.latestPartialText.count >= 5,
+               !AIVoiceprintGuard.isShortBackchannel(self.latestPartialText) {
+                self.judgePartialDuringSoftPause()
+            }
+        }
+    }
+
+    private static let longestReaction = 30
+
+    /// Why the AI may talk on although the words are not in the list of common reactions; nil: the user wants the turn.
+    private func reactionReason(for text: String) async -> String? {
+        guard let judgeReaction, !text.isEmpty, text.count <= Self.longestReaction else { return nil }
+        let judged: Float?
+        if let known = reactionJudgement, known.text == text { judged = known.score } else { judged = await judgeReaction(text) }
+        guard let score = judged, score >= tuningParams.reactionMinScore else { return nil }
+        let userTurn = vapBackend.hasPrefix("v3") ? (lastVAPResult?.pNowUser ?? 0) : 0
+        guard userTurn < tuningParams.reactionMaxVAPUser else {
+            softPauseTranscript += String(format: " [VAP: user turn, llm=%.1f vap=%.2f]", score, userTurn)
+            return nil
+        }
+        return String(format: "reaction(llm=%.1f vap=%.2f)", score, userTurn)
     }
 
     private func commitSoftPauseAsRealBargeIn() {
@@ -1128,6 +1192,12 @@ final class CascadeFullDuplexAudioEngine {
                 )
                 if eval.shouldResumeAI {
                     resumeFromSoftPause(reason: eval.reason)
+                    return
+                }
+                let reaction = await reactionReason(for: finalText)
+                guard isRunning else { return }
+                if let reaction, isSoftPauseVerifying {
+                    resumeFromSoftPause(reason: reaction)
                     return
                 }
                 commitSoftPauseAsRealBargeIn()
@@ -1224,8 +1294,7 @@ final class CascadeFullDuplexAudioEngine {
                     if !text.isEmpty {
                         self.latestPartialText = text
                         if self.isSoftPauseVerifying && text.count >= 5 && !AIVoiceprintGuard.isShortBackchannel(text) {
-                            // Clear multi-word human utterance detected: commit barge-in immediately.
-                            self.commitSoftPauseAsRealBargeIn()
+                            self.judgePartialDuringSoftPause()
                         }
                         self.onPartialTranscript?(text)
                     }

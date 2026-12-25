@@ -1290,6 +1290,17 @@ final class AudioProbe: ObservableObject {
         cascadeFullDuplexLastError = nil
         transcript = ""
 
+        languageModel.judges.prepare()
+        cascadeFullDuplexEngine.judgeReaction = { [weak self] text in
+            guard let self else { return nil }
+            let spoken = self.cascadeFullDuplexSpokenSoFar
+            return await self.languageModel.judges.score(
+                .reaction,
+                prompt: LLMJudge.reactionPrompt(text: text, aiText: spoken.isEmpty ? String(self.reply.prefix(60)) : spoken),
+                label: text,
+                timeoutMs: 700
+            )
+        }
         cascadeFullDuplexEngine.onPartialTranscript = { [weak self] partial in
             guard let self, self.isCascadeFullDuplexActive else { return }
             self.transcript = partial
@@ -2273,6 +2284,8 @@ final class AudioProbe: ObservableObject {
                 if let v = (json["voiceprint_reject_threshold"] as? NSNumber)?.floatValue { params.voiceprintRejectThreshold = max(0.70, min(0.99, v)) }
                 if let v = json["vap_assist_enabled"] as? Bool { params.vapAssistEnabled = v }
                 if let v = (json["vap_commit_threshold"] as? NSNumber)?.floatValue { params.vapCommitThreshold = max(0.5, min(0.99, v)) }
+                if let v = (json["reaction_min_score"] as? NSNumber)?.floatValue { params.reactionMinScore = max(-5, min(20, v)) }
+                if let v = (json["reaction_max_vap_user"] as? NSNumber)?.floatValue { params.reactionMaxVAPUser = max(0, min(1.01, v)) }
                 if let v = (json["smart_turn_min_vap"] as? NSNumber)?.floatValue { params.smartTurnMinVAP = max(0, min(0.95, v)) }
                 if json["retry_voice_processing"] as? Bool == true { CascadeFullDuplexAudioEngine.retryVoiceProcessing() }
                 if let v = json["vap_use_gpu"] as? Bool { UserDefaults.standard.set(v, forKey: MaAIVAPStreamEngine.useGPUKey) }
@@ -2355,6 +2368,7 @@ final class AudioProbe: ObservableObject {
                 "chunk_timeline": chunkTimeline,
                 "barge_in_log": cascadeFullDuplexEngine.bargeInLog,
                 "turn_end_log": cascadeFullDuplexEngine.turnEndLog,
+                "judge_log": languageModel.judges.log,
                 "near_end_evidence_ms": nearEnd.evidenceMs,
                 "near_end_score": nearEnd.score,
                 "echo_leak_db": nearEnd.meanLeakDB,

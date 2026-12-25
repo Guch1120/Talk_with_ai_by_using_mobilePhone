@@ -248,7 +248,11 @@ private enum LlamaLogCapture {
 }
 
 actor LocalLanguageModel {
-    private var session: GGUFSession?
+    /// Two-way questions to the loaded model, answerable while this actor generates a reply.
+    nonisolated let judges = LLMJudgeBox()
+    private var session: GGUFSession? {
+        didSet { judges.set(session?.judge) }
+    }
     private var loadedID: String?
 
     static let directory = URL.applicationSupportDirectory.appending(path: "Models")
@@ -533,9 +537,21 @@ actor LocalLanguageModel {
             )
         }
 
-        // 1.5. Auto mode live-fact guard: unmistakably real-time queries (weather, breaking news, prices)
-        // go directly to query generation + search so small 1B-3B models don't hallucinate without searching.
-        if effectiveMode == .auto, ToolCallDialect.requiresFreshWebSearch(for: text) {
+        // 1.5. Auto mode: small models seldom emit a tool call while they answer, but judge correctly when asked only
+        // whether a search is needed. The keyword list is the fallback when the judge gives no answer.
+        let judged = await judges.score(
+            .search,
+            prompt: LLMJudge.searchPrompt(
+                text: text,
+                history: history.suffix(2).map { (user: $0.user, assistant: $0.assistant) }
+            ),
+            label: text,
+            timeoutMs: 1200
+        )
+        try Task.checkCancellation()
+        let needsSearch = ToolCallDialect.explicitlyRequestsSearch(text)
+            || (judged.map { $0 >= LLMJudge.searchMinScore } ?? ToolCallDialect.requiresFreshWebSearch(for: text))
+        if needsSearch {
             onStatus?("検索クエリを作成中...")
             let decision = try? runtime.decideSearchWithRouter(
                 user: text,
@@ -551,7 +567,7 @@ actor LocalLanguageModel {
                 history: history,
                 query: query,
                 mode: .auto,
-                strategyLabel: "自動（最新情報検出）",
+                strategyLabel: judged == nil ? "自動（最新情報検出）" : "自動（モデルの判断）",
                 maxResults: searchSettings.maxResults,
                 onStatus: onStatus,
                 onPartialText: onPartialText,
@@ -810,7 +826,9 @@ private final class GGUFSession: @unchecked Sendable {
         llama_backend_init()
     }()
 
-    private let model: OpaquePointer
+    private let handle: LlamaModelHandle
+    let judge: LLMJudge
+    private var model: OpaquePointer { handle.model }
     private let context: OpaquePointer
     private let vocabulary: OpaquePointer
     private let multimodal: OpaquePointer?
@@ -959,7 +977,8 @@ private final class GGUFSession: @unchecked Sendable {
             }
         }
 
-        self.model = model
+        let handle = LlamaModelHandle(model)
+        self.handle = handle
         self.context = context
         self.vocabulary = llama_model_get_vocab(model)
         self.multimodal = createdMultimodal
@@ -973,13 +992,20 @@ private final class GGUFSession: @unchecked Sendable {
         self.chatTemplate = detectedTemplate
         self.architecture = detectedArchitecture
         self.toolDialect = ToolCallDialect.detect(chatTemplate: detectedTemplate, architecture: detectedArchitecture)
-        self.usesGemma4Template = detectedArchitecture == "gemma4"
+        let isGemma4 = detectedArchitecture == "gemma4"
+        self.usesGemma4Template = isGemma4
+        self.judge = LLMJudge(handle: handle) { system, user in
+            Self.formatPrompt(
+                system: system, user: user, history: [], thinkingEnabled: false,
+                chatTemplate: detectedTemplate, usesGemma4Template: isGemma4
+            )
+        }
     }
 
     deinit {
         if let multimodal { mtmd_free(multimodal) }
         llama_free(context)
-        llama_model_free(model)
+        // `handle` frees the model once the judge is done with it too.
     }
 
     private static func metadata(_ model: OpaquePointer, _ key: String) -> String? {
@@ -993,6 +1019,20 @@ private final class GGUFSession: @unchecked Sendable {
         user: String,
         history: ArraySlice<ConversationTurn>,
         thinkingEnabled: Bool
+    ) -> String {
+        Self.formatPrompt(
+            system: system, user: user, history: history, thinkingEnabled: thinkingEnabled,
+            chatTemplate: chatTemplate, usesGemma4Template: usesGemma4Template
+        )
+    }
+
+    private static func formatPrompt(
+        system: String,
+        user: String,
+        history: ArraySlice<ConversationTurn>,
+        thinkingEnabled: Bool,
+        chatTemplate: String?,
+        usesGemma4Template: Bool
     ) -> String {
         let rows: [(role: String, content: String)] = [("system", system)]
             + history.flatMap { [("user", $0.user), ("assistant", $0.assistant)] }

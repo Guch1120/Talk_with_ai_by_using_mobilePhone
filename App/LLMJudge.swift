@@ -1,0 +1,219 @@
+import Foundation
+import llama
+#if canImport(os)
+import os
+#endif
+
+/// Frees the model once neither the conversation session nor the judge uses it.
+final class LlamaModelHandle: @unchecked Sendable {
+    let model: OpaquePointer
+
+    init(_ model: OpaquePointer) { self.model = model }
+
+    deinit { llama_model_free(model) }
+}
+
+/// Asks the loaded LLM two-way questions and reads the answer from the first token's logits.
+/// Small models rarely call a tool while they talk, but answer "is a search needed?" correctly when only asked that.
+///
+/// It has its own small context: the conversation's KV cache stays untouched, and it answers while a reply is being
+/// generated. Each question keeps its fixed instruction cached in a sequence of its own.
+final class LLMJudge: @unchecked Sendable {
+    enum Question: Int32, CaseIterable, Sendable {
+        case search = 0
+        case reaction = 1
+
+        // Gemma 4 E2B on held-out examples: 19 of 20 utterances right for search, 31-32 of 32 interjections for reaction
+        // (from a score of 2, `reactionMinScore`).
+        var instruction: String {
+            switch self {
+            case .search:
+                return """
+                あなたは音声アシスタントの頭脳です。最後の発言に、手元の知識だけで正しく答えられるかを判定します。
+                - 不足: 実在の店、値段、日程、天気、結果、最近のことなど、今の情報を調べないと答えが不正確になる。前に頼まれた調べものの続きも含む
+                - 十分: あいさつ、感想、相談、遊び、計算、時刻、昔から変わらない知識、話し相手自身のこと
+                「不足」か「十分」だけを出力してください。
+                """
+            case .reaction:
+                return """
+                AIが話している途中で、聞き手が短い声を出しました。その声の種類を判定します。
+                - 相槌: AIの話を楽しんで聞いているだけの反応や感想。AIはそのまま話し続けてよい
+                - 発言: AIに何かを求めている。質問、指示、話し方への注文、聞き返し、不満、反対、自分の話や予定、自分の好み
+                迷ったら「発言」にしてください。
+                「相槌」か「発言」だけを出力してください。
+                """
+            }
+        }
+
+        var yes: String { self == .search ? "不足" : "相槌" }
+        var no: String { self == .search ? "十分" : "発言" }
+    }
+
+    static let searchMinScore: Float = 1
+
+    static func searchPrompt(text: String, history: [(user: String, assistant: String)]) -> String {
+        let lines = history.map { "相手: \($0.user.prefix(120))\nあなた: \($0.assistant.prefix(120))" }
+        return (lines + ["相手: \(text.prefix(300))"]).joined(separator: "\n") + "\n\n判定:"
+    }
+
+    static func reactionPrompt(text: String, aiText: String) -> String {
+        "AIの話: 「\(aiText.suffix(60))」\n聞き手の声: 「\(text)」\n\n判定:"
+    }
+
+    private static let tokensPerSequence = 1024
+    private let handle: LlamaModelHandle
+    private let vocabulary: OpaquePointer
+    private let format: @Sendable (_ system: String, _ user: String) -> String
+    private let queue = DispatchQueue(label: "llm.judge", qos: .userInitiated)
+    // Everything below is used on `queue` only.
+    private var context: OpaquePointer?
+    private var creationFailed = false
+    private var cached: [Question: [llama_token]] = [:]
+
+    init(handle: LlamaModelHandle, format: @escaping @Sendable (String, String) -> String) {
+        self.handle = handle
+        self.vocabulary = llama_model_get_vocab(handle.model)
+        self.format = format
+    }
+
+    deinit {
+        if let context { llama_free(context) }
+    }
+
+    /// Creates the context and caches both instructions, so the first real question is fast.
+    func prepare() {
+        queue.async { [self] in
+            for question in Question.allCases { _ = evaluate(question, prompt: "") }
+        }
+    }
+
+    /// Log-odds of "yes" over "no"; nil when it cannot tell in time.
+    func score(_ question: Question, prompt: String, timeoutMs: Int) async -> Float? {
+        await withCheckedContinuation { continuation in
+            let once = ResumeOnce(continuation)
+            queue.async { [self] in
+                // Nobody waits for the answer any more: do not hold up the next question.
+                if once.isDone { return }
+                once.resume(evaluate(question, prompt: prompt))
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) {
+                once.resume(nil)
+            }
+        }
+    }
+
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Float?, Never>?
+
+        init(_ continuation: CheckedContinuation<Float?, Never>) { self.continuation = continuation }
+
+        var isDone: Bool { lock.withLock { continuation == nil } }
+
+        func resume(_ value: Float?) {
+            let waiting = lock.withLock { () -> CheckedContinuation<Float?, Never>? in
+                defer { continuation = nil }
+                return continuation
+            }
+            waiting?.resume(returning: value)
+        }
+    }
+
+    private func evaluate(_ question: Question, prompt: String) -> Float? {
+        guard let context = context ?? makeContext(),
+              let yes = tokenize(question.yes, special: false).first,
+              let no = tokenize(question.no, special: false).first, yes != no else { return nil }
+        let tokens = tokenize(format(question.instruction, prompt), special: true)
+        guard !tokens.isEmpty, tokens.count < Self.tokensPerSequence else { return nil }
+
+        let memory = llama_get_memory(context)
+        let sequence = question.rawValue
+        let previous = cached[question] ?? []
+        var reused = 0
+        // The last token is always decoded again: its logits are the answer.
+        while reused < min(previous.count, tokens.count - 1), previous[reused] == tokens[reused] { reused += 1 }
+        // A sliding-window cache may have dropped the start.
+        if reused > 0, llama_memory_seq_pos_min(memory, sequence) > 0
+            || !llama_memory_seq_rm(memory, sequence, llama_pos(reused), -1) { reused = 0 }
+        if reused == 0 { _ = llama_memory_seq_rm(memory, sequence, -1, -1) }
+        cached[question] = nil
+
+        let batchSize = 256
+        var batch = llama_batch_init(Int32(batchSize), 0, 1)
+        defer { llama_batch_free(batch) }
+        var start = reused
+        while start < tokens.count {
+            let count = min(batchSize, tokens.count - start)
+            for i in 0..<count {
+                batch.token[i] = tokens[start + i]
+                batch.pos[i] = llama_pos(start + i)
+                batch.n_seq_id[i] = 1
+                batch.seq_id[i]?[0] = sequence
+                batch.logits[i] = start + i == tokens.count - 1 ? 1 : 0
+            }
+            batch.n_tokens = Int32(count)
+            guard llama_decode(context, batch) == 0 else {
+                _ = llama_memory_seq_rm(memory, sequence, -1, -1)
+                return nil
+            }
+            start += count
+        }
+        cached[question] = tokens
+        guard let logits = llama_get_logits_ith(context, -1) else { return nil }
+        return logits[Int(yes)] - logits[Int(no)]
+    }
+
+    private func makeContext() -> OpaquePointer? {
+        guard !creationFailed else { return nil }
+        #if os(iOS)
+        let available = Int64(os_proc_available_memory())
+        // Not remembered as a failure: memory may be free again later.
+        if available > 0, available < 500 * 1_048_576 { return nil }
+        #endif
+        var options = llama_context_default_params()
+        options.n_ctx = UInt32(Self.tokensPerSequence * Question.allCases.count)
+        options.n_seq_max = UInt32(Question.allCases.count)
+        options.n_batch = 256
+        options.n_ubatch = 256
+        options.n_threads = 2
+        options.n_threads_batch = 2
+        options.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+        options.no_perf = true
+        context = llama_init_from_model(handle.model, options)
+        creationFailed = context == nil
+        return context
+    }
+
+    private func tokenize(_ text: String, special: Bool) -> [llama_token] {
+        let bytes = Int32(text.utf8.count)
+        var tokens = [llama_token](repeating: 0, count: Int(bytes) + 16)
+        let count = llama_tokenize(vocabulary, text, bytes, &tokens, Int32(tokens.count), special, special)
+        return count > 0 ? Array(tokens.prefix(Int(count))) : []
+    }
+}
+
+/// Lets the app ask the judge without waiting for the `LocalLanguageModel` actor, which is busy during a reply.
+final class LLMJudgeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var judge: LLMJudge?
+    private var entries: [String] = []
+
+    var log: [String] { lock.withLock { entries } }
+
+    func set(_ judge: LLMJudge?) { lock.withLock { self.judge = judge } }
+
+    func prepare() { lock.withLock { judge }?.prepare() }
+
+    func score(_ question: LLMJudge.Question, prompt: String, label: String, timeoutMs: Int) async -> Float? {
+        guard let judge = lock.withLock({ judge }) else { return nil }
+        let start = ProcessInfo.processInfo.systemUptime
+        let score = await judge.score(question, prompt: prompt, timeoutMs: timeoutMs)
+        let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
+        let value = score.map { String(format: "%+.1f", $0) } ?? "none"
+        lock.withLock {
+            entries.append("\(question) \(value) \(Int(elapsed))ms \"\(label.prefix(40))\"")
+            if entries.count > 30 { entries.removeFirst() }
+        }
+        return score
+    }
+}
