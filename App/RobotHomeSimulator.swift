@@ -96,7 +96,8 @@ final class RobotHomeSimulator: RobotBody, @unchecked Sendable {
             let at = world.things.first { $0.name == target }?.place
             let inFridge = at == fridge && room == fridgeRoom
             if inFridge, !fridgeOpen { return "冷蔵庫が閉まっている" }
-            if at != room, !inFridge { return "\(target)がこの部屋に見当たらない" }
+            let isHandedOver = at.map { world.people[$0] == room } ?? false
+            if at != room, !inFridge, !isHandedOver { return "\(target)がこの部屋に見当たらない" }
             if let kg = weight(of: target), kg > 3 { return "\(target)は\(Int(kg))kgあり、重すぎて持ち上がらない" }
             if world.slips.contains(target) {
                 world.slips = []

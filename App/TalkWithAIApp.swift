@@ -2670,7 +2670,7 @@ final class AudioProbe: ObservableObject {
             }
 
         // The voice conversation without sound: judge, reply, plan and act. Body: `text`, `history` ([[user, AI]]),
-        // `reset` (put the home back first). The conversation on the screen stays as it is.
+        // `reset` (put the home back first), `mishap` (the name in the robot tab). The conversation on the screen stays as it is.
         case ("POST", "/api/robot/talk"):
             respond(on: connection, to: request) { json in
                 let demo = RobotDemo.shared
@@ -2679,6 +2679,7 @@ final class AudioProbe: ObservableObject {
                 demo.joinsConversation = true
                 defer { demo.joinsConversation = wasOn }
                 if json["reset"] as? Bool == true { demo.resetHome() }
+                if let name = json["mishap"] as? String, let mishap = RobotDemo.Mishap(rawValue: name) { demo.mishap = mishap }
                 let turns = (json["history"] as? [[String]] ?? []).filter { $0.count == 2 }.map { ConversationTurn(user: $0[0], assistant: $0[1]) }
                 let start = ProcessInfo.processInfo.systemUptime
                 let phrases = TimedPhrases(start: start)

@@ -54,8 +54,11 @@ struct RobotBelief: Sendable {
     private(set) var fridgeOpen = false
     private(set) var room = ""
     let wasTold: Bool
+    /// In someone's hands since an earlier request: the robot may take these back.
+    private(set) var held: Set<String> = []
 
-    init(things: [(name: String, place: String)]?, people: [String: String]?) {
+    init(things: [(name: String, place: String)]?, people: [String: String]?, everyone: [String] = []) {
+        held = Set((things ?? []).filter { everyone.contains($0.place) }.map(\.name))
         wasTold = things != nil
         self.things = things ?? []
         self.people = people ?? [:]
@@ -66,6 +69,7 @@ struct RobotBelief: Sendable {
     private mutating func set(_ thing: String, _ place: String) {
         if let i = things.firstIndex(where: { $0.name == thing }) { things[i].place = place } else { things.append((thing, place)) }
         missing.removeAll { $0.name == thing }
+        held.remove(thing)
     }
 
     mutating func gave(_ thing: String, to person: String) { set(thing, person) }
@@ -132,7 +136,7 @@ struct RobotBelief: Sendable {
         out.append("- \(body.fridge)は\(body.fridgeRoom)にあり、\(fridgeOpen ? "開いている" : "閉まっている")。中身: \(list(inside, none: seenFridge ? "空" : "まだ見ていない"))")
         let left = !unseenRooms(body.rooms).isEmpty
         if !left { out.append("- 行ける部屋は全部見た。ここに書いていない物や人は、探しても見つからない") }
-        out += things.filter { body.people.contains($0.place) }.map { "- \($0.name)は\($0.place)に渡し終えた" }
+        out += things.filter { body.people.contains($0.place) }.map { held.contains($0.name) ? "- \($0.name)は\($0.place)が持っている（受け取れる）" : "- \($0.name)は\($0.place)に渡し終えた" }
         out += missing.map { "- \($0.name)は\($0.place)に無かった。" + (left ? "今どこにあるかは不明" : "行ける部屋は全部見たが、どこにも無かった") }
         out += body.people.filter { people[$0] == nil }.map { "- \($0)は" + (left ? "今どこにいるか不明" : "家のどこにも見当たらない") }
         return out.joined(separator: "\n")
@@ -343,9 +347,9 @@ struct RobotPlanner: Sendable {
             guard let thing, let place = belief.place(of: thing) else { return ([], problem) }
             step.target = thing
             if place == RobotBelief.hand { return ([], "\(thing)はもう手に持っている") }
-            if body.people.contains(place) { return ([], "\(thing)はもう\(place)に渡した") }
+            if body.people.contains(place), !belief.held.contains(thing) { return ([], "\(thing)はもう\(place)に渡した") }
             if let held = belief.holding { return ([], "手に\(held)を持っているので、ほかの物を取れない") }
-            room = place
+            room = body.people.contains(place) ? belief.people[place] : place
             if place == body.fridge {
                 room = body.fridgeRoom
                 if !belief.fridgeOpen { extra = [RobotStep(action: .open, target: body.fridge, isAutomatic: true)] }
@@ -366,7 +370,7 @@ struct RobotPlanner: Sendable {
         think: Think,
         onEvent: (@Sendable (Event) async -> Void)? = nil
     ) async throws -> Outcome {
-        var belief = RobotBelief(things: told?.things, people: told?.people)
+        var belief = RobotBelief(things: told?.things, people: told?.people, everyone: body.people)
         belief.update(await body.observe(), fridge: body.fridge, fridgeRoom: body.fridgeRoom)
         let instructions = system(body)
         var rounds: [Round] = [], done: [String] = [], worked: Set<String> = []
