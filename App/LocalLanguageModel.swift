@@ -480,7 +480,7 @@ actor LocalLanguageModel {
                 && dialect.supportsNativeLazyGrammar
             let reply = try runtime.generate(
                 system: hasTools ? "\(system)\n\n\(dialect.toolSystemInstruction())" : system,
-                user: "[現在日時: \(ToolCallDialect.formattedCurrentDate())]\n\(text)",
+                user: Self.dated(text, ToolCallDialect.formattedCurrentDate()),
                 history: history,
                 includeSpecialTokens: hasTools,
                 toolTriggerLiteral: hasTools ? dialect.triggerLiteral : nil,
@@ -505,7 +505,7 @@ actor LocalLanguageModel {
         let currentDateText = ToolCallDialect.formattedCurrentDate()
         // Keep system prompt 100% static for maximum KV prefix cache hit rate;
         // attach current date/time right before the latest user utterance.
-        let datedUserText = "[現在日時: \(currentDateText)]\n\(text)"
+        let datedUserText = Self.dated(text, currentDateText)
 
         // 1. Always-search or explicit retry path
         if effectiveMode == .always {
@@ -694,6 +694,12 @@ actor LocalLanguageModel {
             fallbackNotice: nil
         )
         return (reply, outcome)
+    }
+
+    /// The date goes after the words: in front of them, the model commented on the time without being asked
+    /// in 4 of 30 replies, and in none this way.
+    private static func dated(_ text: String, _ date: String) -> String {
+        "\(text)\n\n（参考: 現在日時は\(date)。聞かれたときや必要なときだけ使い、自分からは触れない）"
     }
 
     private func executeSearchAndAnswer(

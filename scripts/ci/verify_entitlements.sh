@@ -13,6 +13,12 @@ signed="$(mktemp)"
 trap 'rm -f "$signed"' EXIT
 codesign -d --entitlements - --xml "$app" > "$signed" 2>/dev/null
 
+keys="$(sed -n 's:.*<key>\(.*\)</key>.*:\1:p' "$entitlements")"
+if [ -z "$keys" ]; then
+  echo "[ERROR] No keys in $entitlements: nothing would be verified" >&2
+  exit 1
+fi
+
 status=0
 while IFS= read -r key; do
   if [ "$(/usr/libexec/PlistBuddy -c "Print :$key" "$signed" 2>/dev/null)" = "true" ]; then
@@ -21,5 +27,5 @@ while IFS= read -r key; do
     echo "[ERROR] Entitlement missing from the code signature: $key" >&2
     status=1
   fi
-done < <(sed -n 's:.*<key>\(.*\)</key>.*:\1:p' "$entitlements")
+done <<< "$keys"
 exit "$status"

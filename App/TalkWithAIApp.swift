@@ -1295,7 +1295,6 @@ final class AudioProbe: ObservableObject {
             guard let self else { return [] }
             let turns = self.history.suffix(6).filter { !$0.user.hasPrefix(Self.silenceNotePrefix) }
             return RecognitionHints.words(
-                userWords: UserDefaults.standard.string(forKey: "asr.userWords") ?? "",
                 // Not the user's transcripts: a word heard wrong once would be favoured from then on.
                 texts: turns.map(\.assistant) + [self.reply]
             )
@@ -1588,7 +1587,7 @@ final class AudioProbe: ObservableObject {
     /// one while the user is still talking, so the reply does not pay for it.
     private static func memorySummary() -> String {
         let memory = DeviceMemorySnapshot.capture()
-        return "used=\(memory.appFootprint / 1_048_576)MB free=\(memory.availableBudget / 1_048_576)MB"
+        return "used=\(memory.appFootprint / 1_048_576)MB free=\(memory.availableBudget / 1_048_576)MB \(DeviceMemorySnapshot.addressSpaceSummary())"
     }
 
     private static let sessionLogKey = "fullDuplex.sessionLog"
@@ -2322,7 +2321,6 @@ final class AudioProbe: ObservableObject {
                 if let v = (json["reaction_max_vap_user"] as? NSNumber)?.floatValue { params.reactionMaxVAPUser = max(0, min(1.01, v)) }
                 if let v = (json["smart_turn_min_vap"] as? NSNumber)?.floatValue { params.smartTurnMinVAP = max(0, min(0.95, v)) }
                 if json["retry_voice_processing"] as? Bool == true { CascadeFullDuplexAudioEngine.retryVoiceProcessing() }
-                if let words = json["recognition_words"] as? String { UserDefaults.standard.set(words, forKey: "asr.userWords") }
                 if let v = json["vap_use_gpu"] as? Bool { UserDefaults.standard.set(v, forKey: MaAIVAPStreamEngine.useGPUKey) }
                 if let v = (json["vad_speech_threshold"] as? NSNumber)?.floatValue { params.vadSpeechThreshold = max(0.1, min(0.95, v)) }
                 if let v = (json["vad_silence_threshold"] as? NSNumber)?.floatValue { params.vadSilenceThreshold = max(0.05, min(0.85, v)) }

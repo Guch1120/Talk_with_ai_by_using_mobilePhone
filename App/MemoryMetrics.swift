@@ -37,7 +37,18 @@ struct DeviceMemorySnapshot: Sendable, Equatable {
         )
     }
 
+    /// Mapped address space and its end, in GB. Loading a model can fail here with gigabytes of memory left.
+    static func addressSpaceSummary() -> String {
+        guard let info = vmInfo() else { return "" }
+        let gigabyte = 1_073_741_824.0
+        return String(format: "virtual=%.1fGB limit=%.0fGB", Double(info.virtual_size) / gigabyte, Double(info.max_address) / gigabyte)
+    }
+
     private static func currentFootprintBytes() -> Int64 {
+        vmInfo().map { Int64($0.phys_footprint) } ?? 0
+    }
+
+    private static func vmInfo() -> task_vm_info_data_t? {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
         let result: kern_return_t = withUnsafeMutablePointer(to: &info) { pointer in
@@ -45,8 +56,7 @@ struct DeviceMemorySnapshot: Sendable, Equatable {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
             }
         }
-        guard result == KERN_SUCCESS else { return 0 }
-        return Int64(info.phys_footprint)
+        return result == KERN_SUCCESS ? info : nil
     }
 }
 

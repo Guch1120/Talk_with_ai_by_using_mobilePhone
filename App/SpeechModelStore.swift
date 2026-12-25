@@ -716,6 +716,10 @@ final class SpeechModelStore: ObservableObject {
             }
             // The short phrase does not touch the model variants for long sentences. Without this the first
             // long reply loads them, which can take many seconds right after an install.
+            loadingOverlayDetail = "\(title)\n演技用モデルのウォームアップ中…"
+            // Loads the style model now, while there is room for it; it stays cached afterwards.
+            _ = try? await irodoriCoreMLEngine.synthesize(text: "うん、そうだね。", emotion: .gentle)
+            coreMLErrorLog = await irodoriCoreMLEngine.errorLog
             loadingOverlayDetail = "\(title)\n長い文章用のウォームアップ中…"
             for text in ["今日はとてもいい天気なので、散歩に行きませんか？",
                          "今日はとてもいい天気なので、駅前の公園まで散歩に行って、帰りに美味しいコーヒーでも飲みませんか？"] {

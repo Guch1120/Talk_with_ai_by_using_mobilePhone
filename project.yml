@@ -27,6 +27,10 @@ targets:
           - "**/*.entitlements"
     entitlements:
       path: App/TalkWithAI.entitlements
+      # XcodeGen rewrites the file with exactly these; without them it becomes empty.
+      properties:
+        com.apple.developer.kernel.extended-virtual-addressing: true
+        com.apple.developer.kernel.increased-memory-limit: true
     dependencies:
       - package: LlamaCpp
         product: LlamaFramework

@@ -372,7 +372,13 @@ actor IrodoriCoreMLEngine {
             logError(error, step: "synthesize", text: text)
             // Reloading everything takes 3 to 9 s in the middle of a reply, so try the same engine once more first.
             try await Task.sleep(for: .milliseconds(60))
-            if let second = try? await targetEngine.synthesize(request) {
+            // The style model loads when an emotion is first used and can fail while the LLM is resident ("error code
+            // -14" with 2.6 GB free), even after a reload. A plain voice right away beats seconds of silence.
+            var plain = request
+            plain.style = ""
+            if !request.style.isEmpty, let unstyled = try? await targetEngine.synthesize(plain) {
+                result = unstyled
+            } else if let second = try? await targetEngine.synthesize(request) {
                 result = second
             } else {
                 try Task.checkCancellation()
