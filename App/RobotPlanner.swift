@@ -116,6 +116,10 @@ struct RobotBelief: Sendable {
         rooms.filter { !seenRooms.contains($0) && closedRooms[$0, default: 0] < 2 }
     }
 
+    func isShutOut(_ error: String?, times: Int) -> Bool {
+        times >= 2 && wasTold && missing.isEmpty && error?.contains("中に入れない") == true
+    }
+
     func describe(_ body: RobotBody) -> String {
         func label(_ thing: String) -> String {
             body.weight(of: thing).map { "\(thing)(\($0 == $0.rounded() ? String(Int($0)) : String($0))kg)" } ?? thing
@@ -220,10 +224,12 @@ struct RobotPlanner: Sendable {
     }
 
     /// Leaves out what cannot help any more: a second question, one more try after repeated failures.
-    static func choices(_ phase: Phase, mayAsk: Bool, sameFailure: Int, roomsLeft: Bool) -> [String] {
+    static func choices(_ phase: Phase, mayAsk: Bool, sameFailure: Int, roomsLeft: Bool, isShutOut: Bool = false) -> [String] {
         switch phase {
         case .start: return ["できる", cannot] + (mayAsk ? [ask] : []) + [replyOnly]
         case .failed:
+            // The way is shut and nothing suggests that the thing is elsewhere.
+            if isShutOut { return [giveUp] }
             return (sameFailure < 2 ? [retry] : []) + (roomsLeft ? [elsewhere] : []) + (sameFailure < 3 ? [otherWay] : []) + [giveUp]
         case .progress: return ["まだ終わっていない", allDone]
         }
@@ -382,7 +388,7 @@ struct RobotPlanner: Sendable {
             let phase: Phase = last == nil ? .start : last?.error != nil ? .failed : .progress
             let options = choices(
                 phase, mayAsk: !asked, sameFailure: last?.error.flatMap { failures[$0] } ?? 0,
-                roomsLeft: !belief.unseenRooms(body.rooms).isEmpty
+                roomsLeft: !belief.unseenRooms(body.rooms).isEmpty, isShutOut: belief.isShutOut(last?.error, times: last?.error.flatMap { failures[$0] } ?? 0)
             )
             await onEvent?(.thinking)
             let thought = try await think(
