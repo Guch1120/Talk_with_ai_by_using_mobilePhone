@@ -976,6 +976,7 @@ final class AudioProbe: ObservableObject {
             to: text,
             system: system,
             history: history,
+            robot: RobotDemo.shared.companion,
             onStatus: { [weak self] msg in
                 Task { @MainActor in self?.standaloneStatus = msg }
             },
@@ -1094,6 +1095,7 @@ final class AudioProbe: ObservableObject {
                 to: text,
                 system: system,
                 history: currentHistory,
+                robot: RobotDemo.shared.companion,
                 onStatus: { [weak self] message in
                     Task { @MainActor in
                         guard let self else { return }
@@ -1889,6 +1891,7 @@ final class AudioProbe: ObservableObject {
                 system: system,
                 history: currentHistory,
                 allowSearch: proactivePrompt == nil,
+                robot: RobotDemo.shared.companion,
                 onStatus: { [weak self] message in
                     Task { @MainActor in
                         guard let self, self.isCascadeFullDuplexActive, self.cascadeFullDuplexState == .aiThinking else { return }
@@ -2666,6 +2669,32 @@ final class AudioProbe: ObservableObject {
                 return try await RobotRunJSON.run(json, think: think)
             }
 
+        // The voice conversation without sound: judge, reply, plan and act. Body: `text`, `history` ([[user, AI]]),
+        // `reset` (put the home back first). The conversation on the screen stays as it is.
+        case ("POST", "/api/robot/talk"):
+            respond(on: connection, to: request) { json in
+                let demo = RobotDemo.shared
+                guard !self.isCascadeFullDuplexActive, !self.isStandaloneBusy else { return ["error": "conversation_running"] }
+                let wasOn = demo.joinsConversation
+                demo.joinsConversation = true
+                defer { demo.joinsConversation = wasOn }
+                if json["reset"] as? Bool == true { demo.resetHome() }
+                let turns = (json["history"] as? [[String]] ?? []).filter { $0.count == 2 }.map { ConversationTurn(user: $0[0], assistant: $0[1]) }
+                let start = ProcessInfo.processInfo.systemUptime
+                let phrases = TimedPhrases(start: start)
+                demo.clearLog()
+                let out = try await self.languageModel.replyWithWebSearch(
+                    to: json["text"] as? String ?? "", system: self.systemPrompt(), history: turns, robot: demo.companion,
+                    onPhrase: { phrases.add($0) }
+                )
+                return [
+                    "reply": out.reply, "searched": out.outcome?.didSearch ?? false, "phrases": phrases.all,
+                    "seconds": ProcessInfo.processInfo.systemUptime - start,
+                    "steps": demo.entries.map(\.text), "judge": self.languageModel.judges.log.last { $0.hasPrefix("action") } ?? "",
+                    "available_mb": DeviceMemorySnapshot.capture().availableBudget / 1_048_576,
+                ]
+            }
+
         case ("POST", "/api/robot/athome"):
             respond(on: connection, to: request) { json in
                 let think = try await self.robotBrain(seed: UInt32(clamping: json["seed"] as? Int ?? 0), maxTokens: AtHomePlanner.maxOutputTokens)
@@ -3220,7 +3249,9 @@ final class AudioProbe: ObservableObject {
             ? "\n" + SpeechTextPreprocessor.irodoriDirectionSystemPrompt
             : ""
         // Without it, Gemma 4 E4B promised things it cannot do (send a message, go somewhere) in 13 of 36 replies, with it in none.
-        let abilities = language == "ja"
+        let abilities = language == "ja" && RobotDemo.shared.joinsConversation
+            ? "\nあなたは家にいるロボットで、家の中を動き、物を運んだり、家にいる人に話しかけたりできます。外へ出ることや、その場にいない人へ連絡を送ることはできません。"
+            : language == "ja"
             ? "\nあなたは相手のスマホの中にいて、声で話すことしかできません。その場にいる人へ声をかけることはできますが、その場にいない人へ連絡を送ることはできません。"
             : ""
         return instructionLanguage + abilities

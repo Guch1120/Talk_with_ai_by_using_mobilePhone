@@ -469,6 +469,7 @@ actor LocalLanguageModel {
         forceSearch: Bool = false,
         allowSearch: Bool = true,
         overrideQuery: String? = nil,
+        robot: RobotCompanion? = nil,
         onStatus: (@Sendable (String) -> Void)? = nil,
         onPartialText: (@Sendable (String) -> Void)? = nil,
         onPhrase: (@Sendable (String) -> Void)? = nil
@@ -495,6 +496,13 @@ actor LocalLanguageModel {
             )
             if hasTools, dialect.extractQuery(from: reply) != nil { return ("[SILENT]", nil) }
             return (Self.stripControlTokens(reply), nil)
+        }
+
+        if let robot, !forceSearch, let reply = try await act(
+            on: text, with: robot, runtime: runtime, system: system, history: history,
+            onStatus: onStatus, onPartialText: onPartialText, onPhrase: onPhrase
+        ) {
+            return (reply, nil)
         }
 
         if effectiveMode == .off {
@@ -704,6 +712,67 @@ actor LocalLanguageModel {
 
     /// The date goes after the words: in front of them, the model commented on the time without being asked
     /// in 4 of 30 replies, and in none this way.
+    /// Carries out a request with the robot and talks about it. Returns nil when the user only wants to talk.
+    /// The words about to be spoken are written while the first plan is made, so they are ready when it is.
+    private func act(
+        on text: String, with robot: RobotCompanion, runtime: GGUFSession, system: String, history: [ConversationTurn],
+        onStatus: (@Sendable (String) -> Void)?, onPartialText: (@Sendable (String) -> Void)?, onPhrase: (@Sendable (String) -> Void)?
+    ) async throws -> String? {
+        let judged = await judges.score(
+            .action,
+            prompt: LLMJudge.searchPrompt(text: text, history: history.suffix(2).map { (user: $0.user, assistant: $0.assistant) }),
+            label: text, timeoutMs: 1200
+        )
+        try Task.checkCancellation()
+        guard let judged, judged >= LLMJudge.actionMinScore else { return nil }
+        onStatus?("行動を考えています")
+
+        // The same beginning as every other reply, so that its cache stays useful.
+        let dialect = runtime.toolDialect
+        let settings = WebSearchSettings.load()
+        let hasTools = settings.mode == .auto && settings.strategy == .nativeToolFirst && dialect.supportsNativeLazyGrammar
+        let instructions = hasTools ? "\(system)\n\n\(dialect.toolSystemInstruction())" : system
+        let line: @Sendable (String) async throws -> String = { note in
+            try await self.robotLine(runtime, instructions, history, "\(Self.dated(text, ToolCallDialect.formattedCurrentDate()))\n（\(note)）")
+        }
+        let acknowledgement = Task {
+            try await line("あなたはこの頼みを、ロボットの体で今から始めます。引き受けたことだけを、短い一言で言ってください。結果や、まだしていないことの報告は言わないでください。")
+        }
+        defer { acknowledgement.cancel() }
+
+        let speech = RobotSpeech(onPartialText: onPartialText, onPhrase: onPhrase)
+        let tasks = runtime.tasks
+        let turns = history.suffix(3).map { (user: String($0.user.prefix(200)), assistant: String($0.assistant.suffix(200))) }
+        let result = try await robot.run(text, turns, { system, user, grammar in
+            let out = try await tasks.generate(
+                system: system, user: user, grammar: grammar, maxTokens: RobotPlanner.maxOutputTokens, seed: .random(in: 0..<UInt32.max)
+            )
+            return RobotPlanner.Thought(
+                text: out.text, promptTokens: out.promptTokens, cachedTokens: out.cachedTokens,
+                outputTokens: out.outputTokens, promptMs: out.promptMs, generateMs: out.generateMs
+            )
+        }, { event in
+            switch event {
+            case .willAct:
+                onStatus?("ロボットが動いています")
+                if let words = try? await acknowledgement.value { speech.say(words) }
+            case .says(let words): speech.say(words)
+            }
+        })
+        try Task.checkCancellation()
+        if !result.hasReported {
+            speech.say(try await line("あなたはこの頼みのために、ロボットの体で次のことをしました。\n\(result.summary)\n終わったことを、短い一言で伝えてください。ここに無いことは言わないでください。"))
+        }
+        return speech.text
+    }
+
+    private func robotLine(_ runtime: GGUFSession, _ system: String, _ history: [ConversationTurn], _ user: String) throws -> String {
+        try Task.checkCancellation()
+        return Self.stripControlTokens(try runtime.generate(
+            system: system, user: user, history: history, maxTokensOverride: 60, forceDisableThinking: true, onPhrase: nil
+        ))
+    }
+
     private static func dated(_ text: String, _ date: String) -> String {
         "\(text)\n\n（参考: 現在日時は\(date)。聞かれたときや必要なときだけ使い、自分からは触れない）"
     }

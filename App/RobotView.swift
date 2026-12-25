@@ -1,8 +1,82 @@
 import SwiftUI
 
+/// Lets the conversation use the robot: `LocalLanguageModel` calls `run` for a request that needs the body.
+struct RobotCompanion: Sendable {
+    enum Event: Sendable {
+        /// The first plan is made and the robot is about to move.
+        case willAct
+        /// Words of the plan for the user.
+        case says(String)
+    }
+
+    struct Result: Sendable {
+        /// The user already heard how it ended, or was asked something.
+        var hasReported: Bool
+        var summary: String
+    }
+
+    typealias Run = @Sendable (
+        _ request: String, _ conversation: [(user: String, assistant: String)], _ think: @escaping RobotPlanner.Think,
+        _ onEvent: @escaping @Sendable (Event) async -> Void
+    ) async throws -> Result
+
+    let run: Run
+}
+
+/// Collects what is said during an action: each piece goes to the speech synthesis at once.
+final class RobotSpeech: @unchecked Sendable {
+    private let lock = NSLock()
+    private var words: [String] = []
+    private let onPartialText: (@Sendable (String) -> Void)?
+    private let onPhrase: (@Sendable (String) -> Void)?
+
+    init(onPartialText: (@Sendable (String) -> Void)?, onPhrase: (@Sendable (String) -> Void)?) {
+        self.onPartialText = onPartialText
+        self.onPhrase = onPhrase
+    }
+
+    var text: String { lock.withLock { words.joined(separator: " ") } }
+
+    func say(_ piece: String) {
+        var piece = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !piece.isEmpty else { return }
+        // The speech synthesis waits for the end of a sentence.
+        if let last = piece.last, last.isLetter || last.isNumber { piece += "。" }
+        lock.withLock { words.append(piece) }
+        onPartialText?(text)
+        onPhrase?(piece)
+    }
+}
+
+/// Phrases with the time they were ready, for `POST /api/robot/talk`.
+final class TimedPhrases: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [(text: String, seconds: Double)] = []
+    private let start: TimeInterval
+
+    init(start: TimeInterval) { self.start = start }
+
+    var all: [[String: Any]] { lock.withLock { items.map { ["text": $0.text, "seconds": $0.seconds] } } }
+
+    func add(_ text: String) {
+        let seconds = ProcessInfo.processInfo.systemUptime - start
+        lock.withLock { items.append((text, seconds)) }
+    }
+}
+
 /// Runs `RobotPlanner` in the simulated home and publishes what happens, step by step.
 @MainActor
 final class RobotDemo: ObservableObject {
+    static let shared = RobotDemo()
+    private static let joinsKey = "robot.joinsConversation"
+
+    /// Requests made in the conversation move the robot. The home then stays as the robot left it.
+    @Published var joinsConversation = UserDefaults.standard.bool(forKey: "robot.joinsConversation") {
+        didSet { UserDefaults.standard.set(joinsConversation, forKey: Self.joinsKey) }
+    }
+    private var home: RobotHomeSimulator?
+    private var known: (things: [(name: String, place: String)], people: [String: String])?
+
     enum Mishap: String, CaseIterable, Identifiable {
         case none = "なし", moved = "物と人が違う部屋にいる", slip = "つかみ損ねる", stuck = "冷蔵庫の扉が固い", blocked = "寝室に入れない"
         var id: String { rawValue }
@@ -34,7 +108,7 @@ final class RobotDemo: ObservableObject {
 
     @Published var request = "新聞持ってきて"
     @Published var knowsLayout = true
-    @Published var mishap = Mishap.none
+    @Published var mishap = Mishap.none { didSet { resetHome() } }
     @Published private(set) var entries: [Entry] = []
     @Published private(set) var isRunning = false
     @Published private(set) var isThinking = false
@@ -48,9 +122,66 @@ final class RobotDemo: ObservableObject {
     private var task: Task<Void, Never>?
     private var pendingAnswer: CheckedContinuation<String, Never>?
 
+    var companion: RobotCompanion? {
+        guard joinsConversation else { return nil }
+        return RobotCompanion { request, conversation, think, onEvent in
+            try await RobotDemo.shared.converse(request, conversation, think, onEvent)
+        }
+    }
+
+    func resetHome() {
+        guard !isRunning else { return }
+        home = nil
+        known = nil
+        show(RobotHomeSimulator(world: mishap.world))
+    }
+
+    func clearLog() { if !isRunning { entries = [] } }
+
+    private func converse(
+        _ request: String, _ conversation: [(user: String, assistant: String)], _ think: @escaping RobotPlanner.Think,
+        _ onEvent: @escaping @Sendable (RobotCompanion.Event) async -> Void
+    ) async throws -> RobotCompanion.Result {
+        if isRunning { throw ConversationError.message("ロボットは別の頼みごとの途中です") }
+        let home = home ?? RobotHomeSimulator(world: mishap.world)
+        let usual = RobotHomeSimulator.World.usual
+        self.home = home
+        self.request = request
+        entries = []
+        isRunning = true
+        defer {
+            isRunning = false
+            isThinking = false
+        }
+        show(home)
+        let told = known ?? (knowsLayout ? (usual.things, usual.people) : nil)
+        let outcome = try await RobotPlanner.run(
+            request: request, conversation: conversation, told: told, body: home, stopsAtQuestion: true, think: think
+        ) { [weak self] event in
+            guard let self else { return }
+            if case .planned(let round) = event, round.judgement == "できる", await self.isFirstPlan { await onEvent(.willAct) }
+            await self.handle(event, home: home)
+            if case .performed(let done) = event, done.error == nil, done.step.target == home.user, done.step.action == .say || done.step.action == .ask {
+                await onEvent(.says(done.step.text))
+            }
+        }
+        known = (outcome.belief.things, outcome.belief.people)
+        finish(outcome)
+        let steps = outcome.rounds.flatMap(\.performed)
+        let last = steps.last { $0.error == nil }
+        let lines = steps.map { "- " + Self.label($0.step) + ($0.error.map { "（失敗: \($0)）" } ?? "") }
+        return RobotCompanion.Result(
+            hasReported: outcome.question != nil || (last?.step.action == .say && last?.step.target == home.user),
+            summary: lines.suffix(12).joined(separator: "\n")
+        )
+    }
+
+    private var isFirstPlan: Bool { !entries.contains { $0.kind == .thought } }
+
     func run(brain: @escaping () async throws -> RobotPlanner.Think) {
         let request = request.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isRunning, !request.isEmpty else { return }
+        resetHome()
         let usual = RobotHomeSimulator.World.usual
         let home = RobotHomeSimulator(world: mishap.world) { [weak self] question in
             await self?.ask(question) ?? RobotHomeSimulator.defaultAnswer
@@ -227,7 +358,7 @@ struct RobotView: View {
     }
 
     @ObservedObject var probe: AudioProbe
-    @StateObject private var demo = RobotDemo()
+    @ObservedObject private var demo = RobotDemo.shared
     @StateObject private var atHome = AtHomeDemo()
     @AppStorage("robot.environment") private var environment = Arena.home
     @State private var reply = ""
@@ -361,6 +492,13 @@ struct RobotView: View {
             }
             .disabled(demo.isRunning)
             runButton(isRunning: demo.isRunning, stop: demo.stop) { demo.run { try await probe.robotBrain() } }
+        }
+
+        Section {
+            Toggle("会話の頼みごとでも動かす", isOn: $demo.joinsConversation)
+            Button("家を最初の状態に戻す") { demo.resetHome() }.disabled(demo.isRunning)
+        } footer: {
+            Text("オンにすると、「会話」タブで「新聞持ってきて」のように頼んだとき、返事をしながらこの家の中で動きます。動いた後の家は、次の頼みごとに引き継がれます。")
         }
 
         if let question = demo.question {

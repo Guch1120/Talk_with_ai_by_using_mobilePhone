@@ -184,6 +184,10 @@ struct RobotPlanner: Sendable {
         var rounds: [Round]
         /// False when it was still trying after `maxRounds`.
         var finished: Bool
+        /// Set when it stopped to wait for the user's answer (`stopsAtQuestion`).
+        var question: String?
+        /// What the robot knows now, for the next request.
+        var belief: RobotBelief
     }
 
     enum Event: Sendable {
@@ -358,6 +362,7 @@ struct RobotPlanner: Sendable {
         conversation: [(user: String, assistant: String)] = [],
         told: (things: [(name: String, place: String)], people: [String: String])?,
         body: RobotBody,
+        stopsAtQuestion: Bool = false,
         think: Think,
         onEvent: (@Sendable (Event) async -> Void)? = nil
     ) async throws -> Outcome {
@@ -420,6 +425,10 @@ struct RobotPlanner: Sendable {
                     failures[error, default: 0] += 1
                     break
                 }
+                if step.action == .ask, stopsAtQuestion {
+                    rounds.append(round)
+                    return Outcome(rounds: rounds, finished: true, question: step.text, belief: belief)
+                }
                 if step.action == .ask {
                     question = true
                     asked = true
@@ -430,11 +439,11 @@ struct RobotPlanner: Sendable {
                 worked.insert(step.line)
             }
             rounds.append(round)
-            if plan.isEmpty { return Outcome(rounds: rounds, finished: true) }
+            if plan.isEmpty { return Outcome(rounds: rounds, finished: true, belief: belief) }
             if round.error == nil, !question, !news, repeated || saysDone && belief.holding == nil {
-                return Outcome(rounds: rounds, finished: true)
+                return Outcome(rounds: rounds, finished: true, belief: belief)
             }
         }
-        return Outcome(rounds: rounds, finished: false)
+        return Outcome(rounds: rounds, finished: false, belief: belief)
     }
 }

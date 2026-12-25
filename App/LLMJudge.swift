@@ -22,6 +22,7 @@ final class LLMJudge: @unchecked Sendable {
     enum Question: Int32, CaseIterable, Sendable {
         case search = 0
         case reaction = 1
+        case action = 2
 
         // Gemma 4 E2B on held-out examples: 19 of 20 utterances right for search, 31-32 of 32 interjections for reaction
         // (from a score of 2, `reactionMinScore`).
@@ -42,11 +43,32 @@ final class LLMJudge: @unchecked Sendable {
                 迷ったら「発言」にしてください。
                 「相槌」か「発言」だけを出力してください。
                 """
+            // Gemma 4 E4B: 32 of 32 examples right at any limit from -2 to 6.
+            case .action:
+                return """
+                あなたは家にいるロボットの頭脳です。最後の発言に応えるには、ロボットが体を動かす必要があるかを判定します。
+                - 行動: 物を持ってくる、運ぶ、渡す、探す、片付ける、家にいる人に伝えに行く、様子を見に行くなど。前に頼まれたことの続きや変更、頼みについてロボットが聞いたことへの答えも含む
+                - 会話: あいさつ、お礼、雑談、感想、相談、知識の質問、調べもの、話し方への注文、過去や予定の話など、話すだけで応えられる
+                「行動」か「会話」だけを出力してください。
+                """
             }
         }
 
-        var yes: String { self == .search ? "不足" : "相槌" }
-        var no: String { self == .search ? "十分" : "発言" }
+        var yes: String {
+            switch self {
+            case .search: "不足"
+            case .reaction: "相槌"
+            case .action: "行動"
+            }
+        }
+
+        var no: String {
+            switch self {
+            case .search: "十分"
+            case .reaction: "発言"
+            case .action: "会話"
+            }
+        }
     }
 
     static let searchMinScore: Float = 1
@@ -57,6 +79,8 @@ final class LLMJudge: @unchecked Sendable {
         let lines = history.map { "相手: \($0.user.prefix(120))\nあなた: \($0.assistant.suffix(120))" }
         return (lines + ["相手: \(text.prefix(300))"]).joined(separator: "\n") + "\n\n判定:"
     }
+
+    static let actionMinScore: Float = 1
 
     static func reactionPrompt(text: String, aiText: String) -> String {
         "AIの話: 「\(aiText.suffix(60))」\n聞き手の声: 「\(text)」\n\n判定:"
