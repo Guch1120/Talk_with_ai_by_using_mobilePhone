@@ -10,9 +10,9 @@ WHY = {"move": "その部屋はない", "open": "同じ部屋にいない、ま�
        "pick": "同じ部屋にない、手がふさがっている、重すぎる、または存在しない", "put": "何も持っていないか、違う部屋にいる",
        "give": "何も持っていないか、相手が同じ部屋にいない", "say": "相手が同じ部屋にいない", "ask": "ユーザーが同じ部屋にいない"}
 
-GB = {"E2B": 3.35, "E4B": 5.15, "E4B-4.2GB": 4.22, "12B-QAT4": 6.72, "12B-IQ4": 6.38, "12B-Q3KM": 5.69, "12B-IQ3": 4.64,
+GB = {"E2B": 3.35, "E4B": 5.15, "E4B-4.2GB": 4.22, "iPhone-E4B": 4.22, "12B-QAT4": 6.72, "12B-IQ4": 6.38, "12B-Q3KM": 5.69, "12B-IQ3": 4.64,
       "12B-IQ2": 4.21, "Qwen4B": 2.74, "Qwen9B": 5.68}
-NAMES = {"E4B-4.2GB": "E4B 軽い版", "12B-QAT4": "12B 4bit QAT", "12B-IQ4": "12B 4bit IQ4", "12B-Q3KM": "12B 3bit Q3KM", "12B-IQ3": "12B 3bit IQ3",
+NAMES = {"iPhone-E4B": "iPhone上のE4B", "Qwen4B": "Qwen4B", "Qwen9B": "Qwen9B", "E4B-4.2GB": "E4B 軽い版", "12B-QAT4": "12B 4bit QAT", "12B-IQ4": "12B 4bit IQ4", "12B-Q3KM": "12B 3bit Q3KM", "12B-IQ3": "12B 3bit IQ3",
          "12B-IQ2": "12B 2bit", "E2B": "E2B（今）", "E4B": "E4B 公式"}
 
 def moved(now, start):

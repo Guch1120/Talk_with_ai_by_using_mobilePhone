@@ -130,7 +130,7 @@ $('aScores').innerHTML=kinds.map(k=>`<h3>${esc(NAME[k]||k)}</h3>`+A.models.map(m
 const move=d=>{n=Math.max(0,Math.min(play()?.steps.length||0,n+d));paint()};
 $('aTask').onchange=$('aModel').onchange=open_;$('aPrev').onclick=()=>{halt();move(-1)};$('aNext').onclick=()=>{halt();move(1)};
 $('aPlay').onclick=()=>{if(clock){halt();paint();return}const L=play()?.steps.length||0;if(!L)return;if(n===L)n=0;clock=setInterval(()=>{move(1);if(n>=(play()?.steps.length||0)){halt();paint()}},1100);move(1)};
-const env=e=>{stop();halt();const a=e==='arena';$('envHome').hidden=a;$('envArena').hidden=!a;document.querySelectorAll('[data-env]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.env===e));try{history.replaceState(null,'',a?'#robocup':'#home')}catch{}a?open_():draw()};
-document.querySelectorAll('[data-env]').forEach(b=>b.onclick=()=>env(b.dataset.env));if(A.models.length&&location.hash==='#robocup')setTimeout(()=>env('arena'));}
+const env=e=>{stop();halt();const a=e==='arena';$('envHome').hidden=a;$('envArena').hidden=!a;document.querySelectorAll('[data-env]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.env===e));try{history.replaceState(null,'',a?'#robocup':'#house')}catch{}a?open_():draw()};
+document.querySelectorAll('[data-env]').forEach(b=>b.onclick=()=>env(b.dataset.env));$('aModel').value=Math.max(0,A.models.findIndex(m=>m.name.startsWith('iPhone')));if(A.models.length&&location.hash==='#robocup')setTimeout(()=>env('arena'));}
 load();step=Math.min(3,(pick()?.steps.length||1)-1);draw();
 }</script></body></html>
