@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><title>おうちロボット計画シミュレーター</title>
+<meta name="claude:search" content="A replay viewer for household robot plans written by language models. Pick a request, compare every model side by side, and watch a small robot walk through a four-room home, carry things and talk to people until the plan succeeds or breaks. A flat, illustrated floor plan with a step list and a bar chart of model scores; a robot planning benchmark and simulator.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@500;700;900&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffd23f,#2a2140);--ink:light-dark(#2b1d3a,#fff4dc);--card:light-dark(#fffaf0,#3a2f55);--line:light-dark(#2b1d3a,#fff4dc);--hot:light-dark(#d92f4b,#ff7d8f);--ok:light-dark(#0a7a6c,#5fe0c8);--living:light-dark(#ffb38a,#7a4a4a);--kitchen:light-dark(#a8e0dc,#2f6468);--entry:light-dark(#d9c3f0,#5a4682);--bed:light-dark(#a9c7f5,#38558a);--soft:light-dark(#2b1d3a22,#fff4dc2b)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:500 16px/1.6 "Zen Maru Gothic","Hiragino Maru Gothic ProN",sans-serif;overflow-x:clip}
+main{max-width:1240px;margin:auto;padding:24px max(16px,3vw) 56px}
+h1{font-size:clamp(28px,5vw,44px);line-height:1.1;font-weight:900;margin:0 0 6px}h2{font-size:24px;font-weight:900;margin:40px 0 8px}p{margin:0 0 14px;max-width:44em}
+.pick{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px;margin:14px 0}label{font-size:14px;font-weight:700}
+select,button{font:inherit;font-weight:700;line-height:1.2;color:var(--ink);background:var(--card);border:2px solid var(--line);border-radius:12px;min-height:44px;padding:8px 12px;width:100%}
+button{width:auto;cursor:pointer}button.main{background:var(--hot);color:light-dark(#fff,#2b1d3a);min-width:108px}:focus-visible{outline:4px solid var(--hot);outline-offset:2px}
+.stage{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:16px;align-items:start}
+svg{display:block;width:100%;height:auto;border-radius:20px;border:3px solid var(--line);background:var(--card)}
+.mv{transition:transform .65s ease-in-out}text{font:700 15px "Zen Maru Gothic",sans-serif;fill:var(--ink)}.room{font-size:18px;font-weight:900}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+.say{background:var(--card);border:3px solid var(--line);border-radius:16px;padding:10px 14px;font-weight:700;margin:0 0 12px}
+ol{list-style:none;margin:0;padding:0}li{padding:5px 10px;border-radius:10px}li.now{background:var(--ink);color:var(--bg);font-weight:700}li.bad{color:var(--hot);font-weight:700}li.now.bad{background:var(--hot);color:light-dark(#fff,#2b1d3a)}li.add{opacity:.75}li.off{opacity:.7;text-decoration:line-through}
+.verdict{font-size:20px;font-weight:900;margin:12px 0 4px}.yes{color:var(--ok)}.no{color:var(--hot)}
+.row{display:grid;grid-template-columns:9.5em minmax(0,1fr) 4em;gap:10px;align-items:center;margin:8px 0;font-weight:700}.track{height:26px;border-radius:8px;background:var(--soft);position:relative;overflow:hidden}.track i{position:absolute;inset:0 auto 0 0;background:var(--ink)}.track i.fill{background:var(--hot)}
+.grid{display:grid;gap:3px;margin-top:8px}.grid button{min-height:44px;padding:4px 8px;text-align:left;border-width:0;border-radius:8px;background:none;font-weight:500;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;width:100%}.grid button:hover,.grid button[aria-pressed=true]{background:var(--card)}
+.dots{display:flex;gap:4px}.dots b{width:16px;height:16px;border-radius:50%;border:2px solid var(--line)}.dots b.y{background:var(--ok)}.dots b.f{background:linear-gradient(90deg,var(--ok) 50%,transparent 50%)}
+small{font-size:14px}li.re{background:var(--soft);font-weight:700;font-size:14px;margin:6px 0}
+.cmp{display:grid;gap:8px}.cmp button{display:grid;grid-template-columns:8.5em 72px minmax(0,1fr);gap:6px 12px;align-items:center;text-align:left;width:100%;border-color:transparent}.cmp button[aria-pressed=true]{border-color:var(--line)}.cmp strong{font-size:16px}
+.chips{display:flex;flex-wrap:wrap;gap:4px}.chips span{font-size:13px;line-height:1.3;padding:3px 8px;border-radius:7px;background:var(--soft)}.chips .e{background:var(--hot);color:light-dark(#fff,#2b1d3a)}.chips .y{background:var(--ok);color:light-dark(#fff,#2b1d3a)}.chips .r{background:var(--ink);color:var(--bg)}.row small{grid-column:2/-1;margin-top:-6px;font-weight:500}
+@media(max-width:760px){.stage,.pick{grid-template-columns:minmax(0,1fr)}.row{grid-template-columns:7.5em minmax(0,1fr) 3.6em}.cmp button{grid-template-columns:minmax(0,1fr) auto}.cmp .chips{grid-column:1/-1}}
+@media(prefers-reduced-motion:reduce){.mv{transition:none}}
+</style></head><body><main>
+<h1>おうちロボット計画シミュレーター</h1>
+<p>AIが立てた行動計画を、小さな家の中で実際に動かします。言葉の上手さではなく、頼みごとが果たされたかで合否を決めます。</p>
+<div class="pick"><div><label for="case">頼みごと</label><select id="case"></select></div><div><label for="model">AIモデル</label><select id="model"></select></div><div><label for="mode">計画の作り方と動かし方</label><select id="mode"><option value="00">すぐ計画・そのまま実行</option><option value="01">すぐ計画・抜けた移動を補う</option><option value="10">考えてから計画・そのまま実行</option><option value="11">考えてから計画・抜けた移動を補う</option><option value="2">考えてから計画・失敗したら立て直す</option><option value="3">配置を教えない・物は普通の場所</option><option value="4">配置を教えない・物は意外な場所</option></select></div></div>
+<div class="stage"><div>
+<svg id="home" viewBox="0 0 800 560" role="img" aria-label="四つの部屋がある家の見取り図"></svg>
+<div class="bar"><button class="main" id="play">再生</button><button id="prev">1つ戻る</button><button id="next">1つ進む</button><span id="count"></span></div></div>
+<div><div class="say" id="req"></div><ol id="steps"></ol><div class="verdict" id="verdict"></div><small id="why"></small></div></div>
+<h2>この頼みごとを全モデルで比べる</h2><p>各モデルの1回目の挑戦を、行動の順に並べています。丸は3回分の結果です。押すとそのモデルの動きを上で再生します。</p><div class="cmp" id="cmp"></div>
+<h2 id="scoreTitle">モデルごとの成功率</h2><p id="legend"></p><div id="scores"></div>
+<h2>このモデルの全問題</h2><p id="dotLegend"></p><div class="grid" id="all"></div>
+</main>
+<script>{
+const D=/*DATA*/null, $=i=>document.getElementById(i), esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt()+';');
+const ROOM={'リビング':[20,20,430,260,'--living'],'キッチン':[450,20,330,260,'--kitchen'],'玄関':[20,280,270,260,'--entry'],'寝室':[290,280,490,260,'--bed']};
+const ACT={move:t=>`${t}へ移動`,open:t=>`${t}を開ける`,close:t=>`${t}を閉める`,pick:t=>`${t}を取る`,put:t=>`${t}に置く`,give:t=>`${t}に渡す`,say:(t,x)=>`${t}に話す「${x}」`,ask:(t,x)=>`質問する「${x}」`};
+const V={
+'コップ':'<path d="M-11-14h22l-3 28h-16z" fill="#fff" stroke="#2b1d3a" stroke-width="3"/><path d="M-9-2h18l-1.6 14h-14.6z" fill="#7cc6f2"/>',
+'水のペットボトル':'<path d="M-5-20h10v6l5 6v26h-20v-26l5-6z" fill="#cdeaff" stroke="#2b1d3a" stroke-width="3"/><path d="M-10-1h20v11h-20z" fill="#2c7be5"/>',
+'新聞':'<path d="M-18-12h36v26h-36z" fill="#fff" stroke="#2b1d3a" stroke-width="3"/><path d="M-13-6h26M-13 1h12M-13 7h12M4 1h9v8h-9z" stroke="#2b1d3a" stroke-width="2.5" fill="#bbb"/>',
+'薬':'<path d="M-10-10h20v24h-20z" fill="#ff9c4a" stroke="#2b1d3a" stroke-width="3"/><path d="M-12-17h24v8h-24z" fill="#fff" stroke="#2b1d3a" stroke-width="3"/><path d="M0-4v11M-5 1.500h10" stroke="#fff" stroke-width="4"/>',
+'リモコン':'<rect x="-8" y="-20" width="16" height="40" rx="5" fill="#2b1d3a" stroke="#fff" stroke-width="1.500"/><circle cy="-12" r="3.500" fill="#ff5468"/><path d="M-3-3h.1M3-3h.1M-3 4h.1M3 4h.1M-3 11h.1M3 11h.1" stroke="#fff" stroke-width="4" stroke-linecap="round"/>',
+'赤いタオル':'<path d="M-18-10h36v22h-36z" fill="#e63a4e" stroke="#2b1d3a" stroke-width="3"/><path d="M-18 4h36" stroke="#fff" stroke-width="3"/>',
+'青いタオル':'<path d="M-18-10h36v22h-36z" fill="#2c7be5" stroke="#2b1d3a" stroke-width="3"/><path d="M-18 4h36" stroke="#fff" stroke-width="3"/>',
+'りんご':'<path d="M0-8c-16-9-20 22-3 23h6c17-1 13-32-3-23z" fill="#e63a4e" stroke="#2b1d3a" stroke-width="3"/><path d="M0-8q0-8 7-11" stroke="#2b1d3a" stroke-width="3" fill="none"/>',
+'段ボール箱':'<path d="M-30-22h60v46h-60z" fill="#c98b4e" stroke="#2b1d3a" stroke-width="3"/><path d="M-30-8h60M-6-22v14h12v-14" stroke="#2b1d3a" stroke-width="3" fill="#ecd0a4"/>'};
+const HOME={'コップ':[560,235],'青いタオル':[625,238],'りんご':[690,236],'水のペットボトル':[492,90],'新聞':[70,490],'段ボール箱':[225,480],'薬':[560,500],'リモコン':[625,500],'赤いタオル':[700,505]};
+const SPOT={'リビング':[170,165],'キッチン':[600,150],'玄関':[165,395],'寝室':[440,420]}, P={'ユーザー':[330,150,'#0a7a6c','あなた'],'お母さん':[710,130,'#d92f4b','お母さん'],'ケン':[600,390,'#ff9c1a','ケン']};
+const person=(n,[x,y,c,l])=>`<g class="mv" data-p="${n}"><path d="M-24 40q0-42 24-42t24 42z" fill="${c}" stroke="#2b1d3a" stroke-width="3"/><circle cy="-16" r="18" fill="#ffe0c2" stroke="#2b1d3a" stroke-width="3"/><path d="M-18-18q3-20 18-18t18 18q-10-9-18-9t-18 9z" fill="#2b1d3a"/><path d="M-6-14h.1M6-14h.1" stroke="#2b1d3a" stroke-width="4" stroke-linecap="round"/><path d="M-5-6q5 4 10 0" stroke="#2b1d3a" stroke-width="2.500" fill="none"/><text y="60" text-anchor="middle">${l}</text></g>`;
+$('home').innerHTML=Object.entries(ROOM).map(([n,[x,y,w,h,c]])=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="var(${c})" stroke="var(--line)" stroke-width="5"/><text class="room" x="${x+16}" y="${y+32}">${n}</text>`).join('')
++'<path d="M300 215h110v34h-110z" fill="#d92f4b" stroke="#2b1d3a" stroke-width="3" opacity=".85"/><path d="M52 208h90v42h-90z" fill="#8a5a3a" stroke="#2b1d3a" stroke-width="3"/><path d="M530 252h235v22h-235z" fill="#f4e6d2" stroke="#2b1d3a" stroke-width="3"/><path d="M315 340h80v150h-80z" fill="#fff" stroke="#2b1d3a" stroke-width="3"/><path d="M315 385h80v105h-80z" fill="#2c7be5" stroke="#2b1d3a" stroke-width="3"/><path d="M515 522h230v14h-230z" fill="#8a5a3a" stroke="#2b1d3a" stroke-width="3"/>'
++'<g><rect x="466" y="60" width="56" height="112" rx="6" fill="#fff" stroke="#2b1d3a" stroke-width="3"/><text x="494" y="192" text-anchor="middle">冷蔵庫</text></g>'
++Object.entries(P).map(e=>person(...e)).join('')
++Object.keys(HOME).map(n=>`<g class="mv" data-o="${n}"><title>${n}</title>${V[n]}</g>`).join('')
++Object.entries(ROOM).map(([n,[x,y,w,h]])=>`<g class="fog" data-r="${n}"><rect x="${x+3}" y="${y+3}" width="${w-6}" height="${h-6}" fill="#2b1d3a" opacity=".62"/><text x="${x+w/2}" y="${y+h/2}" text-anchor="middle" style="fill:#fff">まだ見ていない</text></g>`).join('')+'<rect id="door" x="466" y="60" width="56" height="112" rx="6" fill="#e9f3f7" stroke="#2b1d3a" stroke-width="3"/><g class="mv" id="bot"><ellipse cy="44" rx="34" ry="8" fill="#0003"/><path d="M-26 6h52v34h-52z" fill="#fff" stroke="#2b1d3a" stroke-width="4"/><path d="M-32-32h64v36h-64z" fill="#2b1d3a" stroke="#fff" stroke-width="3"/><path d="M-13-14h.1M13-14h.1" stroke="#ffd23f" stroke-width="11" stroke-linecap="round"/><path d="M0-32v-14" stroke="#2b1d3a" stroke-width="4"/><circle cy="-49" r="6" fill="#d92f4b" stroke="#2b1d3a" stroke-width="3"/><circle cx="-14" cy="42" r="8" fill="#2b1d3a"/><circle cx="14" cy="42" r="8" fill="#2b1d3a"/></g><g id="bubble"></g>';
+let step=0,timer=null;const kind=()=>+$('mode').value[0],fill=()=>+($('mode').value[1]||0),caseNo=()=>+$('case').value;
+const planOf=m=>{const c=m.plans[caseNo()]?.[kind()];return c&&(kind()>1?c:c[fill()])},pick=()=>planOf(D.models[$('model').value]);
+const label=a=>(ACT[a.k]||(()=>a.k))(a.t,a.x),SHORT={move:t=>'→'+t,open:()=>'開ける',close:()=>'閉める',pick:t=>t+'を取る',put:()=>'置く',give:t=>t+'に渡す',say:(t,x)=>t+'に「'+(x.length>16?x.slice(0,15)+'…':x)+'」',ask:(t,x)=>'質問「'+(x.length>16?x.slice(0,15)+'…':x)+'」'};
+const dots=l=>`<span class="dots">${(l||[]).map(v=>`<b class="${['','f','y'][v]}"></b>`).join('')}</span>`;
+function draw(){const t=pick();$('home').style.visibility=t?'':'hidden';if(!t){$('bubble').innerHTML='';$('count').textContent=$('verdict').textContent=$('why').textContent='';return}const been=new Set(t.steps.slice(0,step+1).map(v=>v.s.r));document.querySelectorAll('.fog').forEach(g=>g.style.display=kind()>2&&!been.has(g.dataset.r)?'':'none');const s=t.steps[step].s,[bx,by]=SPOT[s.r],obj={...D.start,...s.o},ppl={...D.people,...s.p};
+ $('bot').style.transform=`translate(${bx}px,${by}px)`;$('door').style.display=s.f?'none':'';
+ const pos={},used={};document.querySelectorAll('[data-p]').forEach(g=>{const n=g.dataset.p,at=ppl[n];let q=P[n];if(at!==D.people[n]){const [x,y,w]=ROOM[at];q=[x+w-60,y+ (at==='玄関'?95:110)]}pos[n]=q;g.style.transform=`translate(${q[0]}px,${q[1]}px)`});
+ document.querySelectorAll('[data-o]').forEach(g=>{const n=g.dataset.o,at=obj[n];g.style.display=at==='不明'?'none':'';let x=0,y=0;if(at==='手'){x=bx+44;y=by+8}else if(pos[at]){const k=used[at]=(used[at]??-1)+1;x=pos[at][0]+38+k*30;y=pos[at][1]+22}else if(at===D.start[n])[x,y]=HOME[n];else if(ROOM[at]){const k=used[at]=(used[at]??-1)+1,[rx,ry,,h]=ROOM[at];x=rx+60+k*52;y=ry+h-28}g.style.transform=`translate(${x}px,${y}px)`});
+ const a=step?t.steps[step].a:null,talk=a&&(a.k==='say'||a.k==='ask')&&!t.steps[step].e;const words=talk?a.x.length>34?a.x.slice(0,33)+'…':a.x:'',L=words.match(/.{1,12}/gu)||[];
+ $('bubble').innerHTML=talk?`<g transform="translate(${Math.min(bx+130,660)} ${by-66})"><rect x="-108" y="-28" width="216" height="${L.length*20+18}" rx="14" fill="#fff" stroke="#2b1d3a" stroke-width="3"/>${L.map((w,i)=>`<text y="${i*20-6}" text-anchor="middle" style="fill:#2b1d3a">${esc(w)}</text>`).join('')}</g>`:'';
+ document.querySelectorAll('#steps [data-n]').forEach(li=>li.classList.toggle('now',+li.dataset.n===step));$('count').textContent=`${step} / ${t.steps.length-1} 手`;
+ const end=step===t.steps.length-1;$('verdict').innerHTML=end?(t.ok?`<span class="yes">成功。頼みごとが果たされた${t.redo?`（${kind()>2?'追加の計画':'作り直し'}${t.redo}回）`:''}</span>`:`<span class="no">失敗。${esc(t.e||'最後まで動いたが、頼みごとは果たされなかった')}</span>`):'';
+ const w=t.whys?.[t.steps[Math.max(step,1)]?.q??0];$('why').textContent=w?'AIの考え: '+w:'';
+ $('play').textContent=timer?'止める':end&&step?'もう一度':'再生'}
+function stop(){clearInterval(timer);timer=null}
+function load(){stop();step=0;const c=D.cases[caseNo()];if(c.s&&kind()!==2)$('mode').value='2';const k=kind(),t=pick();
+ $('req').innerHTML=c.h.map(([u,a])=>`<div>あなた: ${esc(u)}</div><div>ロボット: ${esc(a)}</div>`).join('')+`あなた: ${esc(c.u)}`+(c.s?`<div><small>想定外の出来事: ${esc(c.k)}（ロボットは知らない）</small></div>`:'');
+ let q=0;$('steps').innerHTML=t?t.steps.slice(1).map((s,i)=>{let h='';if((s.q||0)!==q){q=s.q;h=`<li class="re">${k>2?'見えた物をもとに次を考える':'計画を作り直す'}（${q}回目）</li>`}return h+`<li data-n="${i+1}" class="${s.e?'bad':''} ${s.a.add?'add':''}">${esc(label(s.a))}${s.a.add?'（補った手順）':''}${s.e?` ← ${esc(typeof s.e==='string'?s.e:'できない')}`:''}</li>`}).join('')+(t.left||[]).map(a=>`<li class="off">${esc(label(a))}</li>`).join('')||'<li>何もしない</li>':'<li>このモデルの結果はまだありません</li>';
+ const rate=m=>m.marks[k].flat(),score=m=>{const f=rate(m);return f.length?f.filter(v=>v>0).length/f.length:-1},order=D.models.map((m,i)=>[m,i]).filter(([m])=>rate(m).length).sort((a,b)=>score(b[0])-score(a[0]));
+ $('cmp').innerHTML=order.map(([m,i])=>{const t=planOf(m);let q=0;const chips=t?t.steps.slice(1).map(s=>{let h='';if((s.q||0)!==q){q=s.q;h=`<span class="r">${k>2?'考える':'作り直し'}</span>`}return h+`<span class="${s.e?'e':''}">${esc((SHORT[s.a.k]||(()=>s.a.k))(s.a.t,s.a.x))}${s.e?' ×':''}</span>`}).join('')+(t.ok?'<span class="y">成功</span>':t.steps.at(-1).e?'<span class="e">失敗</span>':'<span class="e">頼みは果たされず</span>'):'';return`<button data-m="${i}" aria-pressed="${i==$('model').value}"><strong>${esc(m.name)}</strong>${dots(m.marks[k][caseNo()])}<span class="chips">${chips}</span></button>`}).join('');
+ $('scores').innerHTML=order.map(([m])=>{const f=rate(m),n=f.length,a=f.filter(v=>v===2).length,b=f.filter(v=>v>0).length,z=m.speed?.[k?'think':'direct'];return`<div class="row"><span>${esc(m.name)}</span><div class="track"><i class="fill" style="width:${b/n*100}%"></i><i style="width:${a/n*100}%"></i></div><span>${Math.round(b/n*100)}%</span><small>${m.gb} GB${m.walk?.[k]?`、成功時は平均${m.walk[k][0]}手、計画${m.walk[k][1]}回`:z&&k<3?`、計画1回 ${(z.ms/1000).toFixed(1)}秒（PCのGPU、平均${z.tokens}トークン）`:''}</small></div>`}).join('');
+ $('scoreTitle').textContent='モデルごとの成功率（'+['すぐ計画','考えてから計画','失敗したら立て直す','配置を教えない・普通の場所','配置を教えない・意外な場所'][k]+'）';
+ $('legend').textContent=k>2?'物や人の場所を教えず、部屋に入って見えた物を手がかりに頼みごとを果たした割合です。計画を実行するたびに、見えた物を伝えて続きを考えさせます。'+(k===4?'家の中は、新聞が寝室にあるなど、常識では当てられない置き方です。':''):k===2?'濃い棒は最初の計画だけで成功した割合、赤い部分は「失敗の報告を受けて計画を作り直し、成功した」分です。いつもの23問に、想定外の出来事が起きる9問を加えています。':'濃い棒は計画をそのまま動かして成功した割合、赤い部分は「抜けた移動や冷蔵庫の開け閉めをプログラムが補えば成功した」分です。';
+ $('dotLegend').textContent=`丸1つが1回の挑戦です。塗りつぶしは成功、${k>2?'':`半分は${k===2?'立て直して成功':'移動を補えば成功'}、`}白は失敗。押すとその頼みごとを再生します。`;
+ const M=D.models[$('model').value];$('all').innerHTML=D.cases.map((c,i)=>M.marks[k][i]?.length?`<button data-i="${i}" aria-pressed="${i===caseNo()}"><span>${c.s?esc(c.k)+': ':''}${esc(c.u)}</span>${dots(M.marks[k][i])}</button>`:'').join('');draw()}
+const go=d=>{const t=pick();if(t){step=Math.max(0,Math.min(t.steps.length-1,step+d));draw()}},top_=()=>$('home').scrollIntoView({block:'center'});
+$('case').innerHTML=D.cases.map((c,i)=>`<option value="${i}">${c.s?'想定外（'+esc(c.k)+'）':esc(c.k)}: ${esc(c.u)}</option>`).join('');$('model').innerHTML=D.models.map((m,i)=>`<option value="${i}">${esc(m.name)}</option>`).join('');
+$('case').value=D.first;$('mode').value='10';$('case').onchange=load;$('model').onchange=load;$('mode').onchange=()=>{if(D.cases[caseNo()].s&&kind()!==2)$('case').value=D.first;load()};
+$('prev').onclick=()=>{stop();go(-1)};$('next').onclick=()=>{stop();go(1)};
+$('play').onclick=()=>{if(timer){stop();draw();return}const t=pick();if(!t)return;if(step===t.steps.length-1)step=0;timer=setInterval(()=>{go(1);if(step>=pick().steps.length-1){stop();draw()}},1100);go(1)};
+$('all').addEventListener('click',e=>{const b=e.target.closest('button');if(b){$('case').value=b.dataset.i;load();top_()}});
+$('cmp').addEventListener('click',e=>{const b=e.target.closest('button');if(b){$('model').value=b.dataset.m;load();top_()}});
+load();step=Math.min(3,(pick()?.steps.length||1)-1);draw();
+}</script></body></html>

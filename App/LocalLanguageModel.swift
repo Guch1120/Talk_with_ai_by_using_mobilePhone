@@ -427,6 +427,12 @@ actor LocalLanguageModel {
         session != nil
     }
 
+    /// For work next to the conversation. Hold it only while working: it keeps the model in memory.
+    func taskContext() throws -> LLMTaskContext {
+        guard let session else { throw ConversationError.message("LLMモデルが未ロードです") }
+        return session.tasks
+    }
+
     /// Runs a lightweight auxiliary JSON/summarization task (e.g. Local Dreaming) without
     /// web search, thinking mode, or disturbing the main conversation KV cache.
     func generateAuxiliaryText(prompt: String, system: String, maxTokens: Int = 768) throws -> String {
@@ -859,6 +865,7 @@ private final class GGUFSession: @unchecked Sendable {
 
     private let handle: LlamaModelHandle
     let judge: LLMJudge
+    let tasks: LLMTaskContext
     private var model: OpaquePointer { handle.model }
     private let context: OpaquePointer
     private let vocabulary: OpaquePointer
@@ -1025,12 +1032,14 @@ private final class GGUFSession: @unchecked Sendable {
         self.toolDialect = ToolCallDialect.detect(chatTemplate: detectedTemplate, architecture: detectedArchitecture)
         let isGemma4 = detectedArchitecture == "gemma4"
         self.usesGemma4Template = isGemma4
-        self.judge = LLMJudge(handle: handle) { system, user in
+        let format: @Sendable (String, String) -> String = { system, user in
             Self.formatPrompt(
                 system: system, user: user, history: [], thinkingEnabled: false,
                 chatTemplate: detectedTemplate, usesGemma4Template: isGemma4
             )
         }
+        self.judge = LLMJudge(handle: handle, format: format)
+        self.tasks = LLMTaskContext(handle: handle, format: format)
     }
 
     deinit {

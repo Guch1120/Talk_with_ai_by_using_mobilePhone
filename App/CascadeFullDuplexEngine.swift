@@ -203,6 +203,8 @@ final class CascadeFullDuplexAudioEngine {
     var onPartialTranscript: ((String) -> Void)?
     /// How surely this interjection is only a reaction to what the AI says (log-odds). nil: no judgement available.
     var judgeReaction: ((String) async -> Float?)?
+    /// A second transcription of the same audio, nil while its model is not ready.
+    var transcribeAgain: ((Data) async -> String?)?
     /// Words the user is likely to say next. They steer the recognizer between homophones and towards names.
     var recognitionHints: (() -> [String])?
     /// Final transcripts with the recognizer's other candidates, for judging what a better choice could gain.
@@ -1071,6 +1073,15 @@ final class CascadeFullDuplexAudioEngine {
                     try? await Task.sleep(for: .milliseconds(50))
                 }
                 guard !Task.isCancelled, self.isRunning, self.isSoftPauseVerifying, !self.isEvaluatingSoftPause else { return }
+                // A noise or a breath must not end the AI's reply: both recognizers have to agree that nobody spoke.
+                if self.latestPartialText.isEmpty,
+                   let second = await self.transcribeAgain?(self.tapProcessor.utterancePCMSnapshot), second.isEmpty {
+                    guard !Task.isCancelled, self.isRunning, self.isSoftPauseVerifying, !self.isEvaluatingSoftPause,
+                          self.latestPartialText.isEmpty else { return }
+                    self.resumeFromSoftPause(reason: "no_words")
+                    return
+                }
+                guard !Task.isCancelled, self.isRunning, self.isSoftPauseVerifying, !self.isEvaluatingSoftPause else { return }
                 // Sustained speech without finishing: commit as a real user barge-in.
                 self.softPauseTranscript = self.latestPartialText
                 self.commitSoftPauseAsRealBargeIn()
@@ -1182,10 +1193,18 @@ final class CascadeFullDuplexAudioEngine {
             // on the first partial hypothesis.
             recognitionRequest?.endAudio()
             let text = await waitForFinalRecognition(timeoutMs: 420)
-            let finalText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            var finalText = text.trimmingCharacters(in: .whitespacesAndNewlines)
             latestPartialText = ""
             cancelRecognitionSession()
 
+            if isSoftPauseVerifying, finalText.isEmpty, let second = await transcribeAgain?(capturedPCM16k) {
+                guard isRunning else { return }
+                if second.isEmpty, isSoftPauseVerifying {
+                    resumeFromSoftPause(reason: "no_words")
+                    return
+                }
+                finalText = second
+            }
             if isSoftPauseVerifying {
                 softPauseTranscript = finalText
                 let diag = tapProcessor.debugDiagnosticsSnapshot
@@ -1802,6 +1821,13 @@ private final class FullDuplexTapProcessor: @unchecked Sendable {
         lock.lock()
         smartTurnAvailable = available
         lock.unlock()
+    }
+
+    /// What the user has said so far in the current utterance.
+    var utterancePCMSnapshot: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return utterancePCM16k
     }
 
     /// Called when Smart Turn v3.2 predicts turn completion during a pause; commits immediately if user hasn't resumed.

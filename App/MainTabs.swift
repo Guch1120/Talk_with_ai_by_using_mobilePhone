@@ -44,6 +44,11 @@ struct MainTabs: View {
             .tabItem { Label("モデル", systemImage: "cpu") }
 
             NavigationStack {
+                RobotView(probe: probe)
+            }
+            .tabItem { Label("ロボット", systemImage: "house") }
+
+            NavigationStack {
                 ConnectionTab(probe: probe, speechModels: speechModels)
             }
             .tabItem { Label("接続", systemImage: "cable.connector") }

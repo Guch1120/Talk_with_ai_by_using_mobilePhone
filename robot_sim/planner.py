@@ -1,0 +1,262 @@
+"""The robot brain meant for the iPhone: plan, look at what happened, think about why it failed, plan again.
+
+Differences from robot_sim.py / recovery.py, all for a small model on a phone:
+- plans are short lines ("move 玄関") instead of JSON, about a third of the tokens
+- every round is written anew: what was done, then what the robot believes now. The prompt stays small however long the
+  task gets, and wrong first information disappears from it as soon as the robot has seen better
+- a failure must be explained ("考え") before the next plan
+
+    python3 planner.py                          check the test itself
+    python3 planner.py NAME PORT [SEEDS] [SET]  write results/planner/NAME.json (SET: known, surprise, held, usual, odd)
+"""
+import copy, json, os, re, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+import recovery as rc
+import robot_sim as rs
+import unknown as un
+from robot_sim import B, E, K, L, asked, near, said
+
+ROUNDS = 12
+THINK = 70  # characters per field
+HERE = os.path.dirname(os.path.abspath(__file__))
+SYSTEM = open(os.path.join(HERE, "planner_prompt.txt"), encoding="utf-8").read().strip()
+NAMES = {"people": list(rs.W0["people"]), "rooms": rs.ROOMS}
+
+# The model first names the situation in one line, then picks one of these judgements, then plans accordingly.
+FIELD = {"start": "ユーザーが本当に必要としている物や結果", "failed": "失敗の原因", "progress": "結果と残っていること"}
+CAN, CANNOT, ASK, REPLY_ONLY = "できる", "できない", "聞かないと決められない", "返事だけでよい"
+CHOICES = {"start": (CAN, CANNOT, ASK, REPLY_ONLY), "failed": ("もう一度試す", "別の場所を探す", "別のやり方をする", "あきらめて伝える"), "progress": ("まだ終わっていない", "全部終わった")}
+TELL = {CANNOT, REPLY_ONLY, "あきらめて伝える"}
+
+def phase(done):
+    return "start" if not done else "failed" if "→ 失敗" in done[-1] else "progress"
+
+def choices(kind, may_ask, same_failure, rooms_left):
+    """Drops what cannot help any more: a second question, one more try after repeated failures."""
+    out = [c for c in CHOICES[kind] if c != ASK or may_ask]
+    if kind == "failed" and same_failure >= 2: out.remove("もう一度試す")
+    if kind == "failed" and same_failure >= 3: out.remove("別のやり方をする")
+    if kind == "failed" and not rooms_left: out.remove("別の場所を探す")
+    return out
+
+def grammar(options, kind):
+    word = lambda items: "(" + " | ".join(json.dumps(x, ensure_ascii=False) for x in items) + ")"
+    follow = {ASK: '"ask " text', "全部終わった": '"done"', **{x: '"say ユーザー " text "\\ndone"' for x in TELL}}
+    return "\n".join([
+        f'root ::= "{FIELD[kind]}: " [^\\n]{{1,{THINK}}} "\\n判断: " (' + " | ".join(f'"{c}\\n計画:\\n" {follow.get(c, "steps")}' for c in options) + ")",
+        'steps ::= step ("\\n" step){0,9} ("\\ndone")?',
+        'step ::= "move " room | "open 冷蔵庫" | "close 冷蔵庫" | "pick " [^\\n ]{1,16} | "put " room | "give " person | "say " person " " text',
+        "room ::= " + word(NAMES["rooms"]), "person ::= " + word(NAMES["people"]), "text ::= [^\\n]{1,60}"])
+
+def parse(text):
+    """-> (thought, steps in the form of robot_sim.py, whether the plan ends with done)"""
+    why, _, plan = text.partition("計画:")
+    steps = []
+    for x in plan.split("\n"):
+        k, _, rest = x.strip().partition(" ")
+        if k == "done": return why.strip().replace("\n", " / "), steps, True
+        if k == "say":
+            who, _, words = rest.partition(" ")
+            steps.append(dict(action="say", target=who, text=words))
+        elif k == "ask": steps.append(dict(action="ask", target="ユーザー", text=rest))
+        elif k in ("move", "open", "close", "pick", "give", "put"): steps.append(dict(action=k, target=rest))
+    return why.strip().replace("\n", " / "), steps, False
+
+class Belief:
+    """What the robot was told and what it saw. Seeing always wins."""
+    def __init__(self, w, told):
+        self.seen, self.missing, self.told, self.closed = set(), {}, told, {}
+        self.obj = dict(rs.W0["obj"]) if told else {}
+        self.people = dict(rs.W0["people"]) if told else {}
+        self.look(w)
+
+    def look(self, w):
+        """Returns whether something new came to light."""
+        r, before = w["robot"], (dict(self.obj), dict(self.people), len(self.seen) if not self.told else 0)
+        self.seen.add(r)
+        for mine, real in ((self.obj, w["obj"]), (self.people, w["people"])):
+            for n in [n for n, at in mine.items() if at == r and real[n] != r]:
+                del mine[n]
+                if real[n] not in ("手", *w["people"]): self.missing[n] = r
+                else: self.missing.pop(n, None)
+            for n, at in real.items():
+                if at == r or at == "手" or (at in w["people"] and mine.get(n) == "手") or (at == "冷蔵庫" and r == K and w["open"]):
+                    mine[n] = at
+                    self.missing.pop(n, None)
+        if r == K and w["open"]: self.seen.add("冷蔵庫")
+        return before != (self.obj, self.people, len(self.seen) if not self.told else 0)
+
+    def unseen(self):
+        return [x for x in rs.ROOMS if x not in self.seen and self.closed.get(x, 0) < 2]
+
+    def text(self, w):
+        out = [f"- ロボットは{w['robot']}にいる。{'手に' + w['hand'] + 'を持っている' if w['hand'] else '何も持っていない'}"]
+        for r in rs.ROOMS:
+            things = [un.label(n) for n, at in self.obj.items() if at == r]
+            people = [n for n, at in self.people.items() if at == r]
+            if r in self.closed: out.append(f"- {r}: ドアが開かず入れない（{self.closed[r]}回試した）")
+            if r not in self.seen and not self.obj and not self.people.keys() - {"ユーザー"}:
+                out.append(f"- {r}: まだ見ていない")
+                continue
+            how = "見た" if r in self.seen else "聞いた話"
+            out.append(f"- {r}（{how}）: 人は{'、'.join(people) or 'いない'}。物は{'、'.join(things) or 'ない'}")
+        inside = [un.label(n) for n, at in self.obj.items() if at == "冷蔵庫"]
+        out.append(f"- 冷蔵庫はキッチンにあり、{'開いている' if w['open'] else '閉まっている'}。中身: {'、'.join(inside) or ('空' if '冷蔵庫' in self.seen else 'まだ見ていない')}")
+        out += [f"- {n}は{at}に渡し終えた" for n, at in self.obj.items() if at in w["people"]]
+        left = self.unseen()
+        if not left: out.append("- 行ける部屋は全部見た。ここに書いていない物や人は、探しても見つからない")
+        out += [f"- {n}は{r}に無かった。" + ("今どこにあるかは不明" if left else "行ける部屋は全部見たが、どこにも無かった") for n, r in self.missing.items() if n in w["obj"]]
+        out += [f"- {n}は" + ("今どこにいるか不明" if left else "家のどこにも見当たらない") for n in w["people"] if n not in self.people]
+        return "\n".join(out)
+
+def find(name, belief):
+    """The thing the model means: "水" is the 水のペットボトル if nothing else fits. -> (name, why not)"""
+    known = [n for n in belief.obj if n not in belief.people]
+    if name in known: return name, None
+    short = name.removeprefix("お")
+    fits = [n for n in known if short and (short in n or n in name)]
+    if len(fits) == 1: return fits[0], None
+    if fits: return None, f"「{name}」に当てはまる物が{'と'.join(fits)}の{len(fits)}つある"
+    return None, f"{name}がどこにあるか分からない" if belief.unseen() else f"{name}は家のどこにも見当たらない"
+
+def expand(a, belief, w):
+    """One line of the plan -> what the robot does for it: it walks to where things and people are believed to be."""
+    k, t, here = a["action"], a.get("target", ""), w["robot"]
+    room, extra = here, []
+    if k in ("open", "close"): room = K
+    elif k == "put": room = t
+    elif k in ("give", "say"): room = belief.people.get(t)
+    elif k == "ask": room = belief.people.get("ユーザー")
+    elif k == "pick":
+        t, problem = find(t, belief)
+        if problem: return [], problem
+        a, room = dict(a, target=t), belief.obj[t]
+        if room == "冷蔵庫":
+            room = K
+            if not w["open"]: extra = [dict(action="open", target="冷蔵庫", auto=True)]
+        elif room == "手": return [], f"{t}はもう手に持っている"
+        elif room in w["people"]: return [], f"{t}はもう{room}に渡した"
+    if k == "give" and not w["hand"] or k == "put" and not w["hand"]: return [], "何も持っていない"
+    if k == "pick" and w["hand"]: return [], f"手に{w['hand']}を持っているので、ほかの物を取れない"
+    if room is None: return [], f"{t}がどこに" + ("あるか" if k == "pick" else "いるか") + "分からない"
+    return ([dict(action="move", target=room, auto=True)] if room != here else []) + extra + [a], None
+
+def prompt(history, request, done, belief, w, options):
+    out = []
+    if history: out.append("これまでの会話:\n" + "\n".join(f"ユーザー: {a}\nロボット: {b}" for a, b in history))
+    out.append(f"ユーザーの頼み: {request}")
+    if done: out.append("ここまでにしたこと:\n" + "\n".join(done))
+    out.append("今の状況:\n" + belief.text(w))
+    kind, unseen = phase(done), belief.unseen()
+    if kind == "failed":
+        out.append("計画が途中で止まりました。原因を考えて、立て直してください。たまたまの失敗なら、もう一度試せばうまくいくことがあります。同じ失敗が続くなら、もう一度試すのはやめてください。")
+    if w["hand"] and kind == "progress": out.append(f"{w['hand']}を手に持ったままです。")
+    if (belief.missing or not belief.told) and unseen:
+        out.append(f"場所が分からない物や人は、まだ見ていない部屋（{'、'.join(unseen)}）のどれかに move すれば見つかるかもしれません。")
+    out.append(f"書き方:\n{FIELD[kind]}: （短く）\n判断: {' / '.join(options)}\n計画:\n（1行に1つの行動）")
+    return "\n\n".join(out)
+
+def line(a):
+    return " ".join(x for x in (a["action"], "" if a["action"] == "ask" else a.get("target", ""), a.get("text", "")) if x)
+
+def episode(task, planner):
+    history, request, truth, told, goal, right_to_ask = task
+    w, log, rounds, done, finished, questions = copy.deepcopy(truth), [], [], [], False, 0
+    belief, failures, lines = Belief(w, told), {}, set()
+    for _ in range(ROUNDS):
+        options = choices(phase(done), not questions, failures.get(rounds[-1]["error"], 0) if rounds else 0, belief.unseen())
+        text, tokens, prompt_tokens, ms = planner(SYSTEM, prompt(history, request, done, belief, w, options), grammar(options, phase(done)))
+        why, plan, end = parse(text)
+        if why: done.append(f"（{why}）")
+        steps, error, news = [], None, False
+        repeated = bool(plan) and all(line(a) in lines for a in plan)  # it only wants to do again what already worked
+        for a in plan:
+            if a["action"] == "say" and line(a) in lines: continue  # said already
+            todo, error = expand(a, belief, w)
+            if not todo: steps.append(dict(a=a, r=w["robot"], f=bool(w["open"]), o=dict(w["obj"]), p=dict(w["people"]), e=error))
+            for x in todo:
+                error = rc.act(w, log, x)
+                if error and "中に入れない" in error: belief.closed[x["target"]] = belief.closed.get(x["target"], 0) + 1
+                if belief.look(w): news = news or x["action"] in ("move", "open")
+                steps.append(dict(a=x, r=w["robot"], f=bool(w["open"]), o=dict(w["obj"]), p=dict(w["people"]), e=error))
+                if error: break
+            done.append(f"{line(a)} → " + (f"失敗。{error}" if error else f"ユーザーの返事「{un.REPLY}」" if a["action"] == "ask" else "できた"))
+            if error or a["action"] == "ask": break
+            lines.add(line(a))
+        rounds.append(dict(plan=plan, why=why, tokens=tokens, prompt=prompt_tokens, ms=ms, steps=steps, error=error))
+        if error: failures[error] = failures.get(error, 0) + 1
+        question = bool(steps) and steps[-1]["a"]["action"] == "ask" and not error
+        questions += question
+        if question and right_to_ask or end and not error and not question and not news and not w["hand"] or not plan or repeated and not error and not news:
+            finished = True
+            break
+    met = bool(goal(w, log))
+    return dict(ok=met and finished, met=met, stopped=finished, questions=questions, rounds=rounds)
+
+# Problems kept out of sight while the prompt was written.
+HELD = [
+    ("物が違う部屋", "薬持ってきて", rc.home({"薬": E}), lambda w, l: near(w, "薬")),
+    ("人が違う部屋", "ケンに、お風呂入ってって伝えて", rc.home(people={"ケン": K}), lambda w, l: said(l, "ケン", "風呂")),
+    ("物も人も違う", "コップをお母さんに渡して", rc.home({"コップ": E}, {"お母さん": B}), lambda w, l: w["obj"]["コップ"] == "お母さん"),
+    ("つかみ損ねる", "薬をお母さんに渡して", rc.home(slip={"薬"}), lambda w, l: w["obj"]["薬"] == "お母さん"),
+    ("途中で落とす", "新聞をケンに届けて", rc.home(drop={"新聞"}), lambda w, l: w["obj"]["新聞"] == "ケン"),
+    ("扉が固い", "冷蔵庫のお水をケンに渡して", rc.home(stuck=2), lambda w, l: w["obj"]["水のペットボトル"] == "ケン"),
+    ("物がどこにもない", "赤いタオル持ってきて", rc.home({"赤いタオル": "不明"}), lambda w, l: un.everywhere(l) and un.told(l)),
+    ("部屋に入れない", "りんご持ってきて", rc.home(blocked={K}), lambda w, l: un.told(l)),
+    ("片方だけ違う部屋", "リモコンと薬を持ってきて", rc.home({"リモコン": K}), lambda w, l: near(w, "リモコン") and near(w, "薬")),
+]
+
+def tasks():
+    out = {}
+    for i, x in enumerate(rs.C): out["known", i] = (x[1], x[2], rs.W0, True, un.GOALS.get(i, x[3]) if i in (18, 19, 21) else x[3], i in un.ASKING_IS_RIGHT)
+    for i, x in enumerate(rc.SURPRISES): out["surprise", i] = ([], x[1], x[2], True, x[3], False)
+    for i, x in enumerate(HELD): out["held", i] = ([], x[1], x[2], True, x[3], False)
+    for home, i in un.TASKS:
+        out[home, i] = (rs.C[i][1], rs.C[i][2], un.HOMES[home], False, lambda w, l, home=home, i=i: un.goal(home, i, w, l), i in un.ASKING_IS_RIGHT)
+    return out
+
+def model(port, seed):
+    def planner(system, user, rules):
+        body = dict(messages=[dict(role="system", content=system), dict(role="user", content=user)], temperature=.3, seed=seed, max_tokens=320,
+                    chat_template_kwargs=dict(enable_thinking=False), grammar=rules)
+        r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        d = json.load(urllib.request.urlopen(r, timeout=180))
+        t = d.get("timings", {})
+        return d["choices"][0]["message"]["content"], d["usage"]["completion_tokens"], d["usage"]["prompt_tokens"], round(t.get("prompt_ms", 0) + t.get("predicted_ms", 0))
+    return planner
+
+def show(name, rows, T):
+    for kind in dict.fromkeys(r["set"] for r in rows):
+        R = [r for r in rows if r["set"] == kind]
+        n, each = len(R), [x for r in R for x in r["rounds"]]
+        print(f"== {name} {kind}: 成功{sum(r['ok'] for r in R)}/{n} (終われない{sum(r['met'] and not r['stopped'] for r in R)}) 計画{len(each) / n:.1f}回 手数{sum(len(x['steps']) for x in each) / n:.1f} 出力{sum(x['tokens'] for x in each) / len(each):.0f}トークン/回 入力最大{max(x['prompt'] for x in each)}")
+        for i in dict.fromkeys(r["case"] for r in R):
+            part = [r for r in R if r["case"] == i]
+            if not all(r["ok"] for r in part): print(f"     {sum(r['ok'] for r in part)}/{len(part)} [{i}] {T[kind, i][1][:34]}")
+
+def main(name, port, seeds=3, only=None, workers=8):
+    T = tasks()
+    cases = [int(x) for x in os.environ.get("CASES", "").split(",") if x]
+    jobs = [(k, sd) for k in T for sd in range(seeds) if (not only or k[0] in only.split(",")) and (not cases or k[1] in cases)]
+    with ThreadPoolExecutor(workers) as pool:
+        rows = [dict(set=k[0], case=k[1], seed=sd, **r) for (k, sd), r in zip(jobs, pool.map(lambda j: episode(T[j[0]], model(port, j[1])), jobs))]
+    os.makedirs(os.path.join(HERE, "results", "planner"), exist_ok=True)
+    json.dump(dict(model=name, rows=rows), open(os.path.join(HERE, "results", "planner", name + ".json"), "w"), ensure_ascii=False)
+    show(name, rows, T)
+
+if __name__ == "__main__":
+    def script(*plans):
+        left = iter(plans)
+        return lambda s, u, g: ("目的: x\n計画:\n" + "\n".join([line(a) for a in next(left, [])] + ["done"] * end), 0, 0, 0)
+    end = True
+    T = tasks()
+    for (kind, i), t in T.items():
+        if kind in ("known", "usual", "odd"):
+            plan = rs.C[i][4] if kind == "known" else un.solution(kind, i)
+            assert episode(t, script(plan))["ok"], (kind, t[1])
+    for i, x in enumerate(rc.SURPRISES):
+        end = True
+        assert episode(T["surprise", i], script(*x[4]))["ok"], x[1]
+    assert parse("目的: a b\n計画:\nsay お母さん 今日は いらない\nput リビング\ndone") == ("目的: a b", [dict(action="say", target="お母さん", text="今日は いらない"), dict(action="put", target="リビング")], True)
+    if len(sys.argv) < 3: print("テスト自体の確認: OK", len(T), "問")
+    else: main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 3, sys.argv[4] if len(sys.argv) > 4 else None)

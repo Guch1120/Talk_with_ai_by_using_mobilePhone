@@ -659,7 +659,7 @@ final class AudioProbe: ObservableObject {
         }
     }
 
-    func selectModel(_ model: InstalledLLM) async {
+    func selectModel(_ model: InstalledLLM, announce: Bool = true) async {
         guard !isPreparingModel else { return }
         isPreparingModel = true
         loadingOverlayTitle = "LLMをロード中"
@@ -704,10 +704,24 @@ final class AudioProbe: ObservableObject {
             let baseMessage = "\(model.name)（\(notes.joined(separator: "・"))）をロードしました"
             modelStatus = extraNotices.isEmpty ? baseMessage : "\(baseMessage)。\(extraNotices.joined(separator: "。"))"
             triggerPrefixWarmup()
-            Task { await speechModels.announceLoaded(.llm) }
+            if announce { Task { await speechModels.announceLoaded(.llm) } }
         } catch {
             await syncLoadedLLMState()
             modelStatus = error.localizedDescription
+        }
+    }
+
+    /// The loaded LLM as the brain of `RobotPlanner`.
+    func robotBrain(seed: UInt32 = .random(in: 0..<UInt32.max)) async throws -> RobotPlanner.Think {
+        let tasks = try await languageModel.taskContext()
+        return { system, user, grammar in
+            let out = try await tasks.generate(
+                system: system, user: user, grammar: grammar, maxTokens: RobotPlanner.maxOutputTokens, seed: seed
+            )
+            return RobotPlanner.Thought(
+                text: out.text, promptTokens: out.promptTokens, cachedTokens: out.cachedTokens,
+                outputTokens: out.outputTokens, promptMs: out.promptMs, generateMs: out.generateMs
+            )
         }
     }
 
@@ -1298,6 +1312,11 @@ final class AudioProbe: ObservableObject {
 
         languageModel.judges.prepare()
         prepareFinalTranscriber()
+        cascadeFullDuplexEngine.transcribeAgain = { [weak self] pcm in
+            guard let self, self.finalASRStatus.hasPrefix("ready"),
+                  let result = try? await FinalTranscriber.shared.transcribe(pcm16k: pcm) else { return nil }
+            return result.text
+        }
         cascadeFullDuplexEngine.recognitionHints = { [weak self] in
             guard let self else { return [] }
             let turns = self.history.suffix(6).filter { !$0.user.hasPrefix(Self.silenceNotePrefix) }
@@ -2229,6 +2248,27 @@ final class AudioProbe: ObservableObject {
         }
     }
 
+    private func sendJSON(_ payload: [String: Any], status: String = "200 OK", on connection: NWConnection) {
+        let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+        sendHTTPAndClose(
+            LocalHTTPBridge.makeResponse(status: status, contentType: "application/json; charset=utf-8", body: body),
+            on: connection
+        )
+    }
+
+    private func respond(
+        on connection: NWConnection, to request: LocalHTTPRequest, _ work: @escaping @MainActor ([String: Any]) async throws -> [String: Any]
+    ) {
+        Task { @MainActor in
+            do {
+                let json = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any]) ?? [:]
+                self.sendJSON(try await work(json), on: connection)
+            } catch {
+                self.sendJSON(["ok": false, "error": error.localizedDescription], status: "500 Internal Server Error", on: connection)
+            }
+        }
+    }
+
     private func handleHTTPRequest(_ request: LocalHTTPRequest, on connection: NWConnection) {
         if request.method == "OPTIONS" {
             sendHTTPAndClose(
@@ -2571,6 +2611,59 @@ final class AudioProbe: ObservableObject {
                         on: connection
                     )
                 }
+            }
+
+        case ("GET", "/api/llm/models"):
+            refreshStorage()
+            let memory = DeviceMemorySnapshot.capture()
+            sendJSON([
+                "models": installedModels.map { ["name": $0.id, "bytes": $0.size] as [String: Any] },
+                "loaded": loadedModelID ?? "", "context": loadedContextSize ?? 0, "status": modelStatus,
+                "footprint_mb": memory.appFootprint / 1_048_576, "available_mb": memory.availableBudget / 1_048_576,
+            ], on: connection)
+
+        // Loads without the spoken announcement. An empty name unloads.
+        case ("POST", "/api/llm/select"):
+            Task { @MainActor in
+                let name = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["name"] as? String ?? ""
+                let start = ProcessInfo.processInfo.systemUptime
+                self.refreshStorage()
+                if self.isCascadeFullDuplexActive {
+                    self.sendJSON(["ok": false, "error": "conversation_running"], on: connection)
+                    return
+                }
+                if name.isEmpty {
+                    await self.unloadModel()
+                } else if let model = self.installedModels.first(where: { $0.id == name }) {
+                    await self.selectModel(model, announce: false)
+                }
+                self.sendJSON([
+                    "ok": (self.loadedModelID ?? "") == name, "status": self.modelStatus,
+                    "seconds": ProcessInfo.processInfo.systemUptime - start,
+                    "available_mb": DeviceMemorySnapshot.capture().availableBudget / 1_048_576,
+                ], on: connection)
+            }
+
+        // One answer of the loaded LLM next to the conversation, with timings: system, user, grammar, max_tokens, seed.
+        case ("POST", "/api/llm/complete"):
+            respond(on: connection, to: request) { json in
+                let out = try await self.languageModel.taskContext().generate(
+                    system: json["system"] as? String ?? "", user: json["user"] as? String ?? "", grammar: json["grammar"] as? String,
+                    maxTokens: min(1024, json["max_tokens"] as? Int ?? 256), temperature: (json["temperature"] as? NSNumber)?.floatValue ?? 0.3,
+                    seed: UInt32(clamping: json["seed"] as? Int ?? 0)
+                )
+                return [
+                    "text": out.text, "prompt_tokens": out.promptTokens, "cached_tokens": out.cachedTokens, "output_tokens": out.outputTokens,
+                    "prompt_ms": out.promptMs, "generate_ms": out.generateMs, "stopped_at_limit": out.stoppedAtLimit,
+                    "available_mb": DeviceMemorySnapshot.capture().availableBudget / 1_048_576,
+                ]
+            }
+
+        // Plans and carries out a request in the simulated home, all on the iPhone (see robot_sim/phone.py).
+        case ("POST", "/api/robot/run"):
+            respond(on: connection, to: request) { json in
+                let think = try await self.robotBrain(seed: UInt32(clamping: json["seed"] as? Int ?? 0))
+                return try await RobotRunJSON.run(json, think: think)
             }
 
         case ("GET", "/api/transcripts"):
@@ -3120,7 +3213,11 @@ final class AudioProbe: ObservableObject {
         let directionRule = directionEnabled
             ? "\n" + SpeechTextPreprocessor.irodoriDirectionSystemPrompt
             : ""
-        return instructionLanguage
+        // Without it, Gemma 4 E4B promised things it cannot do (send a message, go somewhere) in 13 of 36 replies, with it in none.
+        let abilities = language == "ja"
+            ? "\nあなたは相手のスマホの中にいて、声で話すことしかできません。その場にいる人へ声をかけることはできますが、その場にいない人へ連絡を送ることはできません。"
+            : ""
+        return instructionLanguage + abilities
             + (name.isEmpty ? "" : "\n名前: " + name)
             + (instruction.isEmpty ? "" : "\n" + instruction)
             + directionRule
