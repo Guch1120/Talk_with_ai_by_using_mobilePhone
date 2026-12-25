@@ -169,10 +169,14 @@ final class RobotDemo: ObservableObject {
         finish(outcome)
         let steps = outcome.rounds.flatMap(\.performed)
         let last = steps.last { $0.error == nil }
+        // It already said why it could not: another report would only make things up.
+        let gaveUp = outcome.rounds.contains { round in
+            ["できない", "あきらめて伝える"].contains(round.judgement) && round.performed.contains { $0.step.action == .say && $0.error == nil }
+        }
         let lines = steps.map { "- " + Self.label($0.step) + ($0.error.map { "（失敗: \($0)）" } ?? "") }
         return RobotCompanion.Result(
-            hasReported: outcome.question != nil || (last?.step.action == .say && last?.step.target == home.user),
-            summary: lines.suffix(12).joined(separator: "\n")
+            hasReported: outcome.question != nil || gaveUp || (last?.step.action == .say && last?.step.target == home.user),
+            summary: (lines.suffix(12) + (outcome.finished ? [] : ["- 頼みは、まだ終わっていない"])).joined(separator: "\n")
         )
     }
 
