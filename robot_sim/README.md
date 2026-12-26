@@ -108,3 +108,24 @@ python3 build_viewer.py
 - 教材の言い回しと答えの型は、Claude が書いた `make_home.py` の中にある。モデルはその文を正解として学ぶ。言い換えとRoboCupの答えは手元の Gemma が作った。
 - Anthropic の [Usage Policy](https://www.anthropic.com/legal/aup)（2026-12-08発効）は、事前の許可なく出力でAIモデルを学習させることを禁じている。一方、[サポート記事](https://support.claude.com/en/articles/12326764-can-i-use-my-outputs-to-train-an-ai-model)は、競合しない専用の道具の学習は認め、出力を学習の正解に使うことは禁止の例に挙げている。この用途がどちらに当たるかは、はっきりしない。
 - 2回目の学習は中止した。続きは Codex が担当する。中身、方針、手順は `train/HANDOFF_TRAINING.md`。
+
+## 画像入力の試験（PC、2026-12-26）
+
+`scene/look.py`（見えるか）と `scene/eyes.py`（画像だけで計画）。絵は Blender で描いた 800×600。学習はしていない E4B と `mmproj-gemma-4-E4B-it-qat-BF16.gguf`。
+
+| 聞き方（24回の見回り、124枚） | 近くの物 | 入口から | 1枚 |
+|---|---|---|---|
+| 見える物を並べさせる（`single`） | 64/92、間違い21 | 9/100、間違い22 | 0.6秒 |
+| 全部の物に「ある/ない」を答えさせる（`check`） | 73/92、間違い5 | 43/100、間違い8 | 0.8秒 |
+
+- `check` の見落としは新聞、リモコン、コップ、薬が多い。入口からでは小さすぎるので、近くまで行って見る。
+- **画像だけで計画**: 何も知らない家の22問で 18/22（1回ずつ）。状況を文字で渡すと 55/66（3回ずつ）。見た物はメモに直し、古い画像は使わない。
+- 条件: 調べる物の名前は9個に決めてある。人の場所は模擬環境が教える。iPhoneでは未測定。
+
+## 人の3Dモデル
+
+`scene/people.py` が、関節の動く架空の人物を作る。体格、年齢、顔の番号、髪、服、色を1行で決められるので、似た顔や、同じ人の着替えも作れる。
+
+- Blender の拡張 [MPFB](https://extensions.blender.org/add-ons/mpfb/)（GPL）と、[素材](https://static.makehumancommunity.org/assets/assetpacks.html)の `makehuman_system_assets`、`hair01`、`shirts01`、`pants01`（CC0）を使う。素材は `scene/assets/people/` に展開する（Git管理外）。
+- ふだんの Blender の設定を変えないよう、`BLENDER_USER_RESOURCES` で別の場所に入れる。
+- Blender で描く試験の絵には、まだ人を入れていない。

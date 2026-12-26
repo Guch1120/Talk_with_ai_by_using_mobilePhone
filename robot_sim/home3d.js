@@ -57,7 +57,9 @@ async function open3() {
     $('note3').textContent = '家を組み立てています';
     const lights = await Promise.all(map.light.map((_, i) => new THREE.TextureLoader().loadAsync(`light-${i}.jpg`)));
     const model = await new GLTFLoader().parseAsync(await new Blob(parts).arrayBuffer(), '');
-    home = build(model.scene, map, lights); mind();
+    // Without the figures the home still works, with simple shapes for the people.
+    const folk = await new GLTFLoader().loadAsync('people.glb').then(g => g.scene, e => (console.error(e), null));
+    home = build(model.scene, map, lights, folk); mind();
     $('ask3').hidden = true; $('ask3').style.display = 'none';
   } catch (e) {
     console.error(e);
@@ -66,7 +68,7 @@ async function open3() {
   }
 }
 
-function build(model, map, lights) {
+function build(model, map, lights, folk) {
   const box = $('box3'), renderer = new THREE.WebGLRenderer({antialias: true});
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.toneMapping = THREE.AgXToneMapping; renderer.toneMappingExposure = 1.12; renderer.localClippingEnabled = true;
@@ -148,7 +150,28 @@ function build(model, map, lights) {
     const tag = label(name, colour); tag.position.y = robot ? 1.45 : 1.78; g.add(head, tag); scene.add(g);
     return Object.assign(g, {head, arms, tag});
   }
-  const robot = figure('ロボット', '#e06a1f', true), people = Object.fromEntries(Object.entries(PEOPLE).map(([n, c]) => [n, figure(n, c)]));
+  // A person from people.glb. The arm is turned at the shoulder about the axis from left to right, as the simple figures do.
+  function human(name, colour) {
+    const rig = folk && folk.children.find(o => o.userData.person === name);
+    if (!rig) return figure(name, colour);
+    const g = new THREE.Group(), body = new THREE.Group(), bones = {};
+    body.rotation.y = Math.PI; body.add(rig); g.add(shadow(.9), body); scene.add(g);
+    rig.traverse(o => {
+      if (o.isBone) for (const b of ['upperarm_r', 'lowerarm_r', 'hand_r', 'head']) if (o.name.replace(/_\d+$/, '') === b) bones[b] = o;
+      if (!o.isMesh) return;
+      o.frustumCulled = false; const m = o.material, fine = /eyebrow|eyelash/.test(m.name), hair = /short0|bob|hair|pony|long/.test(m.name);
+      m.transparent = fine; m.depthWrite = !fine; m.alphaTest = hair ? .45 : /high-poly/.test(m.name) ? .5 : 0; m.side = hair ? THREE.DoubleSide : THREE.FrontSide; m.envMapIntensity = .9; m.roughness = Math.max(m.roughness, .6);
+    });
+    g.updateMatrixWorld(true);
+    const rest = ['upperarm_r', 'lowerarm_r'].map(b => ({o: bones[b], q: bones[b].quaternion.clone(), up: null}));
+    for (const x of rest) x.up = x.o.parent.getWorldQuaternion(new THREE.Quaternion());
+    const axis = new THREE.Vector3(1, 0, 0), bend = (x, a) => { const t = new THREE.Quaternion().setFromAxisAngle(axis, a), i = x.up.clone().invert(); x.o.quaternion.copy(i.multiply(t).multiply(x.up).multiply(x.q)); };
+    let now = 0;
+    const right = {rotation: {get x() { return now; }, set x(a) { now = a; bend(rest[0], a * .55); bend(rest[1], a * .5); }}};
+    const tall = new THREE.Box3().setFromObject(rig).max.y, tag = label(name, colour); tag.position.y = tall + .1; g.add(tag);
+    return Object.assign(g, {head: bones.head, arms: [null, right], tag, palm: bones.hand_r});
+  }
+  const robot = figure('ロボット', '#e06a1f', true), people = Object.fromEntries(Object.entries(PEOPLE).map(([n, c]) => [n, human(n, c)]));
   // What the robot sees while it looks around.
   const beam = new THREE.Mesh(new THREE.CircleGeometry(2.4, 32, Math.PI / 2 - .5, 1), new THREE.MeshBasicMaterial({color: '#ffd23f', transparent: true, opacity: .32, depthWrite: false, toneMapped: false}));
   beam.rotation.order = 'YXZ'; beam.rotation.x = -Math.PI / 2; beam.position.y = .05; beam.visible = false; robot.add(beam);
@@ -224,7 +247,9 @@ function build(model, map, lights) {
 
   // ---- things
   const hand = new THREE.Vector3();
-  const handOf = who => { hand.set(who === robot ? .17 : .2, who === robot ? .86 : 1.12, who === robot ? -.42 : -.5); return who.localToWorld(hand.clone()); };
+  const handOf = who => {
+    if (who.palm) { who.updateMatrixWorld(true); const p = who.palm.getWorldPosition(new THREE.Vector3()), a = who.rotation.y; return p.add(new THREE.Vector3(-Math.sin(a) * .1, .05, -Math.cos(a) * .1)); }
+    hand.set(who === robot ? .17 : .2, who === robot ? .86 : 1.12, who === robot ? -.42 : -.5); return who.localToWorld(hand.clone()); };
   const spotOf = (n, at) => map.spots[at]?.[n];
   let held = null;
   const given = {};
