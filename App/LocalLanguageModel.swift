@@ -751,17 +751,8 @@ actor LocalLanguageModel {
         defer { acknowledgement.cancel() }
 
         let speech = RobotSpeech(onPartialText: onPartialText, onPhrase: onPhrase)
-        let tasks = runtime.tasks
         let turns = history.suffix(3).map { (user: String($0.user.prefix(200)), assistant: String($0.assistant.suffix(200))) }
-        let result = try await robot.run(text, turns, { system, user, grammar in
-            let out = try await tasks.generate(
-                system: system, user: user, grammar: grammar, maxTokens: RobotPlanner.maxOutputTokens, seed: .random(in: 0..<UInt32.max)
-            )
-            return RobotPlanner.Thought(
-                text: out.text, promptTokens: out.promptTokens, cachedTokens: out.cachedTokens,
-                outputTokens: out.outputTokens, promptMs: out.promptMs, generateMs: out.generateMs
-            )
-        }, { event in
+        let result = try await robot.run(text, turns, runtime.tasks.brain(judges: judges), { event in
             switch event {
             case .willAct:
                 onStatus?("ロボットが動いています")

@@ -713,16 +713,7 @@ final class AudioProbe: ObservableObject {
 
     /// The loaded LLM as the brain of `RobotPlanner`.
     func robotBrain(seed: UInt32 = .random(in: 0..<UInt32.max), maxTokens: Int = RobotPlanner.maxOutputTokens) async throws -> RobotPlanner.Think {
-        let tasks = try await languageModel.taskContext()
-        return { system, user, grammar in
-            let out = try await tasks.generate(
-                system: system, user: user, grammar: grammar, maxTokens: maxTokens, seed: seed
-            )
-            return RobotPlanner.Thought(
-                text: out.text, promptTokens: out.promptTokens, cachedTokens: out.cachedTokens,
-                outputTokens: out.outputTokens, promptMs: out.promptMs, generateMs: out.generateMs
-            )
-        }
+        try await languageModel.taskContext().brain(judges: languageModel.judges, seed: seed, maxTokens: maxTokens)
     }
 
     func unloadModel() async {

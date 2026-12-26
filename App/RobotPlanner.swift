@@ -53,6 +53,8 @@ struct RobotBelief: Sendable {
     private(set) var holding: String?
     private(set) var fridgeOpen = false
     private(set) var room = ""
+    /// Where things were when the robot first knew of them.
+    private(set) var first: [String: String] = [:]
     let wasTold: Bool
     /// In someone's hands since an earlier request: the robot may take these back.
     private(set) var held: Set<String> = []
@@ -61,6 +63,7 @@ struct RobotBelief: Sendable {
         held = Set((things ?? []).filter { everyone.contains($0.place) }.map(\.name))
         wasTold = things != nil
         self.things = things ?? []
+        first = Dictionary(self.things.map { ($0.name, $0.place) }, uniquingKeysWith: { a, _ in a })
         self.people = people ?? [:]
     }
 
@@ -68,6 +71,7 @@ struct RobotBelief: Sendable {
 
     private mutating func set(_ thing: String, _ place: String) {
         if let i = things.firstIndex(where: { $0.name == thing }) { things[i].place = place } else { things.append((thing, place)) }
+        if first[thing] == nil { first[thing] = place }
         missing.removeAll { $0.name == thing }
         held.remove(thing)
     }
@@ -206,7 +210,17 @@ struct RobotPlanner: Sendable {
         case performed(PerformedStep)
     }
 
-    typealias Think = @Sendable (_ system: String, _ user: String, _ grammar: String) async throws -> Thought
+    /// The LLM behind the planner.
+    struct Think: Sendable {
+        typealias Ask = @Sendable (_ system: String, _ user: String, _ grammar: String) async throws -> Thought
+        var plan: Ask
+        /// The same without what was learned for planning.
+        var read: Ask?
+        /// Whether a request means everything that fits, so that the robot has to make sure that none is left.
+        var wantsAll: (@Sendable (_ request: String, _ conversation: [(user: String, assistant: String)]) async -> Bool)?
+
+        func callAsFunction(_ system: String, _ user: String, _ grammar: String) async throws -> Thought { try await plan(system, user, grammar) }
+    }
 
     static let maxRounds = 12
     static let maxOutputTokens = 320
@@ -435,7 +449,37 @@ struct RobotPlanner: Sendable {
         let instructions = system(body)
         let lastThing = before.last { $0.action == .pick }?.target
         var rounds: [Round] = [], done: [String] = [], worked: Set<String> = []
-        var failures: [String: Int] = [:], asked = false
+        var failures: [String: Int] = [:], asked = false, checks = 0
+
+        /// Before the robot stops: looks into the other rooms and compares. Returns what is left to do.
+        func leftover() async throws -> String? {
+            checks += 1
+            guard checks <= 2, let read = think.read, let wantsAll = think.wantsAll, !belief.things.isEmpty, await wantsAll(request, conversation) else { return nil }
+            func goals() async throws -> [(thing: String, place: String)] {
+                let answer = try await read(
+                    RobotChecker.instructions, RobotChecker.prompt(request: request, conversation: conversation, belief: belief, body: body),
+                    RobotChecker.grammar(belief: belief, body: body)
+                )
+                return RobotChecker.goals(answer.text, belief: belief)
+            }
+            var wanted = try await goals()
+            // Nothing to carry, only to look or to tell.
+            if wanted.isEmpty { return nil }
+            let rooms = belief.unseenRooms(body.rooms).filter { belief.closedRooms[$0] == nil }
+            for place in rooms {
+                try Task.checkCancellation()
+                let step = RobotStep(action: .move, target: place, isAutomatic: true)
+                let error = await body.perform(step), seen = await body.observe()
+                if error != nil, seen.room != place { belief.noteClosed(place) }
+                belief.update(seen, fridge: body.fridge, fridgeRoom: body.fridgeRoom)
+                let performed = PerformedStep(step: step, error: error, after: seen)
+                rounds[rounds.count - 1].performed.append(performed)
+                await onEvent?(.performed(performed))
+            }
+            if !rooms.isEmpty { wanted = try await goals() }
+            let left = RobotChecker.missing(wanted, belief: belief, body: body)
+            return left.isEmpty ? nil : left.map { "\($0.thing)がまだ\(belief.place(of: $0.thing) ?? "どこか")にある。\($0.place)に運ぶ" }.joined(separator: "、")
+        }
 
         while rounds.count < maxRounds {
             try Task.checkCancellation()
@@ -523,9 +567,10 @@ struct RobotPlanner: Sendable {
                 worked.insert(step.line)
             }
             rounds.append(round)
-            if plan.isEmpty { return Outcome(rounds: rounds, finished: true, belief: belief) }
-            if round.error == nil, !question, !news, repeated || saysDone && belief.holding == nil {
-                return Outcome(rounds: rounds, finished: true, belief: belief)
+            if plan.isEmpty || round.error == nil && !question && !news && (repeated || saysDone && belief.holding == nil) {
+                guard let left = try await leftover() else { return Outcome(rounds: rounds, finished: true, belief: belief) }
+                done.append("（見直し: まだ終わっていない。\(left)）")
+                worked = []
             }
         }
         return Outcome(rounds: rounds, finished: false, belief: belief)

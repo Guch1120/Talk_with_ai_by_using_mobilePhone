@@ -16,7 +16,7 @@ struct RobotCompanion: Sendable {
     }
 
     typealias Run = @Sendable (
-        _ request: String, _ conversation: [(user: String, assistant: String)], _ think: @escaping RobotPlanner.Think,
+        _ request: String, _ conversation: [(user: String, assistant: String)], _ think: RobotPlanner.Think,
         _ onEvent: @escaping @Sendable (Event) async -> Void
     ) async throws -> Result
 
@@ -144,7 +144,7 @@ final class RobotDemo: ObservableObject {
     func clearLog() { if !isRunning { entries = [] } }
 
     private func converse(
-        _ request: String, _ conversation: [(user: String, assistant: String)], _ think: @escaping RobotPlanner.Think,
+        _ request: String, _ conversation: [(user: String, assistant: String)], _ think: RobotPlanner.Think,
         _ onEvent: @escaping @Sendable (RobotCompanion.Event) async -> Void
     ) async throws -> RobotCompanion.Result {
         if isRunning { throw ConversationError.message("ロボットは別の頼みごとの途中です") }

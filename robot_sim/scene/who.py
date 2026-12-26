@@ -1,6 +1,6 @@
 """Who is it? Telling people apart by face, clothes and hair together, on the pictures of crowd.py.
 
-    python3 scene/who.py OUT_DIR
+    python3 scene/who.py OUT_DIR [today]     # today: the robot also remembers how those it has met today look now
 
 Members introduced themselves once (four pictures each). For everybody in a later picture every cue says how much it speaks for "the same person" (a log
 likelihood ratio, learned on other families). A cue that cannot be seen says nothing. All people of a picture are explained together, because nobody can be in
@@ -109,6 +109,51 @@ def main(folder):
     for l in (.5, .7, .8, .95, .98): show("  基準を変えると", R, l)
     bins = [(a, a + .1) for a in (.4, .5, .6, .7, .8, .9)]; print("  言った確率と実際", [(f"{a:.1f}-", f"{sum(r['best'] == r['right'] for r in Q)}/{len(Q)}") for a, b in bins for Q in [[r for r in R if a <= r["p"] < b + (.01 if b > .99 else 0)]]])
     json.dump(result, open(f"{folder}/who.json", "w"), ensure_ascii=False)
+def today(folder):
+    """The robot remembers whom it has already identified today: how they look now (clothes, hair, face) joins what it knows from the introduction.
+    For every set of members identified so far (subsets of a, b, c) -> the same rows as main, written to who_today.json. Another picture in the same clothes
+    stands for the earlier meeting. The scales for "looks like today" are learned on the other families."""
+    T = load(folder); homes = sorted({t["family"] for t in T}); known = {}; fams = {k: [t for t in T if t["family"] == k and t["kind"] == "scene"] for k in homes}
+    for t in T:
+        if t["kind"] == "enrol": known.setdefault(t["family"], {}).setdefault(t["people"][0]["who"], []).append(t["seen"][0])
+    shown = {}  # (who, wear) -> pictures of that day in which the body can be seen
+    for k in homes:
+        for t in fams[k]:
+            for p, s in zip(t["people"], t["seen"]):
+                if visible(p) and s["top"] is not None: shown.setdefault((p["who"], p["wear"]), []).append((t["file"], s))
+    rng = np.random.default_rng(0); pairs, base, now = {k: [] for k in homes}, {k: [] for k in homes}, {}
+    for k in homes:
+        for t in fams[k]:
+            # one day: everybody wears what they wear in this picture; those not in it, one of their two sets
+            wear = {p["who"]: p["wear"] for p in t["people"]}; day = {n: wear.get(n, int(rng.random() < .3)) for n in known[k]}
+            for n in known[k]:
+                L = [s for f, s in shown.get((n, day[n]), []) if f != t["file"]]
+                if L: now[t["file"], n] = L[rng.integers(len(L))]
+            for p, s in zip(t["people"], t["seen"]):
+                for n in known[k]:
+                    base[k] += [((c, grade(s, c)), x, n == p["who"]) for c, x in compare(s, known[k][n]).items()]
+                    if (t["file"], n) in now: pairs[k] += [((c, "today"), x, n == p["who"]) for c, x in compare(s, [now[t["file"], n]]).items()]
+    out = {}
+    for met in ("", "a", "b", "c", "ab", "ac", "bc", "abc"):
+        rows = []
+        for k in homes:
+            scale, fresh = Scale([p for j in homes if j != k for p in base[j]]), Scale([p for j in homes if j != k for p in pairs[j]])
+            for t in fams[k]:
+                ev = []
+                for s in t["seen"]:
+                    e = {}
+                    for n, g in known[k].items():
+                        old, new = compare(s, g), compare(s, [now[t["file"], n]]) if n[-1] in met and (t["file"], n) in now else {}
+                        # today's clothes say more than those of the introduction; the face counts once, by the better of the two
+                        e[n] = sum(max(fresh((c, "today"), new[c]), scale((c, grade(s, c)), old[c]) if c in old else -9) if c == "face" and c in new else fresh((c, "today"), new[c]) if c in new else scale((c, grade(s, c)), x) for c, x in {**old, **new}.items())
+                    ev.append(e)
+                for p, q in zip(t["people"], decide(ev, True)):
+                    if visible(p): best = max(q, key=q.get); rows.append(dict(file=t["file"], who=p["who"], right=p["who"] if p["who"] in known[k] else None, best=best, p=q[best], changed=p["wear"] == 1, odds={str(n): round(v, 3) for n, v in q.items()}))
+        out[met] = rows
+        for name, keep in (("会った人", lambda r: r["who"][-1] in met and r["right"]), ("まだの人", lambda r: r["right"] and r["who"][-1] not in met), ("知らない人", lambda r: not r["right"])):
+            R = [r for r in rows if keep(r)]
+            if R and met in ("", "a", "ab", "abc"): print(f"確かめ済み[{met}] {name}: 有力な答え {sum(r['best'] == r['right'] for r in R)}/{len(R)}", " ".join(f"{l:.0%}以上 {sum(r['p'] >= l for r in R)}人・間違い{sum(r['p'] >= l and r['best'] != r['right'] for r in R)}" for l in (.8, .9, .95)))
+    json.dump(out, open(f"{folder}/who_today.json", "w"), ensure_ascii=False)
 def deliver(rows, sure, maybe=.08):
     """"Give it to N", asked for every member in every picture. Above `sure` the robot hands it over, below it asks "are you N?" (people answer truthfully),
     the likeliest first, and it does not ask those who are hardly N. -> how often it was right, wrong, missed N, and how many questions."""
@@ -130,4 +175,6 @@ def report(folder):
     for way in ("顔だけ", "顔+服+髪、全員まとめて"):
         for sure in (.5, .8, .9, .95, 1.01):
             n = deliver(D[way], sure); print(f"{way} 確認なしで渡す基準{min(sure, 1):.0%}: いる{n['there']}件中 渡せた{n['handed']} 見逃し{n['missed']} | 別人に渡した{n['wrong']} | 質問{n['asked']}回（1件あたり{n['asked'] / (n['there'] + n['away']):.2f}） いない{n['away']}件")
-if __name__ == "__main__": main(sys.argv[1]); report(sys.argv[1])
+if __name__ == "__main__":
+    if sys.argv[2:] == ["today"]: today(sys.argv[1])
+    else: main(sys.argv[1]); report(sys.argv[1])

@@ -80,7 +80,14 @@ def parse(text):
 FIND = bool(os.environ.get("FIND"))
 # WHO=1: nobody wears a name. Whom the robot takes a person for comes from the results on drawn pictures (scene/who.py: face, clothes, hair),
 # drawn anew whenever it meets them. Before it gives or tells something and is not SURE, it asks "are you N?"; people answer with their name.
-WHO, SURE, ROLE = bool(os.environ.get("WHO")), .95, {"ユーザー": "a", "お母さん": "b", "ケン": "c"}
+WHO, SURE, ROLE = bool(os.environ.get("WHO")), float(os.environ.get("SURE", .95)), {"ユーザー": "a", "お母さん": "b", "ケン": "c"}
+# WHO=2: it also remembers whom it has identified (by their answer, or the user by voice) and how they look today (who.py ... today).
+REMEMBER = os.environ.get("WHO") == "2"
+TODAY = {}  # whom it knows today -> role -> what it would think of them, the same picture at the same place in every list
+if REMEMBER:
+    for met, rows in json.load(open(os.path.join(HERE, "scene/out/crowd/who_today.json"))).items():
+        for x in rows:
+            if x["right"]: TODAY.setdefault(met, {}).setdefault(x["who"][-1], []).append({n: x["odds"].get(x["right"][:-1] + c, 0) for n, c in ROLE.items()})
 LOOKS = {}
 if WHO:
     for x in json.load(open(os.path.join(HERE, "scene/out/crowd/who.json")))["顔+服+髪、全員まとめて"]:
@@ -91,7 +98,9 @@ class Belief:
     def __init__(self, w, told):
         self.seen, self.missing, self.told, self.closed = set(), {}, told, {}
         self.obj = dict(rs.W0["obj"]) if told else {}
+        self.first = dict(self.obj)  # where things were when the robot first knew of them
         self.people = dict(rs.W0["people"]) if told else {}
+        self.met = set(ROLE) if os.environ.get("MET") else set()  # MET=1: later in the day, the family has been identified before
         self.taken, self.strangers, self.unsure, self.maybe = {}, {}, set(), {}  # real person here -> how likely each name is; per room, the people not certain
         self.look(w)
 
@@ -109,15 +118,21 @@ class Belief:
                 if at == r or at == "手" or (at in w["people"] and mine.get(n) == "手") or (at == "冷蔵庫" and r == K and w["open"]):
                     mine[n] = at
                     self.missing.pop(n, None)
+        for n, at in self.obj.items(): self.first.setdefault(n, at)
         if r == K and w["open"]: self.seen.add("冷蔵庫")
         return before != (self.obj, self.people, len(self.seen) if not self.told else 0)
+
+    def guess(self, n):
+        if not REMEMBER: return random.choice(LOOKS[ROLE[n]])
+        return random.choice(TODAY["".join(sorted(ROLE[x] for x in self.met))][ROLE[n]])
 
     def meet(self, w):
         """Takes everyone in the room for somebody. The user is known by voice where they made the request."""
         r = w["robot"]; here = [n for n, at in w["people"].items() if at == r]
         for n in [n for n in self.taken if n not in here]: del self.taken[n]
         for n in here:
-            if n not in self.taken: self.taken[n] = {n: 1.} if n == "ユーザー" and not self.seen - {r} else random.choice(LOOKS[ROLE[n]]) if n in ROLE else {}
+            if n not in self.taken: self.taken[n] = {n: 1.} if n == "ユーザー" and not self.seen - {r} else self.guess(n) if n in ROLE else {}
+        self.met |= {n for n in here if self.taken[n] == {n: 1.} and n in ROLE}
         self.people = {n: at for n, at in self.people.items() if at != r}; self.strangers[r] = 0; self.unsure -= {n for n in self.unsure if n not in self.people}
         pairs = sorted(((p, n, x) for x in here for n, p in self.taken[x].items() if p >= .3), reverse=True); done = set()
         for p, n, x in pairs:
@@ -173,6 +188,7 @@ def find(name, belief):
     if fits: return None, f"「{name}」に当てはまる物が{'と'.join(fits)}の{len(fits)}つある"
     return None, f"{name}がどこにあるか分からない" if belief.unseen() else f"{name}は家のどこにも見当たらない" + ("。冷蔵庫の中はまだ見ていない" if (LOOK > 2 or FIND) and "冷蔵庫" not in belief.seen else "")
 
+CHECK = None  # looks at the finished work with fresh eyes (see check.py): what is still missing, or None
 def next_place(a, belief, w, tried):
     """Where to look next for what the action needs, or None: it is known, or there is nowhere left."""
     k, t = a["action"], a.get("target", "")
@@ -243,6 +259,7 @@ def episode(task, planner):
     history, request, truth, told, goal, right_to_ask = task
     w, log, rounds, done, finished, questions = copy.deepcopy(truth), [], [], [], False, 0
     belief, failures, lines = Belief(w, told), {}, set()
+    first, report, checks = belief.text(w), [], 0
     for _ in range(ROUNDS):
         why = rounds[-1]["error"] if rounds else None
         shut_out = bool(why) and "中に入れない" in why and failures.get(why, 0) >= 2 and bool(belief.told) and not belief.missing
@@ -288,18 +305,29 @@ def episode(task, planner):
                 if not (FIND and error and "がこの部屋に" in error): break
                 tried.add(w["robot"])
                 if not next_place(a, belief, w, tried): break
+            report.append(line(a) + (f"（失敗。{error}）" if error else f"（返事「{un.REPLY}」）" if a["action"] == "ask" else ""))
             done.append(f"{line(a)} → " + (f"失敗。{error}" if error else f"ユーザーの返事「{un.REPLY}」" if a["action"] == "ask" else "できた"))
             if error or a["action"] == "ask": break
             lines.add(line(a))
             rest = plan[i + 1:]
             if LOOK and fresh_view and rest and (LOOK == 1 or not still_fits(rest, belief, w)): end = False; break
+        def visit():
+            """Has a look at the rooms not seen yet."""
+            for room in [x for x in belief.unseen() if x not in belief.closed]:
+                x = dict(action="move", target=room, auto=True); problem = rc.act(w, log, x); belief.look(w)
+                if problem and "中に入れない" in problem: belief.closed[room] = belief.closed.get(room, 0) + 1
+                steps.append(dict(a=x, r=w["robot"], f=bool(w["open"]), o=dict(w["obj"]), p=dict(w["people"]), e=problem))
         rounds.append(dict(plan=plan, why=why, tokens=tokens, prompt=prompt_tokens, ms=ms, steps=steps, error=error))
         if error: failures[error] = failures.get(error, 0) + 1
         question = bool(steps) and steps[-1]["a"]["action"] == "ask" and not error
         questions += question
         if question and right_to_ask or end and not error and not question and not news and not w["hand"] or not plan or repeated and not error and not news:
-            finished = True
-            break
+            remark = CHECK(request, history, first, report, belief, w, visit) if CHECK and not question and checks < 2 else None
+            checks += 1
+            if not remark:
+                finished = True
+                break
+            done.append(f"（見直し: まだ終わっていない。{remark}）"); lines.clear()
     met = bool(goal(w, log))
     return dict(ok=met and finished, met=met, stopped=finished, questions=questions, rounds=rounds)
 
@@ -373,4 +401,8 @@ if __name__ == "__main__":
     assert parse("目的: a b\n計画:\nsay お母さん 今日は いらない\nput リビング\ndone") == ("目的: a b", [dict(action="say", target="お母さん", text="今日は いらない"), dict(action="put", target="リビング")], True)
     LOOK, WHO, FIND = chosen
     if len(sys.argv) < 3: print("テスト自体の確認: OK", len(T), "問")
-    else: main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 3, sys.argv[4] if len(sys.argv) > 4 else None)
+    else:
+        if os.environ.get("CHECK"):
+            import check
+            sys.modules["planner"] = sys.modules["__main__"]; check.pl = sys.modules["__main__"]; CHECK = lambda *a: check.leftover(int(sys.argv[2]), *a)
+        main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 3, sys.argv[4] if len(sys.argv) > 4 else None)

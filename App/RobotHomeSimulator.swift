@@ -142,7 +142,7 @@ enum RobotRunJSON {
     }
 
     /// Body: `request`, optional `conversation` ([[user, robot]]), `world`, `told` (default true: the usual home).
-    static func run(_ json: [String: Any], think: @escaping RobotPlanner.Think) async throws -> [String: Any] {
+    static func run(_ json: [String: Any], think: RobotPlanner.Think) async throws -> [String: Any] {
         let home = RobotHomeSimulator(world: world(json["world"] as? [String: Any]))
         let usual = RobotHomeSimulator.World.usual
         let conversation = (json["conversation"] as? [[String]] ?? []).filter { $0.count == 2 }.map { (user: $0[0], assistant: $0[1]) }

@@ -46,6 +46,7 @@ final class LLMTaskContext: @unchecked Sendable {
     /// The adapter in use. It belongs to the model and is freed with it.
     let adapterName: String?
     private let adapter: OpaquePointer?
+    private var usesAdapter = true
 
     static func isAdapter(_ fileName: String) -> Bool { fileName.lowercased().hasPrefix("plan-") }
 
@@ -71,20 +72,37 @@ final class LLMTaskContext: @unchecked Sendable {
     }
 
     func generate(
-        system: String, user: String, grammar: String?, maxTokens: Int, temperature: Float = 0.3, seed: UInt32 = 0
+        system: String, user: String, grammar: String?, maxTokens: Int, temperature: Float = 0.3, seed: UInt32 = 0, adapted: Bool = true
     ) async throws -> Output {
         let cancelled = Flag()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self] in
                     continuation.resume(with: Result {
-                        try run(system: system, user: user, grammar: grammar, maxTokens: maxTokens, temperature: temperature, seed: seed, cancelled: cancelled)
+                        try use(adapted)
+                        return try run(system: system, user: user, grammar: grammar, maxTokens: maxTokens, temperature: temperature, seed: seed, cancelled: cancelled)
                     })
                 }
             }
         } onCancel: {
             cancelled.set()
         }
+    }
+
+    /// With or without what was learned for planning. What was evaluated the other way does not count any more.
+    private func use(_ adapted: Bool) throws {
+        guard adapter != nil, adapted != usesAdapter else { return }
+        if let context {
+            llama_memory_clear(llama_get_memory(context), true)
+            try apply(adapted, to: context)
+        }
+        cached = []
+        usesAdapter = adapted
+    }
+
+    private func apply(_ adapted: Bool, to context: OpaquePointer) throws {
+        var adapters: [OpaquePointer?] = adapted && adapter != nil ? [adapter] : [], scales: [Float] = adapters.map { _ in 1 }
+        guard llama_set_adapters_lora(context, &adapters, adapters.count, &scales) == 0 else { throw ConversationError.message("計画用の追加学習を読み込めません") }
     }
 
     private func run(
@@ -179,6 +197,25 @@ final class LLMTaskContext: @unchecked Sendable {
         return output
     }
 
+    /// The LLM as the brain of `RobotPlanner`.
+    func brain(judges: LLMJudgeBox, seed: UInt32 = .random(in: 0..<UInt32.max), maxTokens: Int = RobotPlanner.maxOutputTokens) -> RobotPlanner.Think {
+        func ask(adapted: Bool) -> RobotPlanner.Think.Ask {
+            { system, user, grammar in
+                let out = try await self.generate(
+                    system: system, user: user, grammar: grammar, maxTokens: maxTokens, temperature: adapted ? 0.3 : 0, seed: seed, adapted: adapted
+                )
+                return RobotPlanner.Thought(
+                    text: out.text, promptTokens: out.promptTokens, cachedTokens: out.cachedTokens,
+                    outputTokens: out.outputTokens, promptMs: out.promptMs, generateMs: out.generateMs
+                )
+            }
+        }
+        return RobotPlanner.Think(plan: ask(adapted: true), read: ask(adapted: false)) { request, conversation in
+            let score = await judges.score(.all, prompt: LLMJudge.allPrompt(request: request, conversation: conversation), label: request, timeoutMs: 3000)
+            return (score ?? 0) > LLMJudge.allMinScore
+        }
+    }
+
     private func fill(_ batch: inout llama_batch, _ i: Int, _ token: llama_token, _ position: Int, last: Bool) {
         batch.token[i] = token
         batch.pos[i] = llama_pos(position)
@@ -214,12 +251,9 @@ final class LLMTaskContext: @unchecked Sendable {
         guard let context = llama_init_from_model(handle.model, options) else {
             throw ConversationError.message("計画用の領域を作れません")
         }
-        if let adapter {
-            var adapters: [OpaquePointer?] = [adapter], scales: [Float] = [1]
-            guard llama_set_adapters_lora(context, &adapters, 1, &scales) == 0 else {
-                llama_free(context)
-                throw ConversationError.message("計画用の追加学習を読み込めません")
-            }
+        do { try apply(usesAdapter, to: context) } catch {
+            llama_free(context)
+            throw error
         }
         return context
     }
