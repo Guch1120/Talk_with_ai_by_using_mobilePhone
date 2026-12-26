@@ -758,7 +758,12 @@ actor LocalLanguageModel {
         }
         let speech = RobotSpeech(onPartialText: onPartialText, onPhrase: onPhrase)
         if isUnclear, let last {
-            speech.say(try await line("あなたはロボットの体で「\(last.request)」という頼みに応えて、次のことをしたところです: \(last.did)。相手の今の言葉は、その頼みを言い直したのかもしれません。やり直してほしいのかを、物や相手の名前を入れて、短い一言で確かめてください。まだ何も動かしていません。"))
+            // Asked to write the question freely, it swapped the two people. The corrected request in one line comes out right.
+            let corrected = try await runtime.tasks.generate(
+                system: Self.correctionInstructions, user: "元の頼み「\(last.request)」言い直し「\(text)」→",
+                grammar: "root ::= [^\\n]{2,40}", maxTokens: 40, temperature: 0, adapted: false
+            ).text.trimmingCharacters(in: .whitespacesAndNewlines)
+            speech.say(corrected.isEmpty || corrected == last.request ? "さっきの頼みを、やり直しましょうか？" : "「\(corrected)」ということですか？")
             return speech.text
         }
         let turns = history.suffix(3).map { (user: String($0.user.prefix(200)), assistant: String($0.assistant.suffix(200))) }
@@ -777,6 +782,13 @@ actor LocalLanguageModel {
         }
         return speech.text
     }
+
+    private static let correctionInstructions = """
+    相手は、ロボットに頼んだことを言い直しました。言い直した言葉のとおりに、元の頼みを書き直します。
+    言い直しに出てきた人、物、場所が正しいほうです。元の頼みの同じ役割の言葉（人なら人、物なら物、場所なら場所）と入れ替え、ほかは変えません。書き直した頼みだけを1行で書きます。
+    例: 元の頼み「傘を妹に貸して」言い直し「あ、弟やった」→ 傘を弟に貸して
+    例: 元の頼み「皿を棚に戻して」言い直し「鍋の間違い」→ 鍋を棚に戻して
+    """
 
     private func robotLine(_ runtime: GGUFSession, _ system: String, _ history: [ConversationTurn], _ user: String) throws -> String {
         try Task.checkCancellation()
