@@ -24,6 +24,8 @@ struct RobotCompanion: Sendable {
     let run: Run
     /// What it was asked for and did in the last minute or so.
     let lastAction: @Sendable () async -> (request: String, did: String)?
+    /// It has asked whether that was to be corrected. The answer is judged as a request or not; it does not ask twice.
+    let hasAskedBack: @Sendable () async -> Void
 }
 
 /// Collects what is said during an action: each piece goes to the speech synthesis at once.
@@ -140,7 +142,8 @@ final class RobotDemo: ObservableObject {
         guard joinsConversation else { return nil }
         return RobotCompanion(
             run: { request, conversation, think, onEvent in try await RobotDemo.shared.converse(request, conversation, think, onEvent) },
-            lastAction: { await RobotDemo.shared.recentAction }
+            lastAction: { await RobotDemo.shared.recentAction },
+            hasAskedBack: { await RobotDemo.shared.forgetDeeds() }
         )
     }
 
@@ -154,6 +157,8 @@ final class RobotDemo: ObservableObject {
         deeds = []
         show(RobotHomeSimulator(world: mishap.world))
     }
+
+    private func forgetDeeds() { deeds = [] }
 
     private var recentAction: (request: String, did: String)? {
         guard openQuestions == 0, let lastActed, Date().timeIntervalSince(lastActed) < 90, !deeds.isEmpty else { return nil }

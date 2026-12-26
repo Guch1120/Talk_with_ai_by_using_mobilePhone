@@ -764,6 +764,7 @@ actor LocalLanguageModel {
                 grammar: "root ::= [^\\n]{2,40}", maxTokens: 40, temperature: 0, adapted: false
             ).text.trimmingCharacters(in: .whitespacesAndNewlines)
             speech.say(corrected.isEmpty || corrected == last.request ? "さっきの頼みを、やり直しましょうか？" : "「\(corrected)」ということですか？")
+            await robot.hasAskedBack()
             return speech.text
         }
         let turns = history.suffix(3).map { (user: String($0.user.prefix(200)), assistant: String($0.assistant.suffix(200))) }
