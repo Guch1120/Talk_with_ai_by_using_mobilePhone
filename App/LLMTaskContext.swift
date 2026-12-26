@@ -11,6 +11,7 @@ import os
 ///
 /// It has its own context, so the conversation's KV cache stays warm and the next reply is as fast as before.
 /// The start of the prompt that stays the same between calls is not evaluated again.
+/// What the LLM learned for planning (a LoRA adapter, `plan-<name of the LLM>…`) applies here only: it talks as before.
 final class LLMTaskContext: @unchecked Sendable {
     struct Output: Sendable {
         var text = ""
@@ -42,11 +43,19 @@ final class LLMTaskContext: @unchecked Sendable {
     private let draft: LLMDraftModel?
     private var drafter: LLMDrafter?
 
-    init(handle: LlamaModelHandle, draft: LLMDraftModel? = nil, format: @escaping @Sendable (String, String) -> String) {
+    /// The adapter in use. It belongs to the model and is freed with it.
+    let adapterName: String?
+    private let adapter: OpaquePointer?
+
+    static func isAdapter(_ fileName: String) -> Bool { fileName.lowercased().hasPrefix("plan-") }
+
+    init(handle: LlamaModelHandle, draft: LLMDraftModel? = nil, adapter file: URL? = nil, format: @escaping @Sendable (String, String) -> String) {
         self.handle = handle
         self.vocabulary = llama_model_get_vocab(handle.model)
         self.format = format
         self.draft = draft
+        adapter = file.flatMap { llama_adapter_lora_init(handle.model, $0.path) }
+        adapterName = adapter == nil ? nil : file?.lastPathComponent
     }
 
     deinit {
@@ -204,6 +213,13 @@ final class LLMTaskContext: @unchecked Sendable {
         options.no_perf = true
         guard let context = llama_init_from_model(handle.model, options) else {
             throw ConversationError.message("計画用の領域を作れません")
+        }
+        if let adapter {
+            var adapters: [OpaquePointer?] = [adapter], scales: [Float] = [1]
+            guard llama_set_adapters_lora(context, &adapters, 1, &scales) == 0 else {
+                llama_free(context)
+                throw ConversationError.message("計画用の追加学習を読み込めません")
+            }
         }
         return context
     }

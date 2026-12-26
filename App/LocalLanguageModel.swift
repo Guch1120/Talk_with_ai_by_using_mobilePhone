@@ -43,6 +43,8 @@ struct InstalledLLM: Identifiable, Sendable, Equatable {
     var isProjector: Bool { id.lowercased().contains("mmproj") }
     /// Guesses words for an LLM (`LLMDraftModel`), cannot talk by itself.
     var isDraft: Bool { LLMDraftModel.isDraft(id) }
+    /// What an LLM learned for planning (`LLMTaskContext`), not a model of its own.
+    var isPlanAdapter: Bool { LLMTaskContext.isAdapter(id) }
     var isQAT: Bool { name.lowercased().contains("qat") }
     var fit: ModelMemoryFit { ModelMemoryFit.estimate(sizeBytes: size) }
     var estimatedParameterBillions: Double? { HubRepository.extractParameterBillions(from: name) }
@@ -275,7 +277,7 @@ actor LocalLanguageModel {
     }
 
     static func registeredModels() -> [InstalledLLM] {
-        allGGUFFiles().filter { !$0.isProjector && !$0.isDraft }
+        allGGUFFiles().filter { !$0.isProjector && !$0.isDraft && !$0.isPlanAdapter }
     }
 
     static func registeredProjectors() -> [InstalledLLM] {
@@ -1114,7 +1116,10 @@ private final class GGUFSession: @unchecked Sendable {
         self.judge = LLMJudge(handle: handle, format: format)
         let usesDraft = UserDefaults.standard.object(forKey: "llm.draftEnabled") as? Bool ?? true
         let draft = usesDraft ? LLMDraftModel.file(for: url).flatMap { LLMDraftModel(file: $0, target: model) } : nil
-        self.tasks = LLMTaskContext(handle: handle, draft: draft, format: format)
+        let usesAdapter = UserDefaults.standard.object(forKey: "llm.planAdapterEnabled") as? Bool ?? true
+        self.tasks = LLMTaskContext(
+            handle: handle, draft: draft, adapter: usesAdapter ? LLMCompanionFile.find("plan-", for: url) : nil, format: format
+        )
         self.draftName = draft?.name
         self.drafter = draft.flatMap { LLMDrafter($0, target: context) }
     }

@@ -7,7 +7,7 @@ Differences from robot_sim.py / recovery.py, all for a small model on a phone:
 - a failure must be explained ("考え") before the next plan
 
     python3 planner.py                          check the test itself
-    python3 planner.py NAME PORT [SEEDS] [SET]  write results/planner/NAME.json (SET: known, surprise, held, usual, odd, fresh)
+    python3 planner.py NAME PORT [SEEDS] [SET]  write results/planner/NAME.json (SET: known, surprise, held, usual, odd, fresh, unseen)
 """
 import copy, json, os, re, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +15,7 @@ import fresh
 import recovery as rc
 import robot_sim as rs
 import unknown as un
+import unseen
 from robot_sim import B, E, K, L, asked, near, said
 
 ROUNDS = 12
@@ -225,6 +226,7 @@ def tasks():
     for home, i in un.TASKS:
         out[home, i] = (rs.C[i][1], rs.C[i][2], un.HOMES[home], False, lambda w, l, home=home, i=i: un.goal(home, i, w, l), i in un.ASKING_IS_RIGHT)
     for i, (history, request, truth, told, goal) in enumerate(fresh.FRESH): out["fresh", i] = (history, request, truth, told, goal, False)
+    for i, (history, request, truth, told, goal) in enumerate(unseen.UNSEEN): out["unseen", i] = (history, request, truth, told, goal, False)
     return out
 
 def model(port, seed):

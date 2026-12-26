@@ -2625,16 +2625,18 @@ final class AudioProbe: ObservableObject {
                 "footprint_mb": memory.appFootprint / 1_048_576, "available_mb": memory.availableBudget / 1_048_576,
             ], on: connection)
 
-        // Loads without the spoken announcement. An empty name unloads.
+        // Loads without the spoken announcement. An empty name unloads. `plan_adapter`: use what was learned for planning.
         case ("POST", "/api/llm/select"):
             Task { @MainActor in
-                let name = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["name"] as? String ?? ""
+                let json = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any]) ?? [:]
+                let name = json["name"] as? String ?? ""
                 let start = ProcessInfo.processInfo.systemUptime
                 self.refreshStorage()
                 if self.isCascadeFullDuplexActive {
                     self.sendJSON(["ok": false, "error": "conversation_running"], on: connection)
                     return
                 }
+                if let use = json["plan_adapter"] as? Bool { UserDefaults.standard.set(use, forKey: "llm.planAdapterEnabled") }
                 if name.isEmpty {
                     await self.unloadModel()
                 } else if let model = self.installedModels.first(where: { $0.id == name }) {
@@ -2642,6 +2644,7 @@ final class AudioProbe: ObservableObject {
                 }
                 self.sendJSON([
                     "ok": (self.loadedModelID ?? "") == name, "status": self.modelStatus,
+                    "plan_adapter": (try? await self.languageModel.taskContext().adapterName) ?? "",
                     "seconds": ProcessInfo.processInfo.systemUptime - start,
                     "available_mb": DeviceMemorySnapshot.capture().availableBudget / 1_048_576,
                 ], on: connection)

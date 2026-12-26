@@ -29,13 +29,18 @@ final class LLMDraftModel: @unchecked Sendable {
     static func isDraft(_ fileName: String) -> Bool { fileName.lowercased().hasPrefix("mtp-") }
 
     /// "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf" goes with "mtp-gemma-4-E4B-it-qat-Q8_0.gguf".
-    static func file(for llm: URL) -> URL? {
+    static func file(for llm: URL) -> URL? { LLMCompanionFile.find("mtp-", for: llm) }
+}
+
+/// Small files that belong to one LLM and sit next to it, named by a prefix and the LLM's name.
+enum LLMCompanionFile {
+    static func find(_ prefix: String, for llm: URL) -> URL? {
         let folder = llm.deletingLastPathComponent(), name = llm.lastPathComponent.lowercased()
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         return files.first { file in
             let words = file.deletingPathExtension().lastPathComponent.lowercased().split(separator: "-")
-            // Without "mtp" and the quantization.
-            return isDraft(file.lastPathComponent) && words.count > 2 && name.hasPrefix(words.dropFirst().dropLast().joined(separator: "-"))
+            // Without the prefix and the quantization.
+            return file.lastPathComponent.lowercased().hasPrefix(prefix) && words.count > 2 && name.hasPrefix(words.dropFirst().dropLast().joined(separator: "-"))
         }
     }
 }
