@@ -91,7 +91,7 @@ python3 build_viewer.py
 
 **失った力**: 色が大事だと言われたときに聞き返す（PC 9/9 → 1/9）。「タオルを全部集めて」で全部そろうまで探す（配置によって 3/3 → 0/3）。教材に「どれか1つでいい」（162例）が「どちらか聞く」（67例）より多かった。
 
-### 2回目（`planner2`、途中で一時停止）
+### 2回目（`planner2`、中止）
 
 1回目の続きに、聞き返す・全部集めるを増やした2130例とRoboCupの98例×3。学習率は半分の5e-5。
 
@@ -107,4 +107,4 @@ python3 build_viewer.py
 
 - 教材の言い回しと答えの型は、Claude が書いた `make_home.py` の中にある。モデルはその文を正解として学ぶ。言い換えとRoboCupの答えは手元の Gemma が作った。
 - Anthropic の [Usage Policy](https://www.anthropic.com/legal/aup)（2026-12-08発効）は、事前の許可なく出力でAIモデルを学習させることを禁じている。一方、[サポート記事](https://support.claude.com/en/articles/12326764-can-i-use-my-outputs-to-train-an-ai-model)は、競合しない専用の道具の学習は認め、出力を学習の正解に使うことは禁止の例に挙げている。この用途がどちらに当たるかは、はっきりしない。
-- 確認がとれるまで、2回目の学習は一時停止。
+- 2回目の学習は中止した。続きは Codex が担当する。中身、方針、手順は `train/HANDOFF_TRAINING.md`。
