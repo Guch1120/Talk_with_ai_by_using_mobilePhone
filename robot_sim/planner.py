@@ -188,6 +188,18 @@ def find(name, belief):
     if fits: return None, f"「{name}」に当てはまる物が{'と'.join(fits)}の{len(fits)}つある"
     return None, f"{name}がどこにあるか分からない" if belief.unseen() else f"{name}は家のどこにも見当たらない" + ("。冷蔵庫の中はまだ見ていない" if (LOOK > 2 or FIND) and "冷蔵庫" not in belief.seen else "")
 
+def alike(thing, request, belief):
+    """Other known things that the user's word fits just as well. -> them, the word"""
+    out, word = [], ""
+    for n in belief.obj:
+        if n == thing or n in belief.people: continue
+        parts = [thing[i:j] for i in range(len(thing)) for j in range(i + 1, len(thing) + 1) if thing[i:j] in n and thing[i:j] in request]
+        common = max(parts, key=len, default="")
+        # "タオル" fits both towels. Not if the request has the whole name of only one of them, or a single character in common.
+        if (len(common) >= 2 or common == thing) and not (thing in request and thing not in n): out.append(n); word = common
+    return out, word
+
+CAREFUL = None  # (request, history) -> whether the user means a certain one and a mix-up would be bad (see check.py)
 CHECK = None  # looks at the finished work with fresh eyes (see check.py): what is still missing, or None
 def next_place(a, belief, w, tried):
     """Where to look next for what the action needs, or None: it is known, or there is nowhere left."""
@@ -259,7 +271,7 @@ def episode(task, planner):
     history, request, truth, told, goal, right_to_ask = task
     w, log, rounds, done, finished, questions = copy.deepcopy(truth), [], [], [], False, 0
     belief, failures, lines = Belief(w, told), {}, set()
-    first, report, checks = belief.text(w), [], 0
+    first, report, checks, careful = belief.text(w), [], 0, None
     for _ in range(ROUNDS):
         why = rounds[-1]["error"] if rounds else None
         shut_out = bool(why) and "中に入れない" in why and failures.get(why, 0) >= 2 and bool(belief.told) and not belief.missing
@@ -271,9 +283,24 @@ def episode(task, planner):
         if why: done.append(f"（{why}）")
         steps, error, news = [], None, False
         repeated = bool(plan) and all(line(a) in lines for a in plan)  # it only wants to do again what already worked
+        def visit():
+            """Has a look at the rooms not seen yet."""
+            for room in [x for x in belief.unseen() if x not in belief.closed]:
+                x = dict(action="move", target=room, auto=True); problem = rc.act(w, log, x); belief.look(w)
+                if problem and "中に入れない" in problem: belief.closed[room] = belief.closed.get(room, 0) + 1
+                steps.append(dict(a=x, r=w["robot"], f=bool(w["open"]), o=dict(w["obj"]), p=dict(w["people"]), e=problem))
         for i, a in enumerate(plan):
             if a["action"] == "say" and line(a) in lines: continue  # said already
             if LOOK in (1, 2, 4) and a["action"] == "move" and a["target"] in belief.seen and i + 1 < len(plan) and plan[i + 1]["action"] == "move": continue  # only passing through
+            if CAREFUL and a["action"] == "pick" and not w["hand"] and careful is None: careful = CAREFUL(request, history)
+            if a["action"] == "pick" and not w["hand"] and careful:
+                # How many there are is not known before the search: look everywhere first, then ask if several fit.
+                careful, kin = False, []
+                for known_enough in (True, False):
+                    if not known_enough: visit()
+                    thing, problem = find(a["target"], belief); kin, word = alike(thing, request, belief) if thing else ([], "")
+                    if kin or problem and "に当てはまる物が" in problem: break
+                if kin: a = dict(action="ask", target="ユーザー", text=f"{word}は、{'と'.join([thing] + kin)}があります。どれにしますか？")
             fresh_view, error, tried = False, None, set()
             def act(x):
                 nonlocal fresh_view, news
@@ -311,12 +338,6 @@ def episode(task, planner):
             lines.add(line(a))
             rest = plan[i + 1:]
             if LOOK and fresh_view and rest and (LOOK == 1 or not still_fits(rest, belief, w)): end = False; break
-        def visit():
-            """Has a look at the rooms not seen yet."""
-            for room in [x for x in belief.unseen() if x not in belief.closed]:
-                x = dict(action="move", target=room, auto=True); problem = rc.act(w, log, x); belief.look(w)
-                if problem and "中に入れない" in problem: belief.closed[room] = belief.closed.get(room, 0) + 1
-                steps.append(dict(a=x, r=w["robot"], f=bool(w["open"]), o=dict(w["obj"]), p=dict(w["people"]), e=problem))
         rounds.append(dict(plan=plan, why=why, tokens=tokens, prompt=prompt_tokens, ms=ms, steps=steps, error=error))
         if error: failures[error] = failures.get(error, 0) + 1
         question = bool(steps) and steps[-1]["a"]["action"] == "ask" and not error
@@ -405,4 +426,5 @@ if __name__ == "__main__":
         if os.environ.get("CHECK"):
             import check
             sys.modules["planner"] = sys.modules["__main__"]; check.pl = sys.modules["__main__"]; CHECK = lambda *a: check.leftover(int(sys.argv[2]), *a)
+            CAREFUL = lambda *a: check.careful(int(sys.argv[2]), *a)
         main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 3, sys.argv[4] if len(sys.argv) > 4 else None)

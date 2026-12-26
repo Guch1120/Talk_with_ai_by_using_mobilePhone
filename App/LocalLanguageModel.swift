@@ -745,18 +745,14 @@ actor LocalLanguageModel {
         let line: @Sendable (String) async throws -> String = { note in
             try await self.robotLine(runtime, instructions, history, "\(Self.dated(text, ToolCallDialect.formattedCurrentDate()))\n（\(note)）")
         }
-        let acknowledgement = Task {
-            try await line("あなたはこの頼みを、ロボットの体で今から始めます。引き受けたことだけを、短い一言で言ってください。結果や、まだしていないことの報告は言わないでください。")
-        }
-        defer { acknowledgement.cancel() }
-
         let speech = RobotSpeech(onPartialText: onPartialText, onPhrase: onPhrase)
         let turns = history.suffix(3).map { (user: String($0.user.prefix(200)), assistant: String($0.assistant.suffix(200))) }
         let result = try await robot.run(text, turns, runtime.tasks.brain(judges: judges), { event in
             switch event {
-            case .willAct:
+            case .willAct(let understood):
                 onStatus?("ロボットが動いています")
-                if let words = try? await acknowledgement.value { speech.say(words) }
+                // Said before it moves, so that the user can stop it if it has misunderstood.
+                if let words = try? await line("あなたはこの頼みを、ロボットの体で今から始めます。理解したこと: \(understood)。何をどうするつもりかを、物と相手の名前を入れて、短い一言で言ってください。まだしていないことを、したようには言わないでください。") { speech.say(words) }
             case .says(let words): speech.say(words)
             }
         })

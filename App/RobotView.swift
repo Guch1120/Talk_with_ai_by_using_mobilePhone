@@ -4,7 +4,8 @@ import SwiftUI
 struct RobotCompanion: Sendable {
     enum Event: Sendable {
         /// The first plan is made and the robot is about to move.
-        case willAct
+        /// What it has understood and is about to do.
+        case willAct(String)
         /// Words of the plan for the user.
         case says(String)
     }
@@ -164,7 +165,10 @@ final class RobotDemo: ObservableObject {
             request: request, conversation: Array(conversation.suffix(max(1, openQuestions))), before: before, told: told, body: home, stopsAtQuestion: true, think: think
         ) { [weak self] event in
             guard let self else { return }
-            if case .planned(let round) = event, round.judgement == "できる", await self.isFirstPlan { await onEvent(.willAct) }
+            if case .planned(let round) = event, round.judgement == "できる", await self.isFirstPlan {
+                let steps = round.plan.filter { $0.action != .move }.map(Self.label).joined(separator: "、")
+                await onEvent(.willAct(round.reason + (steps.isEmpty ? "" : "（\(steps)）")))
+            }
             await self.handle(event, home: home)
             if case .performed(let done) = event, done.error == nil, done.step.target == home.user, done.step.action == .say || done.step.action == .ask {
                 await onEvent(.says(done.step.text))

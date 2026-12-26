@@ -19,11 +19,6 @@ def glance(port, *a):
     """One word. -> how much more likely "まだ" is than "全部" """
     d = ask(port, story(*a) + "\n\n頼みは全部果たされましたか。「全部」か「まだ」だけで答えてください。", 1, None, 20)["logprobs"]["content"][0]["top_logprobs"]
     p = {x["token"].strip(): x["logprob"] for x in reversed(d)}; return p.get("まだ", -25.) - p.get("全部", -25.)
-def careful(port, *a):
-    """First what the request asks for, one by one, then whether each is so. -> what is missing, or None"""
-    d = ask(port, story(*a) + "\n\n頼みに含まれることを1つずつ取り出し（物が複数なら1つずつ、条件や禁止も）、今の状態と見比べて「済み」か「まだ」を書いてください。", 200,
-            'root ::= item ("\\n" item){0,5}\nitem ::= "- " [^\\n:]{2,40} ": " ("済み" | "まだ")')["message"]["content"]
-    left = [x[2:].rsplit(":", 1)[0] for x in d.split("\n") if x.endswith("まだ")]; return "、".join(left) or None, d
 AIM = """あなたは家庭用ロボットへの頼みを読み、頼みが果たされたとき、家のそれぞれの物がどこにあるはずかを答える係です。
 すべての物について、動かす必要があれば行き先（部屋か人）を、頼みに関係なければ「そのまま」と答えます。
 - 「持ってきて」「ちょうだい」の行き先はユーザー。人に渡す物の行き先はその人
@@ -66,16 +61,22 @@ ALL = """家庭用ロボットへの頼みの言葉を読み、対象の決ま�
 - 全部: ある種類や場所に当てはまる物や人を、残らず対象にする頼み。いくつあるかは言われておらず、探して漏れなく集める必要がある
 - 特定: 名前を挙げた物や人だけ、1つだけ、選んだ物だけが対象。お礼や雑談、質問も特定に入れる
 「全部」か「特定」だけを出力してください。"""
-def wants_all(port, request, history=()):
-    """One question, one word. -> how much more likely "全部" is than "特定" (above 2: yes)"""
-    body = dict(messages=[dict(role="system", content=ALL), dict(role="user", content="".join(f"ユーザー: {a}\nロボット: {b}\n" for a, b in history) + f"ユーザー: {request}\n\n判定:")], temperature=0, max_tokens=1,
+CARE = """家庭用ロボットへの頼みを読み、同じ種類の物がいくつか見つかったときにどうするかを判定します。
+- 任せる: どれを持っていってもよい、1つあれば足りる、または全部が対象。ふつうの頼みはこちら
+- 確かめる: 話している人には決まった1つがある、取り違えると困ると言っている。なのに、どれなのかは言葉から分からない
+「任せる」か「確かめる」だけを出力してください。"""
+def one_word(port, rules, yes, no, request, history=()):
+    """One question, one word. -> how much more likely `yes` is than `no`"""
+    body = dict(messages=[dict(role="system", content=rules), dict(role="user", content="".join(f"ユーザー: {a}\nロボット: {b}\n" for a, b in history) + f"ユーザー: {request}\n\n判定:")], temperature=0, max_tokens=1,
                 logprobs=True, top_logprobs=20, chat_template_kwargs=dict(enable_thinking=False), lora=[dict(id=0, scale=0.)])
     d = json.load(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=200))["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
     p = {}
     for x in d:
-        for v in ("全部", "特定"):
+        for v in (yes, no):
             if x["token"].strip() and v.startswith(x["token"].strip()): p.setdefault(v, x["logprob"])
-    return p.get("全部", -25.) - p.get("特定", -25.)
+    return p.get(yes, -25.) - p.get(no, -25.)
+def wants_all(port, request, history=()): return one_word(port, ALL, "全部", "特定", request, history)  # above 2: yes
+def careful(port, request, history=()): return one_word(port, CARE, "確かめる", "任せる", request, history) > 1.5
 def leftover(port, request, history, first, report, belief, w, visit):
     """Before the robot stops: were really all of them brought? It looks into the other rooms, then compares. -> what is left, or None"""
     if wants_all(port, request, history) <= 2: return None

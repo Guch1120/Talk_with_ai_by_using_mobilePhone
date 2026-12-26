@@ -210,10 +210,16 @@ final class LLMTaskContext: @unchecked Sendable {
                 )
             }
         }
-        return RobotPlanner.Think(plan: ask(adapted: true), read: ask(adapted: false)) { request, conversation in
-            let score = await judges.score(.all, prompt: LLMJudge.allPrompt(request: request, conversation: conversation), label: request, timeoutMs: 3000)
-            return (score ?? 0) > LLMJudge.allMinScore
+        func judge(_ question: LLMJudge.Question, above limit: Float) -> RobotPlanner.Think.Judge {
+            { request, conversation in
+                let score = await judges.score(question, prompt: LLMJudge.requestPrompt(request: request, conversation: conversation), label: request, timeoutMs: 3000)
+                return (score ?? 0) > limit
+            }
         }
+        return RobotPlanner.Think(
+            plan: ask(adapted: true), read: ask(adapted: false),
+            wantsAll: judge(.all, above: LLMJudge.allMinScore), isCareful: judge(.careful, above: LLMJudge.carefulMinScore)
+        )
     }
 
     private func fill(_ batch: inout llama_batch, _ i: Int, _ token: llama_token, _ position: Int, last: Bool) {

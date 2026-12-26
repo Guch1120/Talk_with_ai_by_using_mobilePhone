@@ -24,6 +24,7 @@ final class LLMJudge: @unchecked Sendable {
         case reaction = 1
         case action = 2
         case all = 3
+        case careful = 4
 
         // Gemma 4 E2B on held-out examples: 19 of 20 utterances right for search, 31-32 of 32 interjections for reaction
         // (from a score of 2, `reactionMinScore`).
@@ -43,6 +44,14 @@ final class LLMJudge: @unchecked Sendable {
                 - 発言: AIに何かを求めている。質問、指示、話し方への注文、聞き返し、不満、反対、自分の話や予定、自分の好み
                 迷ったら「発言」にしてください。
                 「相槌」か「発言」だけを出力してください。
+                """
+            // Gemma 4 E4B: 17 of 18 new examples right at a limit of 1.5.
+            case .careful:
+                return """
+                家庭用ロボットへの頼みを読み、同じ種類の物がいくつか見つかったときにどうするかを判定します。
+                - 任せる: どれを持っていってもよい、1つあれば足りる、または全部が対象。ふつうの頼みはこちら
+                - 確かめる: 話している人には決まった1つがある、取り違えると困ると言っている。なのに、どれなのかは言葉から分からない
+                「任せる」か「確かめる」だけを出力してください。
                 """
             // Gemma 4 E4B: 20 of 20 new examples right at a limit of 2.
             case .all:
@@ -69,6 +78,7 @@ final class LLMJudge: @unchecked Sendable {
             case .reaction: "相槌"
             case .action: "行動"
             case .all: "全部"
+            case .careful: "確かめる"
             }
         }
 
@@ -78,6 +88,7 @@ final class LLMJudge: @unchecked Sendable {
             case .reaction: "発言"
             case .action: "会話"
             case .all: "特定"
+            case .careful: "任せる"
             }
         }
     }
@@ -93,8 +104,9 @@ final class LLMJudge: @unchecked Sendable {
 
     static let actionMinScore: Float = 1
     static let allMinScore: Float = 2
+    static let carefulMinScore: Float = 1.5
 
-    static func allPrompt(request: String, conversation: [(user: String, assistant: String)]) -> String {
+    static func requestPrompt(request: String, conversation: [(user: String, assistant: String)]) -> String {
         conversation.map { "ユーザー: \($0.user)\nロボット: \($0.assistant)\n" }.joined() + "ユーザー: \(request)\n\n判定:"
     }
 

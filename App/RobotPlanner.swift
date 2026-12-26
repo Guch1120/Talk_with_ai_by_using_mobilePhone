@@ -151,6 +151,24 @@ struct RobotBelief: Sendable {
         return out.joined(separator: "\n")
     }
 
+    /// The things that the user's word fits just as well, if there are several: "タオル" fits both towels.
+    func alike(_ name: String, request: String, body: RobotBody) -> (things: [String], word: String)? {
+        guard let thing = find(name, rooms: body.rooms).thing else { return nil }
+        let letters = Array(thing)
+        var parts: [String] = []
+        for i in letters.indices { for j in i..<letters.count { parts.append(String(letters[i...j])) } }
+        parts = parts.filter { request.contains($0) }.sorted { $0.count > $1.count }
+        var out = [thing], word = ""
+        for other in things.map(\.name) where other != thing {
+            guard let common = parts.first(where: { other.contains($0) }), common.count >= 2 || common == thing else { continue }
+            // The request has the whole name of only this one.
+            if request.contains(thing), !other.contains(thing) { continue }
+            out.append(other)
+            word = common
+        }
+        return out.count > 1 ? (out, word) : nil
+    }
+
     /// The thing the model means: "水" is the 水のペットボトル if nothing else fits.
     func find(_ name: String, rooms: [String]) -> (thing: String?, problem: String?) {
         let known = things.map(\.name)
@@ -216,8 +234,11 @@ struct RobotPlanner: Sendable {
         var plan: Ask
         /// The same without what was learned for planning.
         var read: Ask?
+        typealias Judge = @Sendable (_ request: String, _ conversation: [(user: String, assistant: String)]) async -> Bool
         /// Whether a request means everything that fits, so that the robot has to make sure that none is left.
-        var wantsAll: (@Sendable (_ request: String, _ conversation: [(user: String, assistant: String)]) async -> Bool)?
+        var wantsAll: Judge?
+        /// Whether the user means a certain one without saying which, and a mix-up would be bad.
+        var isCareful: Judge?
 
         func callAsFunction(_ system: String, _ user: String, _ grammar: String) async throws -> Thought { try await plan(system, user, grammar) }
     }
@@ -449,7 +470,21 @@ struct RobotPlanner: Sendable {
         let instructions = system(body)
         let lastThing = before.last { $0.action == .pick }?.target
         var rounds: [Round] = [], done: [String] = [], worked: Set<String> = []
-        var failures: [String: Int] = [:], asked = false, checks = 0
+        var failures: [String: Int] = [:], asked = false, checks = 0, careful: Bool?
+
+        func visitUnseenRooms() async throws -> [PerformedStep] {
+            var out: [PerformedStep] = []
+            for place in belief.unseenRooms(body.rooms) where belief.closedRooms[place] == nil {
+                try Task.checkCancellation()
+                let step = RobotStep(action: .move, target: place, isAutomatic: true)
+                let error = await body.perform(step), seen = await body.observe()
+                if error != nil, seen.room != place { belief.noteClosed(place) }
+                belief.update(seen, fridge: body.fridge, fridgeRoom: body.fridgeRoom)
+                out.append(PerformedStep(step: step, error: error, after: seen))
+                await onEvent?(.performed(out[out.count - 1]))
+            }
+            return out
+        }
 
         /// Before the robot stops: looks into the other rooms and compares. Returns what is left to do.
         func leftover() async throws -> String? {
@@ -465,18 +500,9 @@ struct RobotPlanner: Sendable {
             var wanted = try await goals()
             // Nothing to carry, only to look or to tell.
             if wanted.isEmpty { return nil }
-            let rooms = belief.unseenRooms(body.rooms).filter { belief.closedRooms[$0] == nil }
-            for place in rooms {
-                try Task.checkCancellation()
-                let step = RobotStep(action: .move, target: place, isAutomatic: true)
-                let error = await body.perform(step), seen = await body.observe()
-                if error != nil, seen.room != place { belief.noteClosed(place) }
-                belief.update(seen, fridge: body.fridge, fridgeRoom: body.fridgeRoom)
-                let performed = PerformedStep(step: step, error: error, after: seen)
-                rounds[rounds.count - 1].performed.append(performed)
-                await onEvent?(.performed(performed))
-            }
-            if !rooms.isEmpty { wanted = try await goals() }
+            let looks = try await visitUnseenRooms()
+            rounds[rounds.count - 1].performed += looks
+            if !looks.isEmpty { wanted = try await goals() }
             let left = RobotChecker.missing(wanted, belief: belief, body: body)
             return left.isEmpty ? nil : left.map { "\($0.thing)がまだ\(belief.place(of: $0.thing) ?? "どこか")にある。\($0.place)に運ぶ" }.joined(separator: "、")
         }
@@ -504,8 +530,24 @@ struct RobotPlanner: Sendable {
             let repeated = !plan.isEmpty && plan.allSatisfy { worked.contains($0.line) }
             var news = false, question = false
 
-            for step in plan {
+            for planned in plan {
+                var step = planned
                 if step.action == .say, worked.contains(step.line) { continue }
+                if step.action == .pick, belief.holding == nil {
+                    if careful == nil { careful = await think.isCareful?(request, conversation) ?? false }
+                    if careful == true {
+                        // How many there are is not known before the search: look everywhere first, then ask if several fit.
+                        careful = false
+                        var several = belief.alike(step.target, request: request, body: body)
+                        if several == nil {
+                            round.performed += try await visitUnseenRooms()
+                            several = belief.alike(step.target, request: request, body: body)
+                        }
+                        if let several {
+                            step = RobotStep(action: .ask, target: body.user, text: "\(several.word)は、\(several.things.joined(separator: "と"))があります。どれにしますか？")
+                        }
+                    }
+                }
                 func act(_ action: RobotStep) async throws {
                     try Task.checkCancellation()
                     let held = belief.holding
