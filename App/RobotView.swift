@@ -22,8 +22,8 @@ struct RobotCompanion: Sendable {
     ) async throws -> Result
 
     let run: Run
-    /// Whether the robot has moved in the last minute or so.
-    let hasJustActed: @Sendable () async -> Bool
+    /// What it was asked for and did in the last minute or so.
+    let lastAction: @Sendable () async -> (request: String, did: String)?
 }
 
 /// Collects what is said during an action: each piece goes to the speech synthesis at once.
@@ -77,12 +77,19 @@ final class RobotDemo: ObservableObject {
     @Published var joinsConversation = UserDefaults.standard.bool(forKey: "robot.joinsConversation") {
         didSet { UserDefaults.standard.set(joinsConversation, forKey: Self.joinsKey) }
     }
+    /// Names of the home, for the speech recognition: "ケン" was heard as a sword.
+    var names: [String] {
+        let usual = RobotHomeSimulator.World.usual
+        return Set(usual.things.map(\.name) + usual.people.keys).subtracting(["ユーザー"]).sorted()
+    }
     private var home: RobotHomeSimulator?
     private var known: (things: [(name: String, place: String)], people: [String: String])?
     private var before: [RobotStep] = []
     /// Questions in a row that the user is still answering.
     private var openQuestions = 0
-    fileprivate(set) var lastActed: Date?
+    private var lastActed: Date?
+    /// What it has done for the last request, as far as it got.
+    private var deeds: [String] = []
 
     enum Mishap: String, CaseIterable, Identifiable {
         case none = "なし", moved = "物と人が違う部屋にいる", slip = "つかみ損ねる", stuck = "冷蔵庫の扉が固い", blocked = "寝室に入れない"
@@ -133,7 +140,7 @@ final class RobotDemo: ObservableObject {
         guard joinsConversation else { return nil }
         return RobotCompanion(
             run: { request, conversation, think, onEvent in try await RobotDemo.shared.converse(request, conversation, think, onEvent) },
-            hasJustActed: { await RobotDemo.shared.lastActed.map { Date().timeIntervalSince($0) < 90 } ?? false }
+            lastAction: { await RobotDemo.shared.recentAction }
         )
     }
 
@@ -144,7 +151,13 @@ final class RobotDemo: ObservableObject {
         before = []
         openQuestions = 0
         lastActed = nil
+        deeds = []
         show(RobotHomeSimulator(world: mishap.world))
+    }
+
+    private var recentAction: (request: String, did: String)? {
+        guard openQuestions == 0, let lastActed, Date().timeIntervalSince(lastActed) < 90, !deeds.isEmpty else { return nil }
+        return (request, deeds.suffix(6).joined(separator: "、"))
     }
 
     func clearLog() { if !isRunning { entries = [] } }
@@ -159,6 +172,7 @@ final class RobotDemo: ObservableObject {
         self.home = home
         self.request = request
         entries = []
+        deeds = []
         isRunning = true
         defer {
             lastActed = Date()
@@ -176,6 +190,7 @@ final class RobotDemo: ObservableObject {
                 await onEvent(.willAct(round.reason + (steps.isEmpty ? "" : "（\(steps)）")))
             }
             await self.handle(event, home: home)
+            if case .performed(let done) = event, done.error == nil, done.step.action != .move { await self.note(done.step) }
             if case .performed(let done) = event, done.error == nil, done.step.target == home.user, done.step.action == .say || done.step.action == .ask {
                 await onEvent(.says(done.step.text))
             }
@@ -198,6 +213,8 @@ final class RobotDemo: ObservableObject {
             summary: ((lines.isEmpty ? ["- 何もしなかった。もう済んでいた"] : lines).suffix(12) + (outcome.finished ? [] : ["- 頼みは、まだ終わっていない"])).joined(separator: "\n")
         )
     }
+
+    private func note(_ step: RobotStep) { deeds.append(Self.label(step)) }
 
     private var isFirstPlan: Bool { !entries.contains { $0.kind == .thought } }
 

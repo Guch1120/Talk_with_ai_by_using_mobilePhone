@@ -163,6 +163,9 @@ struct RobotBelief: Sendable {
             guard let common = parts.first(where: { other.contains($0) }), common.count >= 2 || common == thing else { continue }
             // The request has the whole name of only this one.
             if request.contains(thing), !other.contains(thing) { continue }
+            // "赤" is enough for the red towel, unless the word that belongs to the other one was said as well.
+            func ownSign(_ a: String, _ b: String) -> Bool { a.unicodeScalars.contains { $0.value > 0x30FF && !b.unicodeScalars.contains($0) && request.unicodeScalars.contains($0) } }
+            if ownSign(thing, other), !ownSign(other, thing) { continue }
             out.append(other)
             word = common
         }

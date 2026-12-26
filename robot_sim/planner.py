@@ -196,6 +196,8 @@ def alike(thing, request, belief):
         parts = [thing[i:j] for i in range(len(thing)) for j in range(i + 1, len(thing) + 1) if thing[i:j] in n and thing[i:j] in request]
         common = max(parts, key=len, default="")
         # "タオル" fits both towels. Not if the request has the whole name of only one of them, or a single character in common.
+        own = lambda a, b: any(ord(c) > 0x30FF and c not in b and c in request for c in a)  # "赤" is enough for the red towel
+        if own(thing, n) and not own(n, thing): continue
         if (len(common) >= 2 or common == thing) and not (thing in request and thing not in n): out.append(n); word = common
     return out, word
 

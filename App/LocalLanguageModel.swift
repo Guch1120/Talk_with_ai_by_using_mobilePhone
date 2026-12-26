@@ -734,8 +734,18 @@ actor LocalLanguageModel {
             label: text, timeoutMs: 1200
         )
         try Task.checkCancellation()
-        let limit = await robot.hasJustActed() ? LLMJudge.actionMinScoreAfterActing : LLMJudge.actionMinScore
-        guard let judged, judged >= limit else { return nil }
+        // A few words after the robot has moved may correct it. When that is not clear, it asks instead of guessing.
+        var correction: Float = -.infinity, last: (request: String, did: String)?
+        if let recent = await robot.lastAction() {
+            last = recent
+            correction = await judges.score(
+                .correction, prompt: LLMJudge.correctionPrompt(text: text, request: recent.request, did: recent.did), label: text, timeoutMs: 1200
+            ) ?? -.infinity
+            try Task.checkCancellation()
+        }
+        let isRequest = correction >= LLMJudge.correctionMinScore || (judged ?? -.infinity) >= LLMJudge.actionMinScore
+        let isUnclear = !isRequest && abs(correction) < LLMJudge.correctionMinScore
+        guard isRequest || isUnclear else { return nil }
         onStatus?("行動を考えています")
 
         // The same beginning as every other reply, so that its cache stays useful.
@@ -747,6 +757,10 @@ actor LocalLanguageModel {
             try await self.robotLine(runtime, instructions, history, "\(Self.dated(text, ToolCallDialect.formattedCurrentDate()))\n（\(note)）")
         }
         let speech = RobotSpeech(onPartialText: onPartialText, onPhrase: onPhrase)
+        if isUnclear, let last {
+            speech.say(try await line("あなたはロボットの体で「\(last.request)」という頼みに応えて、次のことをしたところです: \(last.did)。相手の今の言葉は、その頼みを言い直したのかもしれません。やり直してほしいのかを、物や相手の名前を入れて、短い一言で確かめてください。まだ何も動かしていません。"))
+            return speech.text
+        }
         let turns = history.suffix(3).map { (user: String($0.user.prefix(200)), assistant: String($0.assistant.suffix(200))) }
         let result = try await robot.run(text, turns, runtime.tasks.brain(judges: judges), { event in
             switch event {

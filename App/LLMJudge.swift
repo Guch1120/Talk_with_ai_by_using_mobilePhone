@@ -25,6 +25,7 @@ final class LLMJudge: @unchecked Sendable {
         case action = 2
         case all = 3
         case careful = 4
+        case correction = 5
 
         // Gemma 4 E2B on held-out examples: 19 of 20 utterances right for search, 31-32 of 32 interjections for reaction
         // (from a score of 2, `reactionMinScore`).
@@ -44,6 +45,14 @@ final class LLMJudge: @unchecked Sendable {
                 - 発言: AIに何かを求めている。質問、指示、話し方への注文、聞き返し、不満、反対、自分の話や予定、自分の好み
                 迷ったら「発言」にしてください。
                 「相槌」か「発言」だけを出力してください。
+                """
+            // Gemma 4 E4B: 11 of 12 corrections above 7, one at 0.1; 14 other remarks below -8.
+            case .correction:
+                return """
+                家庭用ロボットが、頼まれたことを始めた、または終えたところです。そのあとの相手の言葉が、その頼みを直すものかを判定します。
+                - 訂正: 渡す相手、物、場所、数などを言い直している。違う、間違えた、そっちじゃない、もう一つの方、など。相手や物の名前だけを言い直す短い言葉も入る
+                - 別: お礼、感想、相槌、世間話、質問、まったく新しい頼み
+                「訂正」か「別」だけを出力してください。
                 """
             // Gemma 4 E4B: 17 of 18 new examples right at a limit of 1.5.
             case .careful:
@@ -79,6 +88,7 @@ final class LLMJudge: @unchecked Sendable {
             case .action: "行動"
             case .all: "全部"
             case .careful: "確かめる"
+            case .correction: "訂正"
             }
         }
 
@@ -89,6 +99,7 @@ final class LLMJudge: @unchecked Sendable {
             case .action: "会話"
             case .all: "特定"
             case .careful: "任せる"
+            case .correction: "別"
             }
         }
     }
@@ -103,8 +114,12 @@ final class LLMJudge: @unchecked Sendable {
     }
 
     static let actionMinScore: Float = 1
-    /// Right after the robot acted, a short remark is more often a correction: "ごめん、お母さんやった" scored 0.5, small talk below -2.
-    static let actionMinScoreAfterActing: Float = 0
+    /// Above: the user corrects what the robot has just done. Down to the negative of it: better ask.
+    static let correctionMinScore: Float = 4
+
+    static func correctionPrompt(text: String, request: String, did: String) -> String {
+        "頼み: \(request)\nロボットがしたこと: \(did)\n相手の言葉: \(text)\n\n判定:"
+    }
     static let allMinScore: Float = 2
     static let carefulMinScore: Float = 1.5
 

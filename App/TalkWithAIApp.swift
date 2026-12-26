@@ -1316,7 +1316,7 @@ final class AudioProbe: ObservableObject {
             return RecognitionHints.words(
                 // Not the user's transcripts: a word heard wrong once would be favoured from then on.
                 texts: turns.map(\.assistant) + [self.reply]
-            )
+            ) + (RobotDemo.shared.joinsConversation ? RobotDemo.shared.names : [])
         }
         cascadeFullDuplexEngine.judgeReaction = { [weak self] text in
             guard let self else { return nil }
@@ -1535,11 +1535,28 @@ final class AudioProbe: ObservableObject {
         guard isCascadeFullDuplexActive else { return }
 
         // The robot is moving: a "yes" or "thanks" does not stop it, anything else does.
-        if !isRemark, RobotDemo.shared.isRunning, case .text(let live, _) = utterance, !live.isEmpty {
+        if !isRemark, RobotDemo.shared.isRunning {
             let turn = cascadeFullDuplexTurnGeneration
             cascadeFullDuplexEngine.setAIBusy(true)
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let live: String
+                var heard = utterance
+                switch utterance {
+                case .text(let text, _): live = text
+                case .pcm16k(let pcm):
+                    live = await self.improvedTranscript(live: "", pcm16k: pcm)
+                    heard = .text(live, pcm16k: pcm)
+                }
+                guard self.isCascadeFullDuplexActive, self.cascadeFullDuplexTurnGeneration == turn else { return }
+                // A noise, or words that nobody could make out: no reason to stop.
+                if live.isEmpty {
+                    if !RobotDemo.shared.isRunning, !self.isStandaloneBusy {
+                        self.cascadeFullDuplexEngine.setAIBusy(false)
+                        self.cascadeFullDuplexState = .listening
+                    }
+                    return
+                }
                 let spoken = self.cascadeFullDuplexSpokenSoFar
                 let score = await self.languageModel.judges.score(
                     .reaction, prompt: LLMJudge.reactionPrompt(text: live, aiText: spoken.isEmpty ? self.reply : spoken), label: live, timeoutMs: 700
@@ -1556,7 +1573,7 @@ final class AudioProbe: ObservableObject {
                     }
                     return
                 }
-                self.handleCascadeFullDuplexUtterance(utterance, isRemark: true)
+                self.handleCascadeFullDuplexUtterance(heard, isRemark: true)
             }
             return
         }
