@@ -734,7 +734,8 @@ actor LocalLanguageModel {
             label: text, timeoutMs: 1200
         )
         try Task.checkCancellation()
-        guard let judged, judged >= LLMJudge.actionMinScore else { return nil }
+        let limit = await robot.hasJustActed() ? LLMJudge.actionMinScoreAfterActing : LLMJudge.actionMinScore
+        guard let judged, judged >= limit else { return nil }
         onStatus?("行動を考えています")
 
         // The same beginning as every other reply, so that its cache stays useful.

@@ -103,6 +103,8 @@ final class LLMJudge: @unchecked Sendable {
     }
 
     static let actionMinScore: Float = 1
+    /// Right after the robot acted, a short remark is more often a correction: "ごめん、お母さんやった" scored 0.5, small talk below -2.
+    static let actionMinScoreAfterActing: Float = 0
     static let allMinScore: Float = 2
     static let carefulMinScore: Float = 1.5
 

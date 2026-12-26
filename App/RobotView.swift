@@ -22,6 +22,8 @@ struct RobotCompanion: Sendable {
     ) async throws -> Result
 
     let run: Run
+    /// Whether the robot has moved in the last minute or so.
+    let hasJustActed: @Sendable () async -> Bool
 }
 
 /// Collects what is said during an action: each piece goes to the speech synthesis at once.
@@ -80,6 +82,7 @@ final class RobotDemo: ObservableObject {
     private var before: [RobotStep] = []
     /// Questions in a row that the user is still answering.
     private var openQuestions = 0
+    fileprivate(set) var lastActed: Date?
 
     enum Mishap: String, CaseIterable, Identifiable {
         case none = "なし", moved = "物と人が違う部屋にいる", slip = "つかみ損ねる", stuck = "冷蔵庫の扉が固い", blocked = "寝室に入れない"
@@ -128,9 +131,10 @@ final class RobotDemo: ObservableObject {
 
     var companion: RobotCompanion? {
         guard joinsConversation else { return nil }
-        return RobotCompanion { request, conversation, think, onEvent in
-            try await RobotDemo.shared.converse(request, conversation, think, onEvent)
-        }
+        return RobotCompanion(
+            run: { request, conversation, think, onEvent in try await RobotDemo.shared.converse(request, conversation, think, onEvent) },
+            hasJustActed: { await RobotDemo.shared.lastActed.map { Date().timeIntervalSince($0) < 90 } ?? false }
+        )
     }
 
     func resetHome() {
@@ -139,6 +143,7 @@ final class RobotDemo: ObservableObject {
         known = nil
         before = []
         openQuestions = 0
+        lastActed = nil
         show(RobotHomeSimulator(world: mishap.world))
     }
 
@@ -156,6 +161,7 @@ final class RobotDemo: ObservableObject {
         entries = []
         isRunning = true
         defer {
+            lastActed = Date()
             isRunning = false
             isThinking = false
         }

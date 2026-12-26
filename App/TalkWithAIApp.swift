@@ -1531,8 +1531,35 @@ final class AudioProbe: ObservableObject {
         }
     }
 
-    private func handleCascadeFullDuplexUtterance(_ utterance: FullDuplexUtterance) {
+    private func handleCascadeFullDuplexUtterance(_ utterance: FullDuplexUtterance, isRemark: Bool = false) {
         guard isCascadeFullDuplexActive else { return }
+
+        // The robot is moving: a "yes" or "thanks" does not stop it, anything else does.
+        if !isRemark, RobotDemo.shared.isRunning, case .text(let live, _) = utterance, !live.isEmpty {
+            let turn = cascadeFullDuplexTurnGeneration
+            cascadeFullDuplexEngine.setAIBusy(true)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let spoken = self.cascadeFullDuplexSpokenSoFar
+                let score = await self.languageModel.judges.score(
+                    .reaction, prompt: LLMJudge.reactionPrompt(text: live, aiText: spoken.isEmpty ? self.reply : spoken), label: live, timeoutMs: 700
+                )
+                guard self.isCascadeFullDuplexActive, self.cascadeFullDuplexTurnGeneration == turn else { return }
+                if let score, score >= self.cascadeFullDuplexEngine.tuningParams.reactionMinScore {
+                    if RobotDemo.shared.isRunning {
+                        self.cascadeFullDuplexState = .aiThinking
+                        self.standaloneStatus = "相槌と判断して、動作を続けています"
+                    } else {
+                        // It finished meanwhile: there is nothing left to say to a "yes".
+                        self.cascadeFullDuplexEngine.setAIBusy(self.isStandaloneBusy)
+                        if !self.isStandaloneBusy { self.cascadeFullDuplexState = .listening }
+                    }
+                    return
+                }
+                self.handleCascadeFullDuplexUtterance(utterance, isRemark: true)
+            }
+            return
+        }
 
         cascadeFullDuplexTurnTask?.cancel()
         cascadeFullDuplexTurnGeneration &+= 1
