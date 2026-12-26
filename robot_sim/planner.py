@@ -7,10 +7,11 @@ Differences from robot_sim.py / recovery.py, all for a small model on a phone:
 - a failure must be explained ("考え") before the next plan
 
     python3 planner.py                          check the test itself
-    python3 planner.py NAME PORT [SEEDS] [SET]  write results/planner/NAME.json (SET: known, surprise, held, usual, odd)
+    python3 planner.py NAME PORT [SEEDS] [SET]  write results/planner/NAME.json (SET: known, surprise, held, usual, odd, fresh)
 """
 import copy, json, os, re, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
+import fresh
 import recovery as rc
 import robot_sim as rs
 import unknown as un
@@ -23,7 +24,7 @@ SYSTEM = open(os.path.join(HERE, "planner_prompt.txt"), encoding="utf-8").read()
 NAMES = {"people": list(rs.W0["people"]), "rooms": rs.ROOMS}
 
 # The model first names the situation in one line, then picks one of these judgements, then plans accordingly.
-FIELD = {"start": "ユーザーが本当に必要としている物や結果", "failed": "失敗の原因", "progress": "結果と残っていること"}
+FIELD = {"start": "本当に必要な物や結果と、守る条件", "failed": "失敗の原因", "progress": "結果と残っていること"}
 CAN, CANNOT, ASK, REPLY_ONLY = "できる", "できない", "聞かないと決められない", "返事だけでよい"
 CHOICES = {"start": (CAN, CANNOT, ASK, REPLY_ONLY), "failed": ("もう一度試す", "別の場所を探す", "別のやり方をする", "あきらめて伝える"), "progress": ("まだ終わっていない", "全部終わった")}
 TELL = {CANNOT, REPLY_ONLY, "あきらめて伝える"}
@@ -32,21 +33,27 @@ def phase(done):
     return "start" if not done else "failed" if "→ 失敗" in done[-1] else "progress"
 
 def choices(kind, may_ask, same_failure, rooms_left, shut_out=False):
-    if kind == "failed" and shut_out: return ["あきらめて伝える"]  # the way is shut and nothing suggests the thing is elsewhere
     """Drops what cannot help any more: a second question, one more try after repeated failures."""
+    if kind == "failed" and shut_out: return ["あきらめて伝える"]  # the way is shut and nothing suggests the thing is elsewhere
     out = [c for c in CHOICES[kind] if c != ASK or may_ask]
     if kind == "failed" and same_failure >= 2: out.remove("もう一度試す")
     if kind == "failed" and same_failure >= 3: out.remove("別のやり方をする")
     if kind == "failed" and not rooms_left: out.remove("別の場所を探す")
     return out
 
-def grammar(options, kind):
+def grammar(options, kind, belief, w):
+    """One hand: a pick is followed by a give or put before the next pick. Only things that may exist can be picked."""
     word = lambda items: "(" + " | ".join(json.dumps(x, ensure_ascii=False) for x in items) + ")"
     follow = {ASK: '"ask " text', "全部終わった": '"done"', **{x: '"say ユーザー " text "\\ndone"' for x in TELL}}
+    names = [n for n, at in belief.obj.items() if at not in w["people"] and at != "手"]
+    pick = [word(names)] * bool(names) + ["[^\\n ]{1,16}"] * bool(belief.unseen() or not names)
+    steps = '(mid "\\n"){0,3} drop ("\\n" act){0,8}' if w["hand"] else 'act ("\\n" act){0,9}'
     return "\n".join([
         f'root ::= "{FIELD[kind]}: " [^\\n]{{1,{THINK}}} "\\n判断: " (' + " | ".join(f'"{c}\\n計画:\\n" {follow.get(c, "steps")}' for c in options) + ")",
-        'steps ::= step ("\\n" step){0,9} ("\\ndone")?',
-        'step ::= "move " room | "open 冷蔵庫" | "close 冷蔵庫" | "pick " [^\\n ]{1,16} | "put " room | "give " person | "say " person " " text',
+        f'steps ::= {steps} ("\\ndone")?',
+        'act ::= "move " room | "open 冷蔵庫" | "close 冷蔵庫" | "say " person " " text | "pick " name "\\n" (mid "\\n"){0,3} drop',
+        'mid ::= "open 冷蔵庫" | "close 冷蔵庫" | "say " person " " text | "move " room',
+        'drop ::= "put " room | "give " person', "name ::= " + " | ".join(pick),
         "room ::= " + word(NAMES["rooms"]), "person ::= " + word(NAMES["people"]), "text ::= [^\\n]{1,60}"])
 
 def parse(text):
@@ -168,7 +175,7 @@ def episode(task, planner):
         why = rounds[-1]["error"] if rounds else None
         shut_out = bool(why) and "中に入れない" in why and failures.get(why, 0) >= 2 and bool(belief.told) and not belief.missing
         options = choices(phase(done), not questions, failures.get(why, 0), belief.unseen(), shut_out)
-        text, tokens, prompt_tokens, ms = planner(SYSTEM, prompt(history, request, done, belief, w, options), grammar(options, phase(done)))
+        text, tokens, prompt_tokens, ms = planner(SYSTEM, prompt(history, request, done, belief, w, options), grammar(options, phase(done), belief, w))
         why, plan, end = parse(text)
         if why: done.append(f"（{why}）")
         steps, error, news = [], None, False
@@ -216,6 +223,7 @@ def tasks():
     for i, x in enumerate(HELD): out["held", i] = ([], x[1], x[2], True, x[3], False)
     for home, i in un.TASKS:
         out[home, i] = (rs.C[i][1], rs.C[i][2], un.HOMES[home], False, lambda w, l, home=home, i=i: un.goal(home, i, w, l), i in un.ASKING_IS_RIGHT)
+    for i, (history, request, truth, told, goal) in enumerate(fresh.FRESH): out["fresh", i] = (history, request, truth, told, goal, False)
     return out
 
 def model(port, seed):

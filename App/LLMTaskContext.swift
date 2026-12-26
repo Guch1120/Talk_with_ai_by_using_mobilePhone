@@ -17,6 +17,9 @@ final class LLMTaskContext: @unchecked Sendable {
         var promptMs = 0.0
         var generateMs = 0.0
         var stoppedAtLimit = false
+        /// How often the LLM ran for the output, and how many tokens came from right guesses.
+        var evaluations = 0
+        var acceptedGuesses = 0
     }
 
     private static let contextTokens = 4096
@@ -29,14 +32,18 @@ final class LLMTaskContext: @unchecked Sendable {
     // Everything below is used on `queue` only.
     private var context: OpaquePointer?
     private var cached: [llama_token] = []
+    private let draft: LLMDraftModel?
+    private var drafter: LLMDrafter?
 
-    init(handle: LlamaModelHandle, format: @escaping @Sendable (String, String) -> String) {
+    init(handle: LlamaModelHandle, draft: LLMDraftModel? = nil, format: @escaping @Sendable (String, String) -> String) {
         self.handle = handle
         self.vocabulary = llama_model_get_vocab(handle.model)
         self.format = format
+        self.draft = draft
     }
 
     deinit {
+        drafter = nil
         if let context { llama_free(context) }
     }
 
@@ -70,6 +77,8 @@ final class LLMTaskContext: @unchecked Sendable {
         if cancelled.isSet { throw CancellationError() }
         let context = try self.context ?? makeContext()
         self.context = context
+        if drafter == nil, let draft { drafter = LLMDrafter(draft, target: context) }
+        drafter?.reset()
         let tokens = tokenize(format(system, user))
         guard !tokens.isEmpty, tokens.count + maxTokens <= Self.contextTokens else {
             throw ConversationError.message("計画用の入力が長すぎます（\(tokens.count)トークン）")
@@ -104,21 +113,39 @@ final class LLMTaskContext: @unchecked Sendable {
         let sampler = try Sampler(vocabulary: vocabulary, grammar: grammar, temperature: temperature, seed: seed)
         var written: [llama_token] = [], bytes: [UInt8] = []
         output.stoppedAtLimit = true
+        // Tokens the LLM has been given but not yet confirmed, and the place in the last batch to read next.
+        var guesses: [llama_token] = [], row: Int32 = -1
+        drafter?.keepState(at: -1)
         while written.count < maxTokens {
             if cancelled.isSet { throw CancellationError() }
-            guard let token = sampler.next(context) else { throw ConversationError.message("計画の生成に失敗しました") }
+            guard let token = sampler.next(context, row) else { throw ConversationError.message("計画の生成に失敗しました") }
             if llama_vocab_is_eog(vocabulary, token) {
                 output.stoppedAtLimit = false
                 break
             }
             sampler.accept(token)
             bytes += piece(token)
-            fill(&batch, 0, token, position, last: true)
-            batch.n_tokens = 1
-            try decode(batch, context)
-            position += 1
             written.append(token)
+            if let guess = guesses.first, guess == token {
+                guesses.removeFirst()
+                position += 1
+                row += 1
+                output.acceptedGuesses += 1
+                continue
+            }
+            // Wrong guesses leave the cache again.
+            if !guesses.isEmpty { llama_memory_seq_rm(memory, 0, llama_pos(position), -1) }
+            if row >= 0 { drafter?.keepState(at: row) }
+            guesses = drafter?.guess(after: token, at: position, limit: maxTokens - written.count) ?? []
+            fill(&batch, 0, token, position, last: true)
+            for (i, guess) in guesses.enumerated() { fill(&batch, i + 1, guess, position + i + 1, last: true) }
+            batch.n_tokens = Int32(guesses.count + 1)
+            try decode(batch, context)
+            output.evaluations += 1
+            position += 1
+            row = 0
         }
+        if !guesses.isEmpty { llama_memory_seq_rm(memory, 0, llama_pos(position), -1) }
         output.generateMs = (ProcessInfo.processInfo.systemUptime - prompted) * 1000
         output.outputTokens = written.count
         output.text = String(decoding: bytes, as: UTF8.self)
@@ -209,8 +236,8 @@ final class LLMTaskContext: @unchecked Sendable {
             if let grammar { llama_sampler_free(grammar) }
         }
 
-        func next(_ context: OpaquePointer) -> llama_token? {
-            guard let logits = llama_get_logits_ith(context, -1) else { return nil }
+        func next(_ context: OpaquePointer, _ row: Int32) -> llama_token? {
+            guard let logits = llama_get_logits_ith(context, row) else { return nil }
             guard let free = choose(logits, following: nil) else { return nil }
             guard let grammar else { return free }
             var one = llama_token_data(id: free, logit: 1, p: 0)

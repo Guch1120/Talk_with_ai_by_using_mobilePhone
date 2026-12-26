@@ -217,7 +217,7 @@ struct RobotPlanner: Sendable {
 
     private static func field(_ phase: Phase) -> String {
         switch phase {
-        case .start: "ユーザーが本当に必要としている物や結果"
+        case .start: "本当に必要な物や結果と、守る条件"
         case .failed: "失敗の原因"
         case .progress: "結果と残っていること"
         }
@@ -287,7 +287,8 @@ struct RobotPlanner: Sendable {
         return out.joined(separator: "\n\n")
     }
 
-    static func grammar(_ options: [String], phase: Phase, body: RobotBody) -> String {
+    /// One hand: a pick is followed by a give or put before the next pick. Only things that may exist can be picked.
+    static func grammar(_ options: [String], phase: Phase, belief: RobotBelief, body: RobotBody) -> String {
         func any(_ words: [String]) -> String { "(" + words.map { "\"\($0)\"" }.joined(separator: " | ") + ")" }
         let branches = options.map { option -> String in
             let steps: String
@@ -299,10 +300,17 @@ struct RobotPlanner: Sendable {
             }
             return "\"\(option)\\n計画:\\n\" \(steps)"
         }
+        let names = belief.things.filter { $0.place != RobotBelief.hand && (!body.people.contains($0.place) || belief.held.contains($0.name)) }.map(\.name)
+        let picks = (names.isEmpty ? [] : [any(names)]) + (names.isEmpty || !belief.unseenRooms(body.rooms).isEmpty ? ["[^\\n ]{1,16}"] : [])
+        let steps = belief.holding == nil ? #"act ("\n" act){0,9}"# : #"(mid "\n"){0,3} drop ("\n" act){0,8}"#
+        let fridge = "\"open \(body.fridge)\" | \"close \(body.fridge)\""
         return """
         root ::= "\(field(phase)): " [^\\n]{1,70} "\\n判断: " (\(branches.joined(separator: " | ")))
-        steps ::= step ("\\n" step){0,9} ("\\ndone")?
-        step ::= "move " room | "open \(body.fridge)" | "close \(body.fridge)" | "pick " [^\\n ]{1,16} | "put " room | "give " person | "say " person " " text
+        steps ::= \(steps) ("\\ndone")?
+        act ::= "move " room | \(fridge) | "say " person " " text | "pick " name "\\n" (mid "\\n"){0,3} drop
+        mid ::= \(fridge) | "say " person " " text | "move " room
+        drop ::= "put " room | "give " person
+        name ::= \(picks.joined(separator: " | "))
         room ::= \(any(body.rooms))
         person ::= \(any(body.people))
         text ::= [^\\n]{1,60}
@@ -394,7 +402,7 @@ struct RobotPlanner: Sendable {
             let thought = try await think(
                 instructions,
                 prompt(request: request, conversation: conversation, done: done, phase: phase, options: options, belief: belief, body: body),
-                grammar(options, phase: phase, body: body)
+                grammar(options, phase: phase, belief: belief, body: body)
             )
             let (reason, judgement, plan, saysDone) = parse(thought.text, user: body.user)
             var round = Round(reason: reason, judgement: judgement, plan: plan, thought: thought)

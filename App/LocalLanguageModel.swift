@@ -41,6 +41,8 @@ struct InstalledLLM: Identifiable, Sendable, Equatable {
     var id: String { url.lastPathComponent }
     var name: String { url.deletingPathExtension().lastPathComponent }
     var isProjector: Bool { id.lowercased().contains("mmproj") }
+    /// Guesses words for an LLM (`LLMDraftModel`), cannot talk by itself.
+    var isDraft: Bool { LLMDraftModel.isDraft(id) }
     var isQAT: Bool { name.lowercased().contains("qat") }
     var fit: ModelMemoryFit { ModelMemoryFit.estimate(sizeBytes: size) }
     var estimatedParameterBillions: Double? { HubRepository.extractParameterBillions(from: name) }
@@ -273,7 +275,7 @@ actor LocalLanguageModel {
     }
 
     static func registeredModels() -> [InstalledLLM] {
-        allGGUFFiles().filter { !$0.isProjector }
+        allGGUFFiles().filter { !$0.isProjector && !$0.isDraft }
     }
 
     static func registeredProjectors() -> [InstalledLLM] {
@@ -935,6 +937,8 @@ private final class GGUFSession: @unchecked Sendable {
     private let handle: LlamaModelHandle
     let judge: LLMJudge
     let tasks: LLMTaskContext
+    let draftName: String?
+    private var drafter: LLMDrafter?
     private var model: OpaquePointer { handle.model }
     private let context: OpaquePointer
     private let vocabulary: OpaquePointer
@@ -1108,10 +1112,15 @@ private final class GGUFSession: @unchecked Sendable {
             )
         }
         self.judge = LLMJudge(handle: handle, format: format)
-        self.tasks = LLMTaskContext(handle: handle, format: format)
+        let usesDraft = UserDefaults.standard.object(forKey: "llm.draftEnabled") as? Bool ?? true
+        let draft = usesDraft ? LLMDraftModel.file(for: url).flatMap { LLMDraftModel(file: $0, target: model) } : nil
+        self.tasks = LLMTaskContext(handle: handle, draft: draft, format: format)
+        self.draftName = draft?.name
+        self.drafter = draft.flatMap { LLMDrafter($0, target: context) }
     }
 
     deinit {
+        drafter = nil
         if let multimodal { mtmd_free(multimodal) }
         llama_free(context)
         // `handle` frees the model once the judge is done with it too.
@@ -1587,12 +1596,35 @@ private final class GGUFSession: @unchecked Sendable {
         var lastPartialTime: TimeInterval = 0
         var detectedToolCall = false
         var hitEOG = false
+        // Guessed tokens the model has read but not confirmed, and the place in the last batch to sample from.
+        var guesses: [llama_token] = [], row: Int32 = -1
+        drafter?.reset()
+        drafter?.keepState(at: -1)
+        func feed(_ token: llama_token) throws {
+            if let guess = guesses.first, guess == token {
+                guesses.removeFirst()
+                row += 1
+                nextPosition += 1
+                return
+            }
+            guard let drafter else {
+                nextPosition = try decodeTokens([token], from: nextPosition)
+                return
+            }
+            if !guesses.isEmpty { llama_memory_seq_rm(llama_get_memory(context), 0, nextPosition, -1) }
+            if row >= 0 { drafter.keepState(at: row) }
+            let room = min(generationLimit - generatedTokens.count, contextSize - Int(nextPosition) - 2)
+            guesses = drafter.guess(after: token, at: Int(nextPosition), limit: room)
+            try decodeGuessed([token] + guesses, from: nextPosition)
+            nextPosition += 1
+            row = 0
+        }
         for _ in 0..<generationLimit {
             if Task.isCancelled {
                 cachedTokens.removeAll()
                 throw CancellationError()
             }
-            let token = llama_sampler_sample(sampler, context, -1)
+            let token = llama_sampler_sample(sampler, context, row)
             if llama_vocab_is_eog(vocabulary, token) {
                 hitEOG = true
                 break
@@ -1615,7 +1647,7 @@ private final class GGUFSession: @unchecked Sendable {
                         detectedToolCall = true
                     } else if trigger.hasPrefix(visible) {
                         // Still ambiguous prefix of tool trigger; wait for next token before streaming.
-                        nextPosition = try decodeTokens([token], from: nextPosition)
+                        try feed(token)
                         continue
                     }
                 }
@@ -1658,7 +1690,7 @@ private final class GGUFSession: @unchecked Sendable {
                     }
                 }
             }
-            nextPosition = try decodeTokens([token], from: nextPosition)
+            try feed(token)
         }
 
         if cacheResult {
@@ -1732,6 +1764,24 @@ private final class GGUFSession: @unchecked Sendable {
             cleaned = String(cleaned[..<open.lowerBound])
         }
         return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Evaluates a few tokens and keeps the logits of each.
+    private func decodeGuessed(_ tokens: [llama_token], from start: llama_pos) throws {
+        var batch = llama_batch_init(Int32(tokens.count), 0, 1)
+        defer { llama_batch_free(batch) }
+        for (i, token) in tokens.enumerated() {
+            batch.token[i] = token
+            batch.pos[i] = start + llama_pos(i)
+            batch.n_seq_id[i] = 1
+            batch.seq_id[i]?[0] = 0
+            batch.logits[i] = 1
+        }
+        batch.n_tokens = Int32(tokens.count)
+        guard llama_decode(context, batch) == 0 else {
+            cachedTokens.removeAll()
+            throw ConversationError.message("LLMのトークン処理に失敗しました")
+        }
     }
 
     private func decodeTokens(_ tokens: [llama_token], from start: llama_pos) throws -> llama_pos {
