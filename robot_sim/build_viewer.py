@@ -11,11 +11,11 @@ WHY = {"move": "その部屋はない", "open": "同じ部屋にいない、ま�
        "pick": "同じ部屋にない、手がふさがっている、重すぎる、または存在しない", "put": "何も持っていないか、違う部屋にいる",
        "give": "何も持っていないか、相手が同じ部屋にいない", "say": "相手が同じ部屋にいない", "ask": "ユーザーが同じ部屋にいない"}
 
-GB = {"iPhone-E4B-v4": 4.22, "iPhone-E4B-v5": 4.22, "iPhone-E4B-tuned": 4.27, "E4B-new": 4.22, "E4B-tuned": 4.27, "E2B": 3.35, "E4B": 5.15, "E4B-4.2GB": 4.22, "iPhone-E4B": 4.22, "12B-QAT4": 6.72, "12B-IQ4": 6.38, "12B-Q3KM": 5.69, "12B-IQ3": 4.64,
+GB = {"iPhone-E4B-v4": 4.22, "iPhone-E4B-v5": 4.22, "iPhone-E4B-tuned": 4.27, "E4B-new": 4.22, "E4B-tuned1": 4.27, "E2B": 3.35, "E4B": 5.15, "E4B-4.2GB": 4.22, "iPhone-E4B": 4.22, "12B-QAT4": 6.72, "12B-IQ4": 6.38, "12B-Q3KM": 5.69, "12B-IQ3": 4.64,
       "12B-IQ2": 4.21, "Qwen4B": 2.74, "Qwen9B": 5.68}
 # Runs of the app on the iPhone and later PC runs. The first ones stay, so that every change can be compared.
 PHONE = {"iPhone-E4B": "iPhone E4B 最初の版", "iPhone-E4B-v4": "iPhone E4B 改良後"}
-LATER = {"E4B-4.2GB-fresh": "E4B 軽い版", "E4B-new": "E4B 軽い版・改良後", "E4B-tuned": "E4B 追加学習後"}
+LATER = {"E4B-4.2GB-fresh": "E4B 軽い版", "E4B-new": "E4B 軽い版・改良後", "E4B-tuned1": "E4B 追加学習1回目"}
 NAMES = {**PHONE, **LATER, "iPhone-E4B-v5": "iPhone E4B 改良後", "iPhone-E4B-tuned": "iPhone E4B 追加学習後", "Qwen4B": "Qwen4B", "Qwen9B": "Qwen9B", "E4B-4.2GB": "E4B 軽い版", "12B-QAT4": "12B 4bit QAT", "12B-IQ4": "12B 4bit IQ4", "12B-Q3KM": "12B 3bit Q3KM", "12B-IQ3": "12B 3bit IQ3",
          "12B-IQ2": "12B 2bit", "E2B": "E2B（今）", "E4B": "E4B 公式"}
 
@@ -107,6 +107,7 @@ for path in sorted(glob.glob(os.path.join(HERE, "results", "*.json"))):
     if os.path.exists(more):
         T = pl.tasks()
         for row in json.load(open(more))["rows"]:
+            if row["set"] not in PLACE: continue
             mode, shift = PLACE[row["set"]]
             case = row["case"] + shift
             marks[mode][case].append(2 if row["ok"] else 0)
@@ -122,6 +123,7 @@ for folder, names in (("phone", PHONE), ("planner", LATER)):
         if not os.path.exists(path): continue
         marks, plans, walk, ms = [[[] for _ in range(CASES)] for _ in range(MODES)], [[None] * MODES for _ in range(CASES)], {}, []
         for row in json.load(open(path))["rows"]:
+            if row["set"] not in PLACE: continue
             (mode, shift), truth = PLACE[row["set"]], T[row["set"], row["case"]][2]
             marks[mode][row["case"] + shift].append(2 if row["ok"] else 0)
             ms += [x["ms"] for x in row["rounds"]]

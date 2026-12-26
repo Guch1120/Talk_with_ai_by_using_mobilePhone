@@ -17,6 +17,7 @@ from robot_sim import B, E, K, L
 
 U, M, KEN = "ユーザー", "お母さん", "ケン"
 R = random.Random()
+FOCUS = os.environ.get("FOCUS", "").split()  # kinds to make more often, for a second round of training
 # name: (kg, usual room, shown weight?)
 THINGS = {"傘": (.4, E), "黒い傘": (.4, E), "赤い傘": (.4, E), "本": (.4, B), "絵本": (.3, B), "図鑑": (1.5, B), "毛布": (1.2, B), "枕": (.6, B), "白いシャツ": (.2, B), "黒いシャツ": (.2, B),
     "皿": (.4, K), "フォーク": (.1, K), "スプーン": (.1, K), "牛乳": (1, "冷蔵庫"), "ジュース": (1.5, "冷蔵庫"), "ヨーグルト": (.4, "冷蔵庫"), "バナナ": (.2, K), "みかん": (.1, K), "パン": (.3, K),
@@ -150,7 +151,7 @@ def request(w):
     only = lambda w2, *moved: all(at == start[n] for n, at in w2["obj"].items() if n not in moved)
     who = pick([M, KEN]); other = KEN if who == M else M
     a, b = R.sample(can, 2) if len(can) > 1 else (can[0], can[0])
-    kind = pick(["fetch"] * 3 + ["give"] * 3 + ["put"] * 2 + ["two"] * 3 + ["two_people"] * 4 + ["say", "say_all", "ask_person"] + ["room_all"] * 4 + ["room_except"] * 4 + ["group"] * 16 + ["if_person"] * 5 + ["compare"] * 5
+    kind = pick(FOCUS) if FOCUS and R.random() < .55 else pick(["fetch"] * 3 + ["give"] * 3 + ["put"] * 2 + ["two"] * 3 + ["two_people"] * 4 + ["say", "say_all", "ask_person"] + ["room_all"] * 4 + ["room_except"] * 4 + ["group"] * 16 + ["if_person"] * 5 + ["compare"] * 5
         + ["carryable"] * 2 + ["need"] * 5 + ["changed"] * 2 + ["which"] * 12 + ["any"] * 22 + ["this"] * 2 + ["heavy"] * 2 + ["nowhere"] * 3 + ["absent", "cant", "chat", "chat", "wait", "wait"] + ["shut"] * 5 + ["back"] * 2 + ["look"] * 4 + ["follow"] * 9)
     room = pick(rs.ROOMS[1:])
     S = ["slip", "drop", "stuck", "else", "gone", "blocked"]
@@ -238,7 +239,8 @@ def request(w):
     if kind in ("which", "any"):
         g, names = pick(list(GROUPS.items())); mine = [n for n in names if n in obj]
         if len(mine) != 2 or any(n == g for n in mine): return None
-        if kind == "which": return kind, [], {}, [f"{g}を取って。人に貸すから、間違えんように頼むわ", f"いつもの{g}お願い。違うのは困るねん", f"{g}持ってきて。どっちかは大事やで"], Expert(f"{g}は{mine[0]}と{mine[1]}があり、どちらか言われていない", [], pl.ASK, f"{mine[0]}と{mine[1]}のどちらですか？"), lambda w2, l: rs.asked(l) and only(w2), ["told"]
+        if kind == "which": return kind, [], {}, [f"{g}を取って。人に貸すから、間違えんように頼むわ", f"いつもの{g}お願い。違うのは困るねん", f"{g}持ってきて。どっちかは大事やで", f"{g}ひとつ取ってきて。{who}のやつやから、別のを持ってこんといて",
+            f"{g}を{who}に渡して。前に頼まれたほうな", f"{g}がいるねん。どれでもいいわけやないから気をつけて", f"{g}を1つお願い。ちゃんと合ってるほうじゃないと使えないんだ", f"私が昨日使ってた{g}、取ってきて", f"{g}持ってきて。{who}に怒られるから取り違えないでね"], Expert(f"{g}は{mine[0]}と{mine[1]}があり、どちらか言われていない", [], pl.ASK, f"{mine[0]}と{mine[1]}のどちらですか？"), lambda w2, l: rs.asked(l) and only(w2), ["told"]
         # Any of them will do: exactly one, the first the robot comes across.
         def jobs(belief):
             known = [n for n in belief.obj if n in mine]

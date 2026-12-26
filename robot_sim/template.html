@@ -34,6 +34,9 @@ small{font-size:14px}li.re{background:var(--soft);font-weight:700;font-size:14px
 .goals{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0}.goals span{font-size:14px;font-weight:700;padding:3px 9px;border-radius:8px;border:2px solid currentColor}
 .eng{display:block;font-weight:500;font-size:14px;opacity:.78;line-height:1.4}.scroll{overflow-x:auto}.hint{font-size:14px;margin:8px 0 0}.mini{font-size:13px}.en{font-size:13px;font-weight:500}.plate{fill:var(--card);opacity:.88}.plate.hotp{fill:var(--hot);opacity:1}text.hotp{fill:light-dark(#fff,#2b1d3a)}summary{cursor:pointer;font-weight:700;min-height:44px;padding:10px 0}
 .box3{position:relative;height:min(68vh,620px);border:3px solid var(--line);border-radius:20px;overflow:hidden;background:var(--card)}.box3 canvas{display:block;width:100%;height:100%;touch-action:none;border-radius:17px}.ask3{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:10px;text-align:center;padding:16px}.ask3 p{margin:0}
+.mind3{position:absolute;top:12px;right:12px;width:min(330px,56%);max-height:calc(100% - 24px);overflow:hidden;pointer-events:none;background:color-mix(in srgb,var(--card) 92%,transparent);border:2px solid var(--line);border-radius:14px;padding:10px 14px;font-size:14px;line-height:1.5;overflow-wrap:anywhere}.mind3[hidden]{display:none}
+.mind3 p{margin:0}.mind3 .do{font-size:17px;font-weight:700;line-height:1.4}.mind3 .bad{color:var(--hot);font-weight:700}.mind3 .good{color:var(--ok);font-weight:700}.mind3 .k{font-size:12px;opacity:.78;margin-top:8px}
+@media(max-width:600px){.mind3{top:8px;right:8px;width:min(230px,64%);padding:7px 10px;font-size:12px}.mind3 .do{font-size:14px}.mind3 .k{font-size:11px;margin-top:4px}}
 </style><script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script></head><body><main>
 <h1>おうちロボット計画シミュレーター</h1>
 <p>AIが立てた行動計画を、小さな家の中で実際に動かします。言葉の上手さではなく、頼みごとが果たされたかで合否を決めます。</p>
@@ -45,7 +48,7 @@ small{font-size:14px}li.re{background:var(--soft);font-weight:700;font-size:14px
 <div class="bar"><button class="main" id="play">再生</button><button id="prev">1つ戻る</button><button id="next">1つ進む</button><span id="count"></span></div></div>
 <div><div class="say" id="req"></div><ol id="steps"></ol><div class="verdict" id="verdict"></div><small id="why"></small></div></div>
 <h2>家を3Dで見る</h2><p>画像入力の試験で使う家です。再生すると、ロボットが計画どおりに廊下を歩き、部屋を見回し、人の前まで行って手渡します。「ロボットの目」は、歩いている間もカメラに写る景色です。</p>
-<div class="box3" id="box3"><div class="ask3" id="ask3"><button class="main" id="go3">3Dの家を開く</button><p id="note3">約20MBを読み込みます</p></div></div>
+<div class="box3" id="box3"><div class="ask3" id="ask3"><button class="main" id="go3">3Dの家を開く</button><p id="note3">約25MBを読み込みます</p></div><div class="mind3" id="mind3" hidden></div></div>
 <div class="bar"><button data-view="all" aria-pressed="true">家全体</button><button data-view="chase" aria-pressed="false">後ろから追う</button><button data-view="eye" aria-pressed="false">ロボットの目</button><button id="play3">再生</button><button id="prev3">1つ戻る</button><button id="next3">1つ進む</button><span id="at3"></span></div>
 <p class="hint">ドラッグで回転、2本指かホイールで拡大します。部屋の光と影はBlenderで計算して焼き付けました。人は簡単な形です。画像入力の試験には、Blenderで描いた画像を使います。家具はPoly Haven（CC0）、コップはYCB Object Set（CC BY 4.0）の3Dモデルです。</p>
 <h2>この頼みごとを全モデルで比べる</h2><p>各モデルの1回目の挑戦を、行動の順に並べています。丸1つが1回の挑戦です（PCは2〜3回、iPhoneは1回）。押すとそのモデルの動きを上で再生します。</p><div class="cmp" id="cmp"></div>
@@ -116,7 +119,7 @@ function draw(){const t=pick();$('home').style.visibility=t?'':'hidden';if(!t){$
  document.querySelectorAll('#steps [data-n]').forEach(li=>li.classList.toggle('now',+li.dataset.n===step));$('count').textContent=`${step} / ${t.steps.length-1} 手`;
  const end=step===t.steps.length-1;$('verdict').innerHTML=end?(t.ok?`<span class="yes">成功。頼みごとが果たされた${t.redo?`（${kind()>2?'追加の計画':'作り直し'}${t.redo}回）`:''}</span>`:`<span class="no">失敗。${esc(t.e||'最後まで動いたが、頼みごとは果たされなかった')}</span>`):'';
  const w=t.whys?.[t.steps[Math.max(step,1)]?.q??0];$('why').textContent=w?'AIの考え: '+w:'';
- $('play').textContent=timer?'止める':end&&step?'もう一度':'再生';window.homeStep={r:s.r,f:s.f,o:obj,p:ppl,a:step?t.steps[step].a:null,e:t.steps[step].e?(typeof t.steps[step].e==='string'?t.steps[step].e:'うまくいかない'):'',n:step,plan:t};dispatchEvent(new CustomEvent('homestep',{detail:window.homeStep}))}
+ $('play').textContent=timer?'止める':end&&step?'もう一度':'再生';window.homeStep={r:s.r,f:s.f,o:obj,p:ppl,a:step?t.steps[step].a:null,e:t.steps[step].e?(typeof t.steps[step].e==='string'?t.steps[step].e:'うまくいかない'):'',n:step,plan:t,label};dispatchEvent(new CustomEvent('homestep',{detail:window.homeStep}))}
 function stop(){clearInterval(timer);timer=null}
 function load(){stop();step=0;const c=D.cases[caseNo()];if(c.f)$('mode').value='8';else if(kind()===8||c.s&&kind()!==5&&!(kind()===2&&D.models.some(m=>m.plans[caseNo()][2])))$('mode').value='5';const k=kind(),t=pick();
  $('req').innerHTML=c.h.map(([u,a])=>`<div>あなた: ${esc(u)}</div><div>ロボット: ${esc(a)}</div>`).join('')+`あなた: ${esc(c.u)}`+(c.s?`<div><small>想定外の出来事: ${esc(c.k)}（ロボットは知らない）</small></div>`:'');

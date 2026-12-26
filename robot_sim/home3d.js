@@ -11,8 +11,27 @@ const still = matchMedia('(prefers-reduced-motion:reduce)').matches;
 let state = window.homeStep, view = 'all', home = null;
 
 for (const [a, b] of [['play3', 'play'], ['prev3', 'prev'], ['next3', 'next']]) $(a).onclick = () => $(b).click();
-addEventListener('homestep', e => { const old = state; state = e.detail; caption(); home?.act(old); });
+addEventListener('homestep', e => { const old = state; state = e.detail; caption(); home?.act(old); mind(); });
 const caption = () => { $('play3').textContent = $('play').textContent; $('at3').textContent = $('count').textContent; };
+// What it does now and what the model thought, at the top right. The result of a step shows once it has been acted out.
+function mind() {
+  const m = $('mind3'), {plan, n, label} = state || {};
+  m.hidden = !home || !plan;
+  if (m.hidden) return;
+  const steps = plan.steps, now = steps[n], acting = home.busy(), end = n === steps.length - 1 && !acting, whys = plan.whys || [];
+  const round = steps[Math.max(n, 1)]?.q ?? 0, last = end && n ? whys.length - 1 : round, [head, judge] = (whys[Math.max(last, 0)] || '').split(' / 判断: ');
+  const cut = head.indexOf(': '), rest = steps.slice(n + 1).filter(x => (x.q ?? 0) === round);
+  const lines = [], add = (cls, text) => lines.push([cls, text]);
+  add('k', `行動 ${n} / ${steps.length - 1}`);
+  add('do', n ? label(now.a) : 'これから始める');
+  if (n && !acting) add(state.e ? 'bad' : 'good', state.e ? `できなかった。${state.e}` : 'できた');
+  if (head) { add('k', `AIの考え${last > 0 ? `（考え直し${last}回目）` : ''}`); add('', cut > 0 ? head.slice(cut + 2) : head); }
+  if (judge) add('', `判断は「${judge}」`);
+  if (rest.length) { add('k', 'このあとの予定'); add('', rest.slice(0, 3).map(x => label(x.a)).join(' → ') + (rest.length > 3 ? ` → ほか${rest.length - 3}手` : '')); }
+  if (end && n) add(plan.ok ? 'good' : 'bad', plan.ok ? '頼みごとを果たした' : '頼みごとは果たせなかった');
+  m.replaceChildren(...lines.map(([cls, text]) => Object.assign(document.createElement('p'), {className: cls, textContent: text})));
+}
+addEventListener('homestill', mind);
 caption();
 document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => {
   view = b.dataset.view;
@@ -38,7 +57,7 @@ async function open3() {
     $('note3').textContent = '家を組み立てています';
     const lights = await Promise.all(map.light.map((_, i) => new THREE.TextureLoader().loadAsync(`light-${i}.jpg`)));
     const model = await new GLTFLoader().parseAsync(await new Blob(parts).arrayBuffer(), '');
-    home = build(model.scene, map, lights);
+    home = build(model.scene, map, lights); mind();
     $('ask3').hidden = true; $('ask3').style.display = 'none';
   } catch (e) {
     console.error(e);
@@ -164,6 +183,7 @@ function build(model, map, lights) {
   const ease = t => t * t * (3 - 2 * t);
   function run(seconds, f, me) {
     return new Promise((ok, stop) => {
+      if (me !== job) return stop('stopped');
       if (still || document.hidden || seconds <= 0) { f(1); draw(); return ok(); }
       const start = performance.now();
       const tick = now => {
@@ -327,6 +347,9 @@ function build(model, map, lights) {
     [robot, ...Object.values(people)].forEach(p => p.tag.scale.set(...(view === 'chase' ? [.5, .14, 1] : [.95, .27, 1])));
     controls.enabled = view === 'all'; camera.fov = view === 'eye' ? 68 : 45; chase.set(0, 0, 0);
     if (view === 'all') { const far = Math.max(1, 1.25 / camera.aspect); camera.position.set(0, 11.6 * far, 6 * far); controls.target.set(0, 0, .35); controls.update(); }
+    // On a phone the panel with the thoughts covers the upper part: the picture moves down.
+    const w = box.clientWidth, h = box.clientHeight;
+    if (w < 600 && view !== 'eye') camera.setViewOffset(w, h, 0, -h * (view === 'chase' ? .2 : .12), w, h); else camera.clearViewOffset();
     camera.updateProjectionMatrix(); draw();
   }
   new ResizeObserver(() => { const w = box.clientWidth, h = box.clientHeight; if (!w) return; renderer.setSize(w, h, false); camera.aspect = w / h; look(); }).observe(box);
