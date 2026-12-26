@@ -76,6 +76,7 @@ final class RobotDemo: ObservableObject {
     }
     private var home: RobotHomeSimulator?
     private var known: (things: [(name: String, place: String)], people: [String: String])?
+    private var before: [RobotStep] = []
 
     enum Mishap: String, CaseIterable, Identifiable {
         case none = "なし", moved = "物と人が違う部屋にいる", slip = "つかみ損ねる", stuck = "冷蔵庫の扉が固い", blocked = "寝室に入れない"
@@ -133,6 +134,7 @@ final class RobotDemo: ObservableObject {
         guard !isRunning else { return }
         home = nil
         known = nil
+        before = []
         show(RobotHomeSimulator(world: mishap.world))
     }
 
@@ -156,7 +158,7 @@ final class RobotDemo: ObservableObject {
         show(home)
         let told = known ?? (knowsLayout ? (usual.things, usual.people) : nil)
         let outcome = try await RobotPlanner.run(
-            request: request, conversation: conversation, told: told, body: home, stopsAtQuestion: true, think: think
+            request: request, conversation: conversation, before: before, told: told, body: home, stopsAtQuestion: true, think: think
         ) { [weak self] event in
             guard let self else { return }
             if case .planned(let round) = event, round.judgement == "できる", await self.isFirstPlan { await onEvent(.willAct) }
@@ -169,6 +171,8 @@ final class RobotDemo: ObservableObject {
         finish(outcome)
         let steps = outcome.rounds.flatMap(\.performed)
         let last = steps.last { $0.error == nil }
+        let handled = steps.filter { $0.error == nil && [.pick, .give, .put].contains($0.step.action) }.map(\.step)
+        if !handled.isEmpty { before = Array(handled.suffix(6)) }
         // It already said why it could not: another report would only make things up.
         let gaveUp = outcome.rounds.contains { round in
             ["できない", "あきらめて伝える"].contains(round.judgement) && round.performed.contains { $0.step.action == .say && $0.error == nil }

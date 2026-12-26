@@ -140,7 +140,7 @@ struct RobotBelief: Sendable {
         out.append("- \(body.fridge)は\(body.fridgeRoom)にあり、\(fridgeOpen ? "開いている" : "閉まっている")。中身: \(list(inside, none: seenFridge ? "空" : "まだ見ていない"))")
         let left = !unseenRooms(body.rooms).isEmpty
         if !left { out.append("- 行ける部屋は全部見た。ここに書いていない物や人は、探しても見つからない") }
-        out += things.filter { body.people.contains($0.place) }.map { held.contains($0.name) ? "- \($0.name)は\($0.place)が持っている（受け取れる）" : "- \($0.name)は\($0.place)に渡し終えた" }
+        out += things.filter { body.people.contains($0.place) }.map { held.contains($0.name) ? "- \($0.name)は\($0.place)に渡してある。ほかの人に渡すなら、先に pick \($0.name) で受け取る" : "- \($0.name)は\($0.place)に渡し終えた" }
         out += missing.map { "- \($0.name)は\($0.place)に無かった。" + (left ? "今どこにあるかは不明" : "行ける部屋は全部見たが、どこにも無かった") }
         out += body.people.filter { people[$0] == nil }.map { "- \($0)は" + (left ? "今どこにいるか不明" : "家のどこにも見当たらない") }
         return out.joined(separator: "\n")
@@ -260,17 +260,26 @@ struct RobotPlanner: Sendable {
         - 聞かないと決められない … 誰に渡すのか、どれのことかなど、ユーザーにしか分からないことが抜けている
         - 返事だけでよい … お礼やあいさつ、「待って」「動かないで」など、体を動かさなくてよい
 
-        頼まれていないことはしないでください。
+        渡す相手が言われていなければ、ユーザーに渡します。頼まれていないことはしないでください。
         """
     }
 
     static func prompt(
-        request: String, conversation: [(user: String, assistant: String)], done: [String], phase: Phase,
+        request: String, conversation: [(user: String, assistant: String)], before: [RobotStep] = [], done: [String], phase: Phase,
         options: [String], belief: RobotBelief, body: RobotBody
     ) -> String {
         var out: [String] = []
         if !conversation.isEmpty {
-            out.append("これまでの会話:\n" + conversation.map { "ユーザー: \($0.user)\nロボット: \($0.assistant)" }.joined(separator: "\n"))
+            // What was done goes right behind the words about it: "that one" then means the right thing.
+            let deeds = before.map { step in
+                switch step.action {
+                case .pick: "\(step.target)を取って"
+                case .give: "\(step.target)に渡した"
+                default: "\(step.target)に置いた"
+                }
+            }.joined(separator: "、")
+            out.append("これまでの会話:\n" + conversation.map { "ユーザー: \($0.user)\nロボット: \($0.assistant)" }.joined(separator: "\n")
+                + (deeds.isEmpty ? "" : "（\(deeds)）"))
         }
         out.append("ユーザーの頼み: \(request)")
         if !done.isEmpty { out.append("ここまでにしたこと:\n" + done.joined(separator: "\n")) }
@@ -288,7 +297,7 @@ struct RobotPlanner: Sendable {
     }
 
     /// One hand: a pick is followed by a give or put before the next pick. Only things that may exist can be picked.
-    static func grammar(_ options: [String], phase: Phase, belief: RobotBelief, body: RobotBody) -> String {
+    static func grammar(_ options: [String], phase: Phase, belief: RobotBelief, body: RobotBody, lastThing: String? = nil) -> String {
         func any(_ words: [String]) -> String { "(" + words.map { "\"\($0)\"" }.joined(separator: " | ") + ")" }
         let branches = options.map { option -> String in
             let steps: String
@@ -303,11 +312,12 @@ struct RobotPlanner: Sendable {
         let names = belief.things.filter { $0.place != RobotBelief.hand && (!body.people.contains($0.place) || belief.held.contains($0.name)) }.map(\.name)
         let picks = (names.isEmpty ? [] : [any(names)]) + (names.isEmpty || !belief.unseenRooms(body.rooms).isEmpty ? ["[^\\n ]{1,16}"] : [])
         let steps = belief.holding == nil ? #"act ("\n" act){0,9}"# : #"(mid "\n"){0,3} drop ("\n" act){0,8}"#
+        let regive = belief.holding == nil && lastThing.map(belief.held.contains) == true ? #" | "give " person"# : ""
         let fridge = "\"open \(body.fridge)\" | \"close \(body.fridge)\""
         return """
         root ::= "\(field(phase)): " [^\\n]{1,70} "\\n判断: " (\(branches.joined(separator: " | ")))
         steps ::= \(steps) ("\\ndone")?
-        act ::= "move " room | \(fridge) | "say " person " " text | "pick " name "\\n" (mid "\\n"){0,3} drop
+        act ::= "move " room | \(fridge) | "say " person " " text | "pick " name "\\n" (mid "\\n"){0,3} drop\(regive)
         mid ::= \(fridge) | "say " person " " text | "move " room
         drop ::= "put " room | "give " person
         name ::= \(picks.joined(separator: " | "))
@@ -344,7 +354,15 @@ struct RobotPlanner: Sendable {
     }
 
     /// One line of the plan as the robot carries it out: it walks to where things and people are believed to be.
-    static func expand(_ step: RobotStep, belief: RobotBelief, body: RobotBody) -> (steps: [RobotStep], problem: String?) {
+    /// `lastThing`: what the previous request was about. "give" with an empty hand means that: it is taken back first.
+    static func expand(_ step: RobotStep, belief: RobotBelief, body: RobotBody, lastThing: String? = nil) -> (steps: [RobotStep], problem: String?) {
+        if step.action == .give, belief.holding == nil, let thing = lastThing, belief.held.contains(thing),
+           let holder = belief.place(of: thing), holder != step.target, let from = belief.people[holder], let to = belief.people[step.target] {
+            var steps = [RobotStep(action: .pick, target: thing, isAutomatic: true)]
+            if from != belief.room { steps.insert(RobotStep(action: .move, target: from, isAutomatic: true), at: 0) }
+            if to != from { steps.append(RobotStep(action: .move, target: to, isAutomatic: true)) }
+            return (steps + [step], nil)
+        }
         var step = step
         var room: String? = belief.room
         var extra: [RobotStep] = []
@@ -374,10 +392,12 @@ struct RobotPlanner: Sendable {
         return (walk + extra + [step], nil)
     }
 
+    /// `before`: what was done for the previous request, so that "that one" has a meaning.
     /// `told`: where things and people are said to be, nil when the robot has to find out.
     static func run(
         request: String,
         conversation: [(user: String, assistant: String)] = [],
+        before: [RobotStep] = [],
         told: (things: [(name: String, place: String)], people: [String: String])?,
         body: RobotBody,
         stopsAtQuestion: Bool = false,
@@ -387,6 +407,7 @@ struct RobotPlanner: Sendable {
         var belief = RobotBelief(things: told?.things, people: told?.people, everyone: body.people)
         belief.update(await body.observe(), fridge: body.fridge, fridgeRoom: body.fridgeRoom)
         let instructions = system(body)
+        let lastThing = before.last { $0.action == .pick }?.target
         var rounds: [Round] = [], done: [String] = [], worked: Set<String> = []
         var failures: [String: Int] = [:], asked = false
 
@@ -401,8 +422,8 @@ struct RobotPlanner: Sendable {
             await onEvent?(.thinking)
             let thought = try await think(
                 instructions,
-                prompt(request: request, conversation: conversation, done: done, phase: phase, options: options, belief: belief, body: body),
-                grammar(options, phase: phase, belief: belief, body: body)
+                prompt(request: request, conversation: conversation, before: before, done: done, phase: phase, options: options, belief: belief, body: body),
+                grammar(options, phase: phase, belief: belief, body: body, lastThing: lastThing)
             )
             let (reason, judgement, plan, saysDone) = parse(thought.text, user: body.user)
             var round = Round(reason: reason, judgement: judgement, plan: plan, thought: thought)
@@ -414,7 +435,7 @@ struct RobotPlanner: Sendable {
 
             for step in plan {
                 if step.action == .say, worked.contains(step.line) { continue }
-                let (todo, problem) = expand(step, belief: belief, body: body)
+                let (todo, problem) = expand(step, belief: belief, body: body, lastThing: lastThing)
                 round.error = problem
                 if problem != nil {
                     let failed = PerformedStep(step: step, error: problem, after: await body.observe())
