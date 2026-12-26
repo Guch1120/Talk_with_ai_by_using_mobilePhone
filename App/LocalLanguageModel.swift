@@ -437,6 +437,12 @@ actor LocalLanguageModel {
         return session.tasks
     }
 
+    /// For looking at pictures. Hold it only while working, as above.
+    func eyes() throws -> LLMEyes {
+        guard let session else { throw ConversationError.message("LLMモデルが未ロードです") }
+        return session.eyes
+    }
+
     /// Runs a lightweight auxiliary JSON/summarization task (e.g. Local Dreaming) without
     /// web search, thinking mode, or disturbing the main conversation KV cache.
     func generateAuxiliaryText(prompt: String, system: String, maxTokens: Int = 768) throws -> String {
@@ -939,6 +945,7 @@ private final class GGUFSession: @unchecked Sendable {
     private let handle: LlamaModelHandle
     let judge: LLMJudge
     let tasks: LLMTaskContext
+    let eyes: LLMEyes
     let draftName: String?
     private var drafter: LLMDrafter?
     private var model: OpaquePointer { handle.model }
@@ -1120,6 +1127,7 @@ private final class GGUFSession: @unchecked Sendable {
         self.tasks = LLMTaskContext(
             handle: handle, draft: draft, adapter: usesAdapter ? LLMCompanionFile.find("plan-", for: url) : nil, format: format
         )
+        self.eyes = LLMEyes(handle: handle, projector: LLMCompanionFile.find("mmproj-", for: url), format: format)
         self.draftName = draft?.name
         self.drafter = draft.flatMap { LLMDrafter($0, target: context) }
     }

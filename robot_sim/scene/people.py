@@ -30,7 +30,7 @@ def features(seed):
     """Small changes of head, eyes, nose, mouth and chin: what makes two faces differ."""
     r, out = random.Random(seed), {}
     for part, names in dict(head=["head-scale-horiz", "head-scale-vert", "head-fat"], nose=["nose-scale-horiz", "nose-scale-vert", "nose-scale-depth", "nose-point-width"], mouth=["mouth-scale-horiz", "mouth-scale-vert"], chin=["chin-width", "chin-height"]).items():
-        for n in names: v = r.uniform(-.55, .55); out[part, n + ("-incr" if v > 0 else "-decr")] = abs(v)
+        for n in names: v = r.uniform(-.8, .8); out[part, n + ("-incr" if v > 0 else "-decr")] = abs(v)
     for n in ("eye-scale", "eye-height2"):
         v = r.uniform(-.45, .45)
         for side in "lr": out["eyes", f"{side}-{n}{'-incr' if v > 0 else '-decr'}"] = abs(v)
@@ -70,7 +70,9 @@ def make(name, p):
     from bl_ext.user_default.mpfb.services.locationservice import LocationService as Loc
     macro = T.get_default_macro_info_dict(); macro.update(gender=p["man"], age=p["age"], height=p["height"], weight=p["weight"], muscle=.5, proportions=.55, race=dict(asian=.9, caucasian=.1, african=0.))
     body = H.create_human(macro_detail_dict=macro, feet_on_ground=True)
-    for (part, target), v in features(p["face"]).items():
+    mix = features(p["face"])
+    if "like" in p: near = features(p["like"]); mix = {k: .8 * near.get(k, 0) + .2 * mix.get(k, 0) for k in {*near, *mix}}   # a look-alike
+    for (part, target), v in mix.items():
         path = os.path.join(Loc.get_mpfb_data("targets"), part, target + ".target.gz")
         if os.path.exists(path): T.load_target(body, path, weight=v)
         else: print("no target", part, target)
@@ -78,7 +80,7 @@ def make(name, p):
     H.set_character_skin(kit("skins", p["skin"], p["skin"] + ".mhmat"), body, skin_type="GAMEENGINE")
     rig = H.add_builtin_rig(body, "game_engine"); rig.name = "人 " + name
     wear = lambda kind, n, folder: H.add_mhclo_asset(kit(folder, n, n + ".mhclo"), body, asset_type=kind, subdiv_levels=0, material_type="GAMEENGINE")
-    wear("Eyes", "high-poly", "eyes"); wear("Eyebrows", "eyebrow001", "eyebrows"); wear("Eyelashes", "eyelashes01", "eyelashes")
+    wear("Eyes", "high-poly", "eyes"); wear("Eyebrows", "eyebrow" + p.get("brow", "001"), "eyebrows"); wear("Eyelashes", "eyelashes01", "eyelashes")
     dye(wear("Hair", p["hair"], "hair"), p["hair_colour"]); bottom, top, shoes = (wear("Clothes", n, "clothes") for n in (p["bottom"][0], p["top"][0], p["shoes"]))
     dye(bottom, p["bottom"][1]); dye(top, p["top"][1]); bpy.context.view_layer.update()
     tuck(body, [bottom, top, shoes]); tuck(bottom, [top], .05)

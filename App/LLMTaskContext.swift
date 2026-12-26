@@ -239,7 +239,7 @@ final class LLMTaskContext: @unchecked Sendable {
 
     /// Chooses freely first and asks the grammar about that one token. Only a refused token makes it check the whole
     /// vocabulary, which is slow with 262,000 entries.
-    private final class Sampler {
+    final class Sampler {
         private let chain: UnsafeMutablePointer<llama_sampler>
         private let grammar: UnsafeMutablePointer<llama_sampler>?
         private var candidates: [llama_token_data]
