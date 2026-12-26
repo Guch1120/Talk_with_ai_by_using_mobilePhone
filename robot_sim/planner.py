@@ -26,6 +26,9 @@ THINK = 70  # characters per field
 LOOK = int(os.environ.get("LOOK", 0))
 HERE = os.path.dirname(os.path.abspath(__file__))
 SYSTEM = open(os.path.join(HERE, "planner_prompt.txt"), encoding="utf-8").read().strip()
+# SHOW=1: holding something out to a person without giving it away. COUNT=1: the program writes how many things there are; the model miscounts four.
+SHOW, NUMBERS = bool(os.environ.get("SHOW")), bool(os.environ.get("COUNT"))
+if SHOW: SYSTEM = SYSTEM.replace("\nput 部屋", "\nshow 人 … 持っている物を、その人がいる部屋へ行って見せる。渡さないので、手に持ったまま\nput 部屋")
 NAMES = {"people": list(rs.W0["people"]), "rooms": rs.ROOMS}
 
 # The model first names the situation in one line, then picks one of these judgements, then plans accordingly.
@@ -58,7 +61,7 @@ def grammar(options, kind, belief, w):
         f'root ::= "{FIELD[kind]}: " [^\\n]{{1,{THINK}}} "\\n判断: " (' + " | ".join(f'"{c}\\n計画:\\n" {follow.get(c, "steps")}' for c in options) + ")",
         f'steps ::= {steps} ("\\ndone")?',
         'act ::= "move " room | "open 冷蔵庫" | "close 冷蔵庫" | "say " person " " text | "pick " name "\\n" (mid "\\n"){0,3} drop',
-        'mid ::= "open 冷蔵庫" | "close 冷蔵庫" | "say " person " " text | "move " room',
+        'mid ::= "open 冷蔵庫" | "close 冷蔵庫" | "say " person " " text | "move " room' + ' | "show " person' * SHOW,
         'drop ::= "put " room | "give " person', "name ::= " + " | ".join(pick),
         "room ::= " + word(NAMES["rooms"]), "person ::= " + word(NAMES["people"]), "text ::= [^\\n]{1,60}"])
 
@@ -73,7 +76,7 @@ def parse(text):
             who, _, words = rest.partition(" ")
             steps.append(dict(action="say", target=who, text=words))
         elif k == "ask": steps.append(dict(action="ask", target="ユーザー", text=rest))
-        elif k in ("move", "open", "close", "pick", "give", "put"): steps.append(dict(action=k, target=rest))
+        elif k in ("move", "open", "close", "pick", "give", "put", "show"): steps.append(dict(action=k, target=rest))
     return why.strip().replace("\n", " / "), steps, False
 
 # FIND=1: looking for something is a skill of the robot. A pick, give or say whose thing or person is not known to be anywhere makes it walk through
@@ -99,6 +102,7 @@ class Belief:
     def __init__(self, w, told):
         self.seen, self.missing, self.told, self.closed = set(), {}, told, {}
         self.obj = dict(rs.W0["obj"]) if told else {}
+        self.counts = False  # whether the user wants to know how many there are
         self.first = dict(self.obj)  # where things were when the robot first knew of them
         self.people = dict(rs.W0["people"]) if told else {}
         self.met = set(ROLE) if os.environ.get("MET") else set()  # MET=1: later in the day, the family has been identified before
@@ -168,15 +172,29 @@ class Belief:
                 continue
             how = "見た" if r in self.seen else "聞いた話"
             if WHO: people = [n + ("らしい人（確かめていない）" if n in self.unsure else "") for n in people] + ["だれか分からない人"] * self.strangers.get(r, 0)
-            out.append(f"- {r}（{how}）: 人は{'、'.join(people) or 'いない'}。物は{'、'.join(things) or 'ない'}")
+            out.append(f"- {r}（{how}）: 人は{'、'.join(people) or 'いない'}。物は{'、'.join(things) or 'ない'}{f'（{len(things)}個）' if self.counts and things else ''}")
         inside = [un.label(n) for n, at in self.obj.items() if at == "冷蔵庫"]
-        out.append(f"- 冷蔵庫はキッチンにあり、{'開いている' if w['open'] else '閉まっている'}。中身: {'、'.join(inside) or ('空' if '冷蔵庫' in self.seen else 'まだ見ていない')}")
+        out.append(f"- 冷蔵庫はキッチンにあり、{'開いている' if w['open'] else '閉まっている'}。中身: {'、'.join(inside) or ('空' if '冷蔵庫' in self.seen else 'まだ見ていない')}{f'（{len(inside)}個。キッチンの物と合わせて{len(inside) + sum(at == K for at in self.obj.values())}個）' if self.counts and inside else ''}")
+        if self.counts: out += [f"- {word}は{'今まで見た中で' if left_out(self) else '全部で'}{n}個（{'、'.join(names)}）" for word, n, names in same_kind(self)]
+        if self.counts and not left_out(self): out.append(f"- 家の物は、冷蔵庫の中も入れて全部で{sum(at not in self.people for at in self.obj.values())}個")
         out += [f"- {n}は{at}に渡し終えた" for n, at in self.obj.items() if at in w["people"]]
         left = self.unseen()
         if not left: out.append("- 行ける部屋は全部見た。ここに書いていない物や人は、探しても見つからない")
         out += [f"- {n}は{r}に無かった。" + ("今どこにあるかは不明" if left else "行ける部屋は全部見たが、どこにも無かった") for n, r in self.missing.items() if n in w["obj"]]
         out += [f"- {n}は" + ("、確かめていない人のだれかかもしれない" if WHO and any(self.maybe.values()) else "今どこにいるか不明" if left else "家のどこにも見当たらない") for n in w["people"] if n not in self.people]
         return "\n".join(out)
+
+def left_out(belief): return not belief.told and bool(belief.unseen())
+
+def same_kind(belief):
+    """Things whose names end alike: 赤いタオル and 青いタオル are two タオル."""
+    out = {}
+    names = [n for n in belief.obj if n not in belief.people]
+    for a in names:
+        for b in names:
+            i = next((i for i in range(len(a)) if b.endswith(a[i:])), len(a))
+            if a != b and len(a) - i >= 2: out.setdefault(a[i:].lstrip("いなの"), set()).update((a, b))
+    return [(word, len(x), sorted(x)) for word, x in out.items()]
 
 def find(name, belief):
     """The thing the model means: "水" is the 水のペットボトル if nothing else fits. -> (name, why not)"""
@@ -202,6 +220,7 @@ def alike(thing, request, belief):
         if (len(common) >= 2 or common == thing) and not (thing in request and thing not in n): out.append(n); word = common
     return out, word
 
+COUNTS = None  # (request, history) -> whether it asks for a number
 CAREFUL = None  # (request, history) -> whether the user means a certain one and a mix-up would be bad (see check.py)
 GOAL = None  # (request, history, belief) -> what should be where in the end, asked before the first plan (see check.py)
 CHECK = None  # looks at the finished work with fresh eyes (see check.py): what is still missing, or None
@@ -220,7 +239,7 @@ def next_place(a, belief, w, tried):
     k, t = a["action"], a.get("target", "")
     if k == "pick":
         if w["hand"] or t in belief.people or find(t, belief)[0] or "に当てはまる物が" in find(t, belief)[1]: return None
-    elif k not in ("give", "say") or t not in w["people"] or k == "give" and not w["hand"]: return None
+    elif k not in ("give", "say", "show") or t not in w["people"] or k in ("give", "show") and not w["hand"]: return None
     elif belief.people.get(t) and belief.people[t] not in tried: return None
     elif WHO:
         likely = [(max(o.get(t, 0) for o in belief.maybe[r]), r) for r in belief.maybe if belief.maybe[r] and r not in tried]
@@ -234,7 +253,7 @@ def expand(a, belief, w):
     room, extra = here, []
     if k in ("open", "close"): room = K
     elif k == "put": room = t
-    elif k in ("give", "say"): room = belief.people.get(t)
+    elif k in ("give", "say", "show"): room = belief.people.get(t)
     elif k == "ask": room = belief.people.get("ユーザー")
     elif k == "pick":
         t, problem = find(t, belief)
@@ -245,7 +264,7 @@ def expand(a, belief, w):
             if not w["open"]: extra = [dict(action="open", target="冷蔵庫", auto=True)]
         elif room == "手": return [], f"{t}はもう手に持っている"
         elif room in w["people"]: return [], f"{t}はもう{room}に渡した"
-    if k == "give" and not w["hand"] or k == "put" and not w["hand"]: return [], "何も持っていない"
+    if k in ("give", "show") and not w["hand"] or k == "put" and not w["hand"]: return [], "何も持っていない"
     if k == "pick" and w["hand"]: return [], f"手に{w['hand']}を持っているので、ほかの物を取れない"
     if WHO and room is None and k in ("give", "say") and not belief.unseen():
         room = max((r for r in belief.maybe if belief.maybe[r]), key=lambda r: max(o.get(t, 0) for o in belief.maybe[r]), default=None)  # someone not certain may be the one
@@ -281,13 +300,20 @@ def still_fits(rest, belief, w):
     # found: no more searching. Not found: the plan goes on to a room not seen yet.
     return rest[0] is first if known else rest[0]["action"] == "open" or rest[0]["action"] == "move" and rest[0]["target"] not in belief.seen
 
-def episode(task, planner):
+ASKS = os.environ.get("CROSS") == "ask"
+def by_itself(task, plan):
+    """Whether this plan alone does what was asked."""
+    left = iter(["考え: x\n計画:\n" + "\n".join(map(line, plan)) + "\ndone"])
+    return episode(task, lambda *a: (next(left, "考え: x\n計画:\ndone"), 0, 0, 0), plain=True)["met"]
+
+def episode(task, planner, plain=False):
     history, request, truth, told, goal, right_to_ask = task
     w, log, rounds, done, finished, questions = copy.deepcopy(truth), [], [], [], False, 0
     belief, failures, lines = Belief(w, told), {}, set()
+    belief.counts = bool(COUNTS and not plain and COUNTS(request, history))
     first, report, checks, careful = belief.text(w), [], 0, None
     aim = GOAL(request, history, belief) if GOAL else ""
-    retries = swapped = 0
+    retries = swapped = asked_back = 0
     for _ in range(ROUNDS):
         why = rounds[-1]["error"] if rounds else None
         shut_out = bool(why) and "中に入れない" in why and failures.get(why, 0) >= 2 and bool(belief.told) and not belief.missing
@@ -295,7 +321,13 @@ def episode(task, planner):
         if (LOOK > 2 or FIND) and why and why.endswith("は家のどこにも見当たらない"): shut_out = True
         options = choices(phase(done), not questions, failures.get(why, 0), belief.unseen(), shut_out, bool(why) and "に当てはまる物が" in why)
         text, tokens, prompt_tokens, ms = planner(SYSTEM, prompt(history, request, done, belief, w, options, aim), grammar(options, phase(done), belief, w))
-        if CROSS and not rounds and told and any(c in text for c in ("判断: " + CAN, "判断: " + REPLY_ONLY)) and not CROSS(request, history, belief, parse(text)[1]):
+        if CROSS and not plain and ASKS and not rounds and told and "判断: " + CAN in text:
+            want = CROSS(request, history, belief, parse(text)[1])
+            if want is not None:  # "お水をあなたに、でいいですか？" The user knows: yes, if doing exactly that is right.
+                asked_back = 1
+                own = [x for n, to in want.items() for x in (dict(action="pick", target=n), dict(action="give" if to in w["people"] else "put", target=to))]
+                if by_itself(task, own): text = "考え: 確かめた\n計画:\n" + "\n".join(map(line, own)) + "\ndone"
+        if CROSS and not plain and not ASKS and not rounds and told and any(c in text for c in ("判断: " + CAN, "判断: " + REPLY_ONLY)) and not CROSS(request, history, belief, parse(text)[1]):
             retries += 1
             for again in range(1, RETRIES + 1):
                 other, n, _, more = planner(SYSTEM, prompt(history, request, done, belief, w, options, aim), grammar(options, phase(done), belief, w), again)
@@ -314,7 +346,7 @@ def episode(task, planner):
         for i, a in enumerate(plan):
             if a["action"] == "say" and line(a) in lines: continue  # said already
             if LOOK in (1, 2, 4) and a["action"] == "move" and a["target"] in belief.seen and i + 1 < len(plan) and plan[i + 1]["action"] == "move": continue  # only passing through
-            if CAREFUL and a["action"] == "pick" and not w["hand"] and careful is None: careful = CAREFUL(request, history)
+            if CAREFUL and not plain and a["action"] == "pick" and not w["hand"] and careful is None: careful = CAREFUL(request, history)
             if a["action"] == "pick" and not w["hand"] and careful:
                 # How many there are is not known before the search: look everywhere first, then ask if several fit.
                 careful, kin = False, []
@@ -330,6 +362,9 @@ def episode(task, planner):
                     person, n = belief.address(x["target"], w); COUNT["asked"] += n; COUNT["addressed"] += 1
                     if person is None: problem = f"{x['target']}がこの部屋にいない" + ("ので、声が届かない" if x["action"] == "say" else "")
                     else: COUNT["wrong"] += person != x["target"]; problem = rc.act(w, log, dict(x, target=person))
+                elif x["action"] == "show":
+                    problem = None if w["people"].get(x["target"]) == w["robot"] else f"{x['target']}がこの部屋にいない"
+                    if not problem: log.append(("show", x["target"], w["hand"]))
                 else: problem = rc.act(w, log, x)
                 if problem and "中に入れない" in problem: belief.closed[x["target"]] = belief.closed.get(x["target"], 0) + 1
                 if belief.look(w): fresh_view = fresh_view or x["action"] in ("move", "open")
@@ -365,14 +400,14 @@ def episode(task, planner):
         question = bool(steps) and steps[-1]["a"]["action"] == "ask" and not error
         questions += question
         if question and right_to_ask or end and not error and not question and not news and not w["hand"] or not plan or repeated and not error and not news:
-            remark = CHECK(request, history, first, report, belief, w, visit) if CHECK and not question and checks < 2 else None
+            remark = CHECK(request, history, first, report, belief, w, visit) if CHECK and not plain and not question and checks < 2 else None
             checks += 1
             if not remark:
                 finished = True
                 break
             done.append(f"（見直し: まだ終わっていない。{remark}）"); lines.clear()
     met = bool(goal(w, log))
-    return dict(aim=aim, retries=retries, swapped=swapped, ok=met and finished, met=met, stopped=finished, questions=questions, rounds=rounds)
+    return dict(aim=aim, asked_back=asked_back, retries=retries, swapped=swapped, ok=met and finished, met=met, stopped=finished, questions=questions, rounds=rounds)
 
 # Problems kept out of sight while the prompt was written.
 HELD = [
@@ -398,6 +433,7 @@ def tasks():
     for i, (history, request, truth, told, goal) in enumerate(unseen.UNSEEN): out["unseen", i] = (history, request, truth, told, goal, False)
     for i, (history, request, truth, told, goal) in enumerate(purpose.PURPOSE): out["purpose", i] = (history, request, truth, told, goal, False)
     for i, (history, request, truth, told, goal) in enumerate(purpose.PURPOSE2): out["purpose2", i] = (history, request, truth, told, goal, False)
+    for i, (history, request, truth, told, goal) in enumerate(purpose.PURPOSE3): out["purpose3", i] = (history, request, truth, told, goal, False)
     return out
 
 def model(port, seed):
@@ -425,6 +461,7 @@ def main(name, port, seeds=3, only=None, workers=8):
     jobs = [(k, sd) for k in T for sd in range(seeds) if (k[0] in only.split(",") if only else not k[0].startswith("purpose")) and (not cases or k[1] in cases)]
     with ThreadPoolExecutor(workers) as pool:
         rows = [dict(set=k[0], case=k[1], seed=sd, **r) for (k, sd), r in zip(jobs, pool.map(lambda j: episode(T[j[0]], model(port, j[1])), jobs))]
+    if ASKS: print("計画の前に確かめた:", sum(r["asked_back"] for r in rows), "/", len(rows))
     if WHO: print("名前を伏せた試験: 相手に向かった回数", COUNT["addressed"], "名前を確かめた質問", COUNT["asked"], "別人に渡した・話した", COUNT["wrong"])
     os.makedirs(os.path.join(HERE, "results", "planner"), exist_ok=True)
     json.dump(dict(model=name, rows=rows), open(os.path.join(HERE, "results", "planner", name + ".json"), "w"), ensure_ascii=False)
@@ -451,9 +488,12 @@ if __name__ == "__main__":
             import check
             sys.modules["planner"] = sys.modules["__main__"]; check.pl = sys.modules["__main__"]; CHECK = lambda *a: check.leftover(int(sys.argv[2]), *a)
             CAREFUL = lambda *a: check.careful(int(sys.argv[2]), *a)
+        if NUMBERS:
+            import check
+            sys.modules["planner"] = sys.modules["__main__"]; check.pl = sys.modules["__main__"]; COUNTS = lambda *a: check.how_many(int(sys.argv[2]), *a) > 5
         if os.environ.get("CROSS"):
             import check
-            sys.modules["planner"] = sys.modules["__main__"]; check.pl = sys.modules["__main__"]; CROSS = lambda *a: check.agrees(int(sys.argv[2]), *a)
+            sys.modules["planner"] = sys.modules["__main__"]; check.pl = sys.modules["__main__"]; CROSS = lambda *a: (check.differs if ASKS else check.agrees)(int(sys.argv[2]), *a)
             if CHECK: CHECK = lambda *a: check.leftover(int(sys.argv[2]), *a) or check.overlooked(int(sys.argv[2]), *a)
         if os.environ.get("GOAL"):
             import check

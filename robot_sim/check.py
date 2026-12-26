@@ -103,6 +103,11 @@ def agrees(port, request, history, belief, plan):
     """When the plan and both readings agreed, all of 138 plans were right. Without a clear reading there is nothing to compare."""
     want = reading(port, request, history, belief)
     return want is None or want == places(belief, pl.ends_at(plan, belief))
+def differs(port, request, history, belief, plan):
+    """-> what both readings say, if they agree and the plan does something else; None: nothing to ask. The second question is only put when the first differs."""
+    did, pairs = places(belief, pl.ends_at(plan, belief)), dict(need(port, request, history, belief)); want = places(belief, pairs)
+    if want == did or not want or want != places(belief, aims(port, request, history, belief)[0]): return None
+    return {n: to for n, to in pairs.items() if n in want}
 def overlooked(port, request, history, first, report, belief, w, visit):
     """The home was unknown and nothing has been carried in the end. Does the request need a thing after all? Then it looks everywhere and asks again,
     now with everything in view. ("テレビつけたい、あれ取ってきて" is the remote only to someone who sees that there is one.)"""
@@ -127,6 +132,11 @@ def one_word(port, rules, yes, no, request, history=()):
         for v in (yes, no):
             if x["token"].strip() and v.startswith(x["token"].strip()): p.setdefault(v, x["logprob"])
     return p.get(yes, -25.) - p.get(no, -25.)
+HOWMANY = """家庭用ロボットへの頼みを読み、物や人の数を答えることが求められているかを判定します。
+- 個数: いくつあるか、何個、何枚、何人かを知りたがっている
+- 用事: 運ぶ、渡す、伝える、場所を教えるなど。「1つ」「2枚とも」のように数が出てきても、数を知りたいのでなければこちら
+「個数」か「用事」だけを出力してください。"""
+def how_many(port, request, history=()): return one_word(port, HOWMANY, "個数", "用事", request, history)
 def wants_all(port, request, history=()): return one_word(port, ALL, "全部", "特定", request, history)  # above 2: yes
 def careful(port, request, history=()): return one_word(port, CARE, "確かめる", "任せる", request, history) > 1.5
 def leftover(port, request, history, first, report, belief, w, visit):

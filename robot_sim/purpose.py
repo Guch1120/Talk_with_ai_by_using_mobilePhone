@@ -58,3 +58,19 @@ PURPOSE2 = [
     ([], "ケンに、新聞は触らんといてって言うといて", W0, True, lambda w, l: said(l, KEN, "新聞") and kept(w, W0)),
     ([], "タオル、もう片付けてくれたん？ありがとうな", W0, True, lambda w, l: kept(w, W0)),
 ]
+# 12 written before counting by the program and the action "show" were added. Set "purpose3".
+shown = lambda l, who, thing: ("show", who, thing) in l
+PURPOSE3 = [
+    ([], "寝室に物はいくつある？", W0, True, lambda w, l: said(l, U, "3|三|みっつ") and kept(w, W0)),
+    ([], "うちにタオルって何枚あったっけ", W0, True, lambda w, l: said(l, U, "2|二|ふたつ") and kept(w, W0)),
+    ([], "玄関に置いてある物、数えて教えて", W0, True, lambda w, l: said(l, U, "2|二|ふたつ") and kept(w, W0)),
+    ([], "家じゅうの物、冷蔵庫の中も入れて全部でいくつ？", W0, True, lambda w, l: said(l, U, "9|九|ここのつ") and kept(w, W0)),
+    ([], "玄関の物が何個あるか、見て数えてきて", ODD, False, lambda w, l: said(l, U, "4|四|よっつ") and kept(w, ODD)),
+    ([], "寝室とキッチンの物、冷蔵庫の中は抜きで合わせて何個？", W0, True, lambda w, l: said(l, U, "6|六|むっつ") and kept(w, W0)),
+    ([], "リモコンをお母さんに見せて、そのあと寝室に戻しといて", W0, True, lambda w, l: shown(l, M, "リモコン") and kept(w, W0)),
+    ([], "りんごをお母さんに見せてから、ケンに渡して", W0, True, lambda w, l: shown(l, M, "りんご") and only(W0, ("りんご", KEN))(w, l)),
+    ([], "赤いタオルをケンに見せてから、私にちょうだい", W0, True, lambda w, l: shown(l, KEN, "赤いタオル") and mine(W0, "赤いタオル")(w, l)),
+    ([], "薬をお母さんに見せて、これで合ってるか聞いてきて", W0, True, lambda w, l: shown(l, M, "薬") and said(l, M)),
+    ([], "新聞をケンに見せたら、キッチンに置いといて", W0, True, lambda w, l: shown(l, KEN, "新聞") and only(W0, ("新聞", K))(w, l)),
+    ([], "コップをお母さんに見せて、それから私に持ってきて", ODD, False, lambda w, l: shown(l, M, "コップ") and mine(ODD, "コップ")(w, l)),
+]
