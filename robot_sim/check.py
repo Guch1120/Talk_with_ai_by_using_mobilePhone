@@ -57,6 +57,58 @@ def missing(goals, belief):
     def room(at): return belief.people.get(at, at)
     look = [g for g in goals if g[0] == "まだ見ていない部屋"]; goals = [g for g in goals if g not in look]
     return look + [(n, to) for n, to in dict(goals).items() if pl.rs.KG.get(n, 0) <= 3 and belief.obj.get(n) != to and not (belief.obj.get(n) in belief.people or to in belief.people) or pl.rs.KG.get(n, 0) <= 3 and belief.obj.get(n) != to and room(belief.obj.get(n)) != room(to)]
+NEED = """あなたは家庭用ロボットへの頼みを読み、頼みを果たすには、家にある物のうちどれを、最後にどこへ（誰へ）運べばよいかを答える係です。
+- 言葉に出た物をそのまま写さず、相手が何をしたいのかを考えて、それに要る物を選ぶ
+- 「持ってきて」「ちょうだい」の行き先はユーザー。人に渡す物の行き先はその人
+- 運ぶ物が2つ以上あれば、全部を1行ずつ書く
+- 触るなと言われた物、重くて持てない物（3kgまで）は書かない
+- 話す、聞く、教える、返事をするだけなら「なし」
+
+例（別の家）: 頼み「窓がくもってるから、あれ貸して」
+意味: 窓をふく物がほしい
+運ぶ物:
+雑巾 → ユーザー
+例: 頼み「傘どこにあるか教えて」
+意味: 傘の場所を答えるだけ
+運ぶ物:
+なし"""
+def need(port, request, history, belief):
+    """The same question, but only the things that must move are named. Works in a home nobody has described, too."""
+    things = [n for n in belief.obj if n not in belief.people]
+    home = "\n".join(f"- {n}: {at}" + (f"（{pl.rs.KG[n]}kg）" if pl.rs.KG.get(n) else "") for n, at in belief.obj.items() if n in things) + "\n" + "\n".join(f"- {n}は{at}にいる" for n, at in belief.people.items())
+    past = "これまでの会話:\n" + "\n".join(f"ユーザー: {a}\nロボット: {b}" for a, b in history) + "\n\n" if history else ""
+    word = lambda L: "(" + " | ".join(f'"{x}"' for x in L) + ")"
+    unknown = "\n（まだ見ていない部屋がある。家にありそうな物の名前で答えてよい）" if belief.unseen() and not belief.told else ""
+    body = dict(messages=[dict(role="system", content=NEED), dict(role="user", content=f"{past}今の家:\n{home}{unknown}\n\n頼み: {request}")], temperature=0, max_tokens=120, chat_template_kwargs=dict(enable_thinking=False), lora=[dict(id=0, scale=0.)],
+                grammar='root ::= "意味: " [^\\n]{2,50} "\\n運ぶ物:\\n" ("なし" | one ("\\n" one){0,5})\none ::= thing " → " ' + word(pl.NAMES["rooms"] + pl.NAMES["people"]) + "\nthing ::= " + " | ".join([word(things)] * bool(things) + ["[^\\n →]{1,12}"] * bool(unknown or not things)))
+    d = json.load(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=200))["choices"][0]["message"]["content"]
+    return [tuple(x.split(" → ")) for x in d.split("\n") if " → " in x]
+def goal(port, how, request, history, belief):
+    """-> one line for the planner, or "": nothing is to be carried"""
+    pairs = need(port, request, history, belief) if how == "need" else [x for x in aims(port, request, history, belief)[0] if x[0] != "まだ見ていない部屋"] if belief.told else []
+    return "、".join(f"{n}は{to}" + ("のところ" if to in pl.NAMES["people"] else "") for n, to in dict(pairs).items() if belief.obj.get(n) != to)
+ROOM = lambda belief, at: belief.people.get(at, at)
+def places(belief, pairs):
+    """Rooms only: to a person or to their room is the same here."""
+    return {n: ROOM(belief, to) for n, to in dict(pairs).items() if n != "まだ見ていない部屋" and belief.obj.get(n) != to and pl.rs.KG.get(n, 0) <= 3}
+READ = {}
+def reading(port, request, history, belief):
+    """What two ways of asking agree on, as places of things. None: they do not agree. Neither has seen the plan."""
+    key = (request, belief.text(dict(robot="", hand=None, open=False, people=pl.rs.W0["people"], obj={})))
+    if key not in READ:
+        a, b = places(belief, need(port, request, history, belief)), places(belief, aims(port, request, history, belief)[0])
+        READ[key] = a if a == b else None
+    return READ[key]
+def agrees(port, request, history, belief, plan):
+    """When the plan and both readings agreed, all of 138 plans were right. Without a clear reading there is nothing to compare."""
+    want = reading(port, request, history, belief)
+    return want is None or want == places(belief, pl.ends_at(plan, belief))
+def overlooked(port, request, history, first, report, belief, w, visit):
+    """The home was unknown and nothing has been carried in the end. Does the request need a thing after all? Then it looks everywhere and asks again,
+    now with everything in view. ("テレビつけたい、あれ取ってきて" is the remote only to someone who sees that there is one.)"""
+    if belief.told or any(x.startswith(("pick", "ask")) for x in report) or not need(port, request, history, belief): return None
+    visit(); want = places(belief, need(port, request, history, belief))
+    return "、".join(f"{n}が{belief.obj[n]}にある。{to}に運ぶ" for n, to in want.items() if n in belief.obj) or None
 ALL = """家庭用ロボットへの頼みの言葉を読み、対象の決まり方を判定します。
 - 全部: ある種類や場所に当てはまる物や人を、残らず対象にする頼み。いくつあるかは言われておらず、探して漏れなく集める必要がある
 - 特定: 名前を挙げた物や人だけ、1つだけ、選んだ物だけが対象。お礼や雑談、質問も特定に入れる

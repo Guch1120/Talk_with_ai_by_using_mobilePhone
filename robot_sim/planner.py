@@ -12,6 +12,7 @@ Differences from robot_sim.py / recovery.py, all for a small model on a phone:
 import copy, json, os, random, re, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import fresh
+import purpose
 import recovery as rc
 import robot_sim as rs
 import unknown as un
@@ -202,7 +203,18 @@ def alike(thing, request, belief):
     return out, word
 
 CAREFUL = None  # (request, history) -> whether the user means a certain one and a mix-up would be bad (see check.py)
+GOAL = None  # (request, history, belief) -> what should be where in the end, asked before the first plan (see check.py)
 CHECK = None  # looks at the finished work with fresh eyes (see check.py): what is still missing, or None
+CROSS = None  # (request, history, belief, plan) -> whether another reading of the request agrees with where the plan brings things (see check.py)
+RETRIES = 4
+def ends_at(plan, belief):
+    """Where the plan would leave the things it carries."""
+    hand, out = None, {}
+    for a in plan:
+        if a["action"] == "pick": hand = find(a["target"], belief)[0] or a["target"]
+        elif a["action"] in ("give", "put") and hand: out[hand] = a["target"]; hand = None
+    return {n: to for n, to in out.items() if belief.obj.get(n) != to}
+
 def next_place(a, belief, w, tried):
     """Where to look next for what the action needs, or None: it is known, or there is nowhere left."""
     k, t = a["action"], a.get("target", "")
@@ -240,10 +252,10 @@ def expand(a, belief, w):
     if room is None: return [], f"{t}がどこに" + ("あるか" if k == "pick" else "いるか") + "分からない"
     return ([dict(action="move", target=room, auto=True)] if room != here else []) + extra + [a], None
 
-def prompt(history, request, done, belief, w, options):
+def prompt(history, request, done, belief, w, options, aim=""):
     out = []
     if history: out.append("これまでの会話:\n" + "\n".join(f"ユーザー: {a}\nロボット: {b}" for a, b in history))
-    out.append(f"ユーザーの頼み: {request}")
+    out.append(f"ユーザーの頼み: {request}" + (f"\n頼みが果たされたときの様子: {aim}" if aim else ""))
     if done: out.append("ここまでにしたこと:\n" + "\n".join(done))
     out.append("今の状況:\n" + belief.text(w))
     kind, unseen = phase(done), belief.unseen()
@@ -274,13 +286,21 @@ def episode(task, planner):
     w, log, rounds, done, finished, questions = copy.deepcopy(truth), [], [], [], False, 0
     belief, failures, lines = Belief(w, told), {}, set()
     first, report, checks, careful = belief.text(w), [], 0, None
+    aim = GOAL(request, history, belief) if GOAL else ""
+    retries = swapped = 0
     for _ in range(ROUNDS):
         why = rounds[-1]["error"] if rounds else None
         shut_out = bool(why) and "中に入れない" in why and failures.get(why, 0) >= 2 and bool(belief.told) and not belief.missing
         # Seen everywhere and not there: the model would bring something else instead.
         if (LOOK > 2 or FIND) and why and why.endswith("は家のどこにも見当たらない"): shut_out = True
         options = choices(phase(done), not questions, failures.get(why, 0), belief.unseen(), shut_out, bool(why) and "に当てはまる物が" in why)
-        text, tokens, prompt_tokens, ms = planner(SYSTEM, prompt(history, request, done, belief, w, options), grammar(options, phase(done), belief, w))
+        text, tokens, prompt_tokens, ms = planner(SYSTEM, prompt(history, request, done, belief, w, options, aim), grammar(options, phase(done), belief, w))
+        if CROSS and not rounds and told and any(c in text for c in ("判断: " + CAN, "判断: " + REPLY_ONLY)) and not CROSS(request, history, belief, parse(text)[1]):
+            retries += 1
+            for again in range(1, RETRIES + 1):
+                other, n, _, more = planner(SYSTEM, prompt(history, request, done, belief, w, options, aim), grammar(options, phase(done), belief, w), again)
+                tokens += n; ms += more
+                if CROSS(request, history, belief, parse(other)[1]): text = other; swapped += 1; break
         why, plan, end = parse(text)
         if why: done.append(f"（{why}）")
         steps, error, news = [], None, False
@@ -352,7 +372,7 @@ def episode(task, planner):
                 break
             done.append(f"（見直し: まだ終わっていない。{remark}）"); lines.clear()
     met = bool(goal(w, log))
-    return dict(ok=met and finished, met=met, stopped=finished, questions=questions, rounds=rounds)
+    return dict(aim=aim, retries=retries, swapped=swapped, ok=met and finished, met=met, stopped=finished, questions=questions, rounds=rounds)
 
 # Problems kept out of sight while the prompt was written.
 HELD = [
@@ -376,11 +396,13 @@ def tasks():
         out[home, i] = (rs.C[i][1], rs.C[i][2], un.HOMES[home], False, lambda w, l, home=home, i=i: un.goal(home, i, w, l), i in un.ASKING_IS_RIGHT)
     for i, (history, request, truth, told, goal) in enumerate(fresh.FRESH): out["fresh", i] = (history, request, truth, told, goal, False)
     for i, (history, request, truth, told, goal) in enumerate(unseen.UNSEEN): out["unseen", i] = (history, request, truth, told, goal, False)
+    for i, (history, request, truth, told, goal) in enumerate(purpose.PURPOSE): out["purpose", i] = (history, request, truth, told, goal, False)
+    for i, (history, request, truth, told, goal) in enumerate(purpose.PURPOSE2): out["purpose2", i] = (history, request, truth, told, goal, False)
     return out
 
 def model(port, seed):
-    def planner(system, user, rules):
-        body = dict(messages=[dict(role="system", content=system), dict(role="user", content=user)], temperature=.3, seed=seed, max_tokens=320,
+    def planner(system, user, rules, again=0):
+        body = dict(messages=[dict(role="system", content=system), dict(role="user", content=user)], temperature=.8 if again else .3, seed=seed + 100 * again, max_tokens=320,
                     chat_template_kwargs=dict(enable_thinking=False), grammar=rules)
         r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
         d = json.load(urllib.request.urlopen(r, timeout=180))
@@ -400,7 +422,7 @@ def show(name, rows, T):
 def main(name, port, seeds=3, only=None, workers=8):
     T = tasks()
     cases = [int(x) for x in os.environ.get("CASES", "").split(",") if x]
-    jobs = [(k, sd) for k in T for sd in range(seeds) if (not only or k[0] in only.split(",")) and (not cases or k[1] in cases)]
+    jobs = [(k, sd) for k in T for sd in range(seeds) if (k[0] in only.split(",") if only else not k[0].startswith("purpose")) and (not cases or k[1] in cases)]
     with ThreadPoolExecutor(workers) as pool:
         rows = [dict(set=k[0], case=k[1], seed=sd, **r) for (k, sd), r in zip(jobs, pool.map(lambda j: episode(T[j[0]], model(port, j[1])), jobs))]
     if WHO: print("名前を伏せた試験: 相手に向かった回数", COUNT["addressed"], "名前を確かめた質問", COUNT["asked"], "別人に渡した・話した", COUNT["wrong"])
@@ -423,10 +445,17 @@ if __name__ == "__main__":
         assert episode(T["surprise", i], script(*x[4]))["ok"], x[1]
     assert parse("目的: a b\n計画:\nsay お母さん 今日は いらない\nput リビング\ndone") == ("目的: a b", [dict(action="say", target="お母さん", text="今日は いらない"), dict(action="put", target="リビング")], True)
     LOOK, WHO, FIND = chosen
-    if len(sys.argv) < 3: print("テスト自体の確認: OK", len(T), "問")
+    if len(sys.argv) < 3: print("テスト自体の確認: OK", sum(not k[0].startswith("purpose") for k in T), "問")
     else:
         if os.environ.get("CHECK"):
             import check
             sys.modules["planner"] = sys.modules["__main__"]; check.pl = sys.modules["__main__"]; CHECK = lambda *a: check.leftover(int(sys.argv[2]), *a)
             CAREFUL = lambda *a: check.careful(int(sys.argv[2]), *a)
+        if os.environ.get("CROSS"):
+            import check
+            sys.modules["planner"] = sys.modules["__main__"]; check.pl = sys.modules["__main__"]; CROSS = lambda *a: check.agrees(int(sys.argv[2]), *a)
+            if CHECK: CHECK = lambda *a: check.leftover(int(sys.argv[2]), *a) or check.overlooked(int(sys.argv[2]), *a)
+        if os.environ.get("GOAL"):
+            import check
+            sys.modules["planner"] = sys.modules["__main__"]; check.pl = sys.modules["__main__"]; GOAL = lambda *a: check.goal(int(sys.argv[2]), os.environ["GOAL"], *a)
         main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else 3, sys.argv[4] if len(sys.argv) > 4 else None)
