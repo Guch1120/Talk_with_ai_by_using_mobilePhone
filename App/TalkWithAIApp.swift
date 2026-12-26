@@ -2659,6 +2659,7 @@ final class AudioProbe: ObservableObject {
                     "text": out.text, "prompt_tokens": out.promptTokens, "cached_tokens": out.cachedTokens, "output_tokens": out.outputTokens,
                     "prompt_ms": out.promptMs, "generate_ms": out.generateMs, "stopped_at_limit": out.stoppedAtLimit,
                     "evaluations": out.evaluations, "accepted_guesses": out.acceptedGuesses,
+                    "sample_ms": out.sampleMs, "guess_ms": out.guessMs, "evaluate_ms": out.evaluateMs,
                     "available_mb": DeviceMemorySnapshot.capture().availableBudget / 1_048_576,
                 ]
             }

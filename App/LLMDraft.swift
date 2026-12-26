@@ -1,5 +1,8 @@
 import Foundation
 import llama
+#if canImport(Accelerate)
+import Accelerate
+#endif
 
 /// The small model that guesses the next few words of the loaded LLM (Gemma 4's MTP drafter, 60-170 MB).
 ///
@@ -58,6 +61,7 @@ final class LLMDrafter {
     private let width: Int
     private let vocabularySize: Int
     private var state: [Float]
+    private var scratch: [Float] = []
     private var hasState = false
 
     init?(_ model: LLMDraftModel, target: OpaquePointer) {
@@ -139,8 +143,23 @@ final class LLMDrafter {
         counts.accepted += accepted
     }
 
-    /// The best token and its share among the best ten.
+    /// The best token and its probability.
     private func top(_ logits: UnsafeMutablePointer<Float>) -> (llama_token, Float) {
+        #if canImport(Accelerate)
+        // 262,000 entries: a plain loop takes longer than the drafter itself in a debug build.
+        let size = vDSP_Length(vocabularySize)
+        var highest: Float = 0, index: vDSP_Length = 0, sum: Float = 0
+        vDSP_maxvi(logits, 1, &highest, &index, size)
+        if scratch.count != vocabularySize { scratch = [Float](repeating: 0, count: vocabularySize) }
+        var offset = -highest, count = Int32(vocabularySize)
+        scratch.withUnsafeMutableBufferPointer { buffer in
+            let out = buffer.baseAddress!
+            vDSP_vsadd(logits, 1, &offset, out, 1, size)
+            vvexpf(out, out, &count)
+            vDSP_sve(out, 1, &sum, size)
+        }
+        return (llama_token(index), sum > 0 ? 1 / sum : 0)
+        #else
         var best = [(id: Int, logit: Float)]()
         var limit = -Float.infinity
         for i in 0..<vocabularySize where logits[i] > limit {
@@ -152,5 +171,6 @@ final class LLMDrafter {
         }
         guard let first = best.max(by: { $0.logit < $1.logit }) else { return (0, 0) }
         return (llama_token(first.id), 1 / best.reduce(0) { $0 + exp($1.logit - first.logit) })
+        #endif
     }
 }

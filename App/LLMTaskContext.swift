@@ -1,5 +1,8 @@
 import Foundation
 import llama
+#if canImport(Accelerate)
+import Accelerate
+#endif
 #if canImport(os)
 import os
 #endif
@@ -20,6 +23,10 @@ final class LLMTaskContext: @unchecked Sendable {
         /// How often the LLM ran for the output, and how many tokens came from right guesses.
         var evaluations = 0
         var acceptedGuesses = 0
+        /// Parts of `generateMs`: choosing words, guessing, evaluating.
+        var sampleMs = 0.0
+        var guessMs = 0.0
+        var evaluateMs = 0.0
     }
 
     private static let contextTokens = 4096
@@ -118,12 +125,18 @@ final class LLMTaskContext: @unchecked Sendable {
         drafter?.keepState(at: -1)
         while written.count < maxTokens {
             if cancelled.isSet { throw CancellationError() }
+            let t0 = ProcessInfo.processInfo.systemUptime
+            // Waits for the GPU here, so that the time of the evaluation is not counted as choosing.
+            llama_synchronize(context)
+            let t1 = ProcessInfo.processInfo.systemUptime
+            output.evaluateMs += (t1 - t0) * 1000
             guard let token = sampler.next(context, row) else { throw ConversationError.message("計画の生成に失敗しました") }
             if llama_vocab_is_eog(vocabulary, token) {
                 output.stoppedAtLimit = false
                 break
             }
             sampler.accept(token)
+            output.sampleMs += (ProcessInfo.processInfo.systemUptime - t1) * 1000
             bytes += piece(token)
             written.append(token)
             if let guess = guesses.first, guess == token {
@@ -136,12 +149,16 @@ final class LLMTaskContext: @unchecked Sendable {
             // Wrong guesses leave the cache again.
             if !guesses.isEmpty { llama_memory_seq_rm(memory, 0, llama_pos(position), -1) }
             if row >= 0 { drafter?.keepState(at: row) }
+            let t2 = ProcessInfo.processInfo.systemUptime
             guesses = drafter?.guess(after: token, at: position, limit: maxTokens - written.count) ?? []
+            let t3 = ProcessInfo.processInfo.systemUptime
+            output.guessMs += (t3 - t2) * 1000
             fill(&batch, 0, token, position, last: true)
             for (i, guess) in guesses.enumerated() { fill(&batch, i + 1, guess, position + i + 1, last: true) }
             batch.n_tokens = Int32(guesses.count + 1)
             try decode(batch, context)
             output.evaluations += 1
+            output.evaluateMs += (ProcessInfo.processInfo.systemUptime - t3) * 1000
             position += 1
             row = 0
         }
@@ -210,6 +227,7 @@ final class LLMTaskContext: @unchecked Sendable {
         private let chain: UnsafeMutablePointer<llama_sampler>
         private let grammar: UnsafeMutablePointer<llama_sampler>?
         private var candidates: [llama_token_data]
+        private let fresh: [llama_token_data]
 
         init(vocabulary: OpaquePointer, grammar text: String?, temperature: Float, seed: UInt32) throws {
             var made: UnsafeMutablePointer<llama_sampler>?
@@ -228,7 +246,8 @@ final class LLMTaskContext: @unchecked Sendable {
             llama_sampler_chain_add(chain, llama_sampler_init_dist(seed))
             self.chain = chain
             grammar = made
-            candidates = [llama_token_data](repeating: llama_token_data(id: 0, logit: 0, p: 0), count: Int(llama_vocab_n_tokens(vocabulary)))
+            fresh = (0..<llama_vocab_n_tokens(vocabulary)).map { llama_token_data(id: $0, logit: 0, p: 0) }
+            candidates = fresh
         }
 
         deinit {
@@ -251,7 +270,15 @@ final class LLMTaskContext: @unchecked Sendable {
 
         private func choose(_ logits: UnsafeMutablePointer<Float>, following grammar: UnsafeMutablePointer<llama_sampler>?) -> llama_token? {
             candidates.withUnsafeMutableBufferPointer { buffer in
+                #if canImport(Accelerate)
+                // The ids, then every logit into its entry of three 4-byte fields.
+                fresh.withUnsafeBufferPointer { buffer.baseAddress!.update(from: $0.baseAddress!, count: $0.count) }
+                buffer.baseAddress!.withMemoryRebound(to: Float.self, capacity: buffer.count * 3) {
+                    vDSP_mmov(logits, $0 + 1, 1, vDSP_Length(buffer.count), 1, 3)
+                }
+                #else
                 for i in 0..<buffer.count { buffer[i] = llama_token_data(id: llama_token(i), logit: logits[i], p: 0) }
+                #endif
                 var array = llama_token_data_array(data: buffer.baseAddress, size: buffer.count, selected: -1, sorted: false)
                 if let grammar { llama_sampler_apply(grammar, &array) }
                 llama_sampler_apply(chain, &array)
