@@ -32,9 +32,10 @@ TELL = {CANNOT, REPLY_ONLY, "あきらめて伝える"}
 def phase(done):
     return "start" if not done else "failed" if "→ 失敗" in done[-1] else "progress"
 
-def choices(kind, may_ask, same_failure, rooms_left, shut_out=False):
+def choices(kind, may_ask, same_failure, rooms_left, shut_out=False, unclear=False):
     """Drops what cannot help any more: a second question, one more try after repeated failures."""
     if kind == "failed" and shut_out: return ["あきらめて伝える"]  # the way is shut and nothing suggests the thing is elsewhere
+    if kind == "failed" and unclear: return [ASK if may_ask else "別のやり方をする", "あきらめて伝える"]  # two things fit the name: only the user knows
     out = [c for c in CHOICES[kind] if c != ASK or may_ask]
     if kind == "failed" and same_failure >= 2: out.remove("もう一度試す")
     if kind == "failed" and same_failure >= 3: out.remove("別のやり方をする")
@@ -174,7 +175,7 @@ def episode(task, planner):
     for _ in range(ROUNDS):
         why = rounds[-1]["error"] if rounds else None
         shut_out = bool(why) and "中に入れない" in why and failures.get(why, 0) >= 2 and bool(belief.told) and not belief.missing
-        options = choices(phase(done), not questions, failures.get(why, 0), belief.unseen(), shut_out)
+        options = choices(phase(done), not questions, failures.get(why, 0), belief.unseen(), shut_out, bool(why) and "に当てはまる物が" in why)
         text, tokens, prompt_tokens, ms = planner(SYSTEM, prompt(history, request, done, belief, w, options), grammar(options, phase(done), belief, w))
         why, plan, end = parse(text)
         if why: done.append(f"（{why}）")

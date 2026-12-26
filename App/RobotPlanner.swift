@@ -224,12 +224,14 @@ struct RobotPlanner: Sendable {
     }
 
     /// Leaves out what cannot help any more: a second question, one more try after repeated failures.
-    static func choices(_ phase: Phase, mayAsk: Bool, sameFailure: Int, roomsLeft: Bool, isShutOut: Bool = false) -> [String] {
+    static func choices(_ phase: Phase, mayAsk: Bool, sameFailure: Int, roomsLeft: Bool, isShutOut: Bool = false, isUnclear: Bool = false) -> [String] {
         switch phase {
         case .start: return ["できる", cannot] + (mayAsk ? [ask] : []) + [replyOnly]
         case .failed:
             // The way is shut and nothing suggests that the thing is elsewhere.
             if isShutOut { return [giveUp] }
+            // Two things fit the name: only the user knows which one, searching does not help.
+            if isUnclear { return (mayAsk ? [ask] : [otherWay]) + [giveUp] }
             return (sameFailure < 2 ? [retry] : []) + (roomsLeft ? [elsewhere] : []) + (sameFailure < 3 ? [otherWay] : []) + [giveUp]
         case .progress: return ["まだ終わっていない", allDone]
         }
@@ -422,7 +424,8 @@ struct RobotPlanner: Sendable {
             let phase: Phase = last == nil ? .start : last?.error != nil ? .failed : .progress
             let options = choices(
                 phase, mayAsk: !asked, sameFailure: last?.error.flatMap { failures[$0] } ?? 0,
-                roomsLeft: !belief.unseenRooms(body.rooms).isEmpty, isShutOut: belief.isShutOut(last?.error, times: last?.error.flatMap { failures[$0] } ?? 0)
+                roomsLeft: !belief.unseenRooms(body.rooms).isEmpty, isShutOut: belief.isShutOut(last?.error, times: last?.error.flatMap { failures[$0] } ?? 0),
+                isUnclear: last?.error?.contains("に当てはまる物が") == true
             )
             await onEvent?(.thinking)
             let thought = try await think(

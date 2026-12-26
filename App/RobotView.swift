@@ -77,6 +77,8 @@ final class RobotDemo: ObservableObject {
     private var home: RobotHomeSimulator?
     private var known: (things: [(name: String, place: String)], people: [String: String])?
     private var before: [RobotStep] = []
+    /// Questions in a row that the user is still answering.
+    private var openQuestions = 0
 
     enum Mishap: String, CaseIterable, Identifiable {
         case none = "なし", moved = "物と人が違う部屋にいる", slip = "つかみ損ねる", stuck = "冷蔵庫の扉が固い", blocked = "寝室に入れない"
@@ -135,6 +137,7 @@ final class RobotDemo: ObservableObject {
         home = nil
         known = nil
         before = []
+        openQuestions = 0
         show(RobotHomeSimulator(world: mishap.world))
     }
 
@@ -158,7 +161,7 @@ final class RobotDemo: ObservableObject {
         show(home)
         let told = known ?? (knowsLayout ? (usual.things, usual.people) : nil)
         let outcome = try await RobotPlanner.run(
-            request: request, conversation: conversation, before: before, told: told, body: home, stopsAtQuestion: true, think: think
+            request: request, conversation: Array(conversation.suffix(max(1, openQuestions))), before: before, told: told, body: home, stopsAtQuestion: true, think: think
         ) { [weak self] event in
             guard let self else { return }
             if case .planned(let round) = event, round.judgement == "できる", await self.isFirstPlan { await onEvent(.willAct) }
@@ -167,6 +170,8 @@ final class RobotDemo: ObservableObject {
                 await onEvent(.says(done.step.text))
             }
         }
+        // Older turns only mix their people into the new request.
+        openQuestions = outcome.question == nil ? 0 : openQuestions + 1
         known = (outcome.belief.things, outcome.belief.people)
         finish(outcome)
         let steps = outcome.rounds.flatMap(\.performed)
