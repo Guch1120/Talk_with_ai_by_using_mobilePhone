@@ -27,6 +27,12 @@ def ask(port, messages, grammar, slot=-1):
     t = time.time(); d = json.load(urllib.request.urlopen(r, timeout=200))
     return d["choices"][0]["message"]["content"], time.time() - t, d["usage"], d.get("timings", {})
 def picture(path): return dict(type="image_url", image_url=dict(url="data:image/jpeg;base64," + base64.b64encode(open(path, "rb").read()).decode()))
+def checklist(port, path, things, slot=-1):
+    """All things in one answer, each with yes or no. Naming what one sees is hard for the model, saying whether a thing is there is not."""
+    ask_for = "この写真に次の物は写っていますか。1つずつ、写っていれば「ある」、写っていなければ「ない」と答えてください。\n" + "\n".join(things)
+    rule = "root ::= " + ' "\\n" '.join(f'"{t}: " ("ある" | "ない")' for t in things)
+    text, sec, use, tm = ask(port, [dict(role="user", content=[picture(path), dict(type="text", text=ask_for)])], rule, slot)
+    return "ある: " + ("、".join(x.split(":")[0] for x in text.split("\n") if x.endswith("ある")) or "なし"), sec, use, tm
 def items(text, key):
     line = next((x for x in text.split("\n") if x.startswith(key)), key + "なし")[len(key):].strip()
     return [] if line == "なし" else list(dict.fromkeys(line.split("、")))
@@ -35,7 +41,9 @@ def walk(port, folder, frames, way, slot):
     for f in frames:
         place = f"場所: {f['room']}" + ("（部屋の入口から見た全体）" if f["view"] == "door" else "（冷蔵庫を開けて中を見ている）" if f["fridge_open"] else "（物が置いてある所の近く）")
         img = picture(f"{folder}/{f['out']}"); old = notes.get(f["room"], [])
-        if way == "notes":
+        if way == "check":
+            text, sec, use, tm = checklist(port, f"{folder}/{f['out']}", THINGS); now = items(text, "ある:")
+        elif way == "notes":
             # The model only says what lies where. What that means for the notes is the program's job.
             text, sec, use, tm = ask(port, [dict(role="system", content=PLACES), dict(role="user", content=[img, dict(type="text", text=place)])], G3)
             seen = [x for x in THINGS if x in text]
@@ -65,4 +73,4 @@ def main(port, folder, way, name="E4B"):
     print(f"   1枚 {sum(r['seconds'] for r in rows) / len(rows):.2f}秒 入力 平均{sum(r['tokens'] for r in rows) / len(rows):.0f} 最大{max(r['tokens'] for r in rows)}トークン")
     from collections import Counter
     print("   見落とし", dict(Counter(x for r in rows for x in set(r["truth"]) - set(r["got"]))), "見間違い", dict(Counter(x for r in rows for x in set(r["got"]) - set(r["truth"]))))
-main(sys.argv[1], sys.argv[2], sys.argv[3], *sys.argv[4:])
+if __name__ == "__main__": main(sys.argv[1], sys.argv[2], sys.argv[3], *sys.argv[4:])

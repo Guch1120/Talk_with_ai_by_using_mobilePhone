@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8"><title>おうちロボット計画シミュレーター</title>
-<meta name="claude:search" content="A replay viewer for household robot plans written by language models. Pick a request, compare every model side by side, and watch a small robot walk through a four-room home, carry things and talk to people until the plan succeeds or breaks. A second set shows RoboCup@Home tasks on floor plans, in Japanese and English. A flat, illustrated floor plan with a step list and a bar chart of model scores; a robot planning benchmark and simulator.">
+<meta name="claude:search" content="A replay viewer for household robot plans written by language models. Pick a request, compare every model side by side, and watch a small robot walk through a four-room home, carry things and talk to people until the plan succeeds or breaks. A second set shows RoboCup@Home tasks on floor plans. The home can also be opened as a 3D model, seen from above or through the robot's eyes. A flat, illustrated floor plan with a step list and a bar chart of model scores; a robot planning benchmark and simulator.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@500;700;900&display=swap" rel="stylesheet">
 <style>
@@ -28,12 +28,13 @@ small{font-size:14px}li.re{background:var(--soft);font-weight:700;font-size:14px
 .chips{display:flex;flex-wrap:wrap;gap:4px}.chips span{font-size:13px;line-height:1.3;padding:3px 8px;border-radius:7px;background:var(--soft)}.chips .e{background:var(--hot);color:light-dark(#fff,#2b1d3a)}.chips .y{background:var(--ok);color:light-dark(#fff,#2b1d3a)}.chips .r{background:var(--ink);color:var(--bg)}.row small{grid-column:2/-1;margin-top:-6px;font-weight:500}
 @media(max-width:760px){.stage,.pick{grid-template-columns:minmax(0,1fr)}.row{grid-template-columns:7.5em minmax(0,1fr) 3.6em}.cmp button{grid-template-columns:minmax(0,1fr) auto}.cmp .chips{grid-column:1/-1}}
 @media(prefers-reduced-motion:reduce){.mv{transition:none}}
-.env{display:inline-flex;border:3px solid var(--line);border-radius:16px;overflow:hidden;margin:6px 0 10px}.env button{border:0;border-radius:0;min-height:48px;padding:8px 20px}.env button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.env{display:inline-flex;border:3px solid var(--line);border-radius:16px;overflow:hidden;margin:6px 0 10px}.env button{border:0;border-radius:0;min-height:48px;padding:8px 20px}.env button[aria-pressed=true],.bar button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
 .rooms{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:10px}.rooms section{border:3px solid var(--line);border-radius:18px;padding:12px 14px;min-height:150px}.rooms section.here{outline:5px solid var(--hot);outline-offset:-1px}.rooms section.dark{opacity:.55}.rooms h3{margin:0 0 6px;font-size:18px;font-weight:900}
 .who{display:inline-block;padding:3px 9px;border-radius:9px;background:var(--ink);color:var(--bg);font-size:14px;font-weight:700;margin:0 4px 5px 0}.who.bot{background:var(--hot);color:light-dark(#fff,#2b1d3a)}.at{font-size:14px;line-height:1.55}.at b{font-weight:700}.at mark{background:var(--hot);color:light-dark(#fff,#2b1d3a);border-radius:5px;padding:0 4px}
 .goals{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0}.goals span{font-size:14px;font-weight:700;padding:3px 9px;border-radius:8px;border:2px solid currentColor}
 .eng{display:block;font-weight:500;font-size:14px;opacity:.78;line-height:1.4}.scroll{overflow-x:auto}#aMap{min-width:640px}.hint{font-size:14px;margin:8px 0 0}.mini{font-size:13px}.en{font-size:13px;font-weight:500}.plate{fill:var(--card);opacity:.88}.plate.hotp{fill:var(--hot);opacity:1}text.hotp{fill:light-dark(#fff,#2b1d3a)}summary{cursor:pointer;font-weight:700;min-height:44px;padding:10px 0}#aSteps{max-height:640px;overflow-y:auto}
-</style></head><body><main>
+.box3{position:relative;height:min(68vh,620px);border:3px solid var(--line);border-radius:20px;overflow:hidden;background:var(--card)}.box3 canvas{display:block;width:100%;height:100%;touch-action:none;border-radius:17px}.ask3{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:10px;text-align:center;padding:16px}.ask3 p{margin:0}
+</style><script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script></head><body><main>
 <h1>おうちロボット計画シミュレーター</h1>
 <p>AIが立てた行動計画を、小さな家の中で実際に動かします。言葉の上手さではなく、頼みごとが果たされたかで合否を決めます。</p>
 <div class="env" role="group" aria-label="環境"><button data-env="home" aria-pressed="true">いつもの家</button><button data-env="arena" aria-pressed="false">RoboCup@Home</button></div>
@@ -43,6 +44,10 @@ small{font-size:14px}li.re{background:var(--soft);font-weight:700;font-size:14px
 <svg id="home" viewBox="0 0 800 560" role="img" aria-label="四つの部屋がある家の見取り図"></svg>
 <div class="bar"><button class="main" id="play">再生</button><button id="prev">1つ戻る</button><button id="next">1つ進む</button><span id="count"></span></div></div>
 <div><div class="say" id="req"></div><ol id="steps"></ol><div class="verdict" id="verdict"></div><small id="why"></small></div></div>
+<h2>家を3Dで見る</h2><p>画像入力の試験で使う家です。上の再生に合わせて、ロボットと物が動きます。ロボットの目に切り替えると、その部屋でカメラに写る景色になります。</p>
+<div class="box3" id="box3"><div class="ask3" id="ask3"><button class="main" id="go3">3Dの家を開く</button><p id="note3">約14MBを読み込みます</p></div></div>
+<div class="bar"><button data-view="all" aria-pressed="true">家全体</button><button data-view="eye" aria-pressed="false">ロボットの目</button><button id="play3">再生</button><button id="prev3">1つ戻る</button><button id="next3">1つ進む</button><span id="at3"></span></div>
+<p class="hint">ドラッグで回転、2本指かホイールで拡大します。人はまだ仮の形です。明るさや反射は簡略化しているので、試験用の画像はBlenderで別に描いています。家具はPoly Haven（CC0）、コップはYCB Object Set（CC BY 4.0）の3Dモデルです。</p>
 <h2>この頼みごとを全モデルで比べる</h2><p>各モデルの1回目の挑戦を、行動の順に並べています。丸1つが1回の挑戦です（PCは2〜3回、iPhoneは1回）。押すとそのモデルの動きを上で再生します。</p><div class="cmp" id="cmp"></div>
 <h2>改良の前と後</h2><p>PCとiPhoneそれぞれで、改良の前と後に同じ問題を解かせた結果です。全問題を合わせた成功率で比べています。古い記録も消さずに残してあります。</p><div id="gen"></div>
 <h2 id="scoreTitle">モデルごとの成功率</h2><p id="legend"></p><div id="scores"></div>
@@ -95,7 +100,7 @@ function draw(){const t=pick();$('home').style.visibility=t?'':'hidden';if(!t){$
  document.querySelectorAll('#steps [data-n]').forEach(li=>li.classList.toggle('now',+li.dataset.n===step));$('count').textContent=`${step} / ${t.steps.length-1} 手`;
  const end=step===t.steps.length-1;$('verdict').innerHTML=end?(t.ok?`<span class="yes">成功。頼みごとが果たされた${t.redo?`（${kind()>2?'追加の計画':'作り直し'}${t.redo}回）`:''}</span>`:`<span class="no">失敗。${esc(t.e||'最後まで動いたが、頼みごとは果たされなかった')}</span>`):'';
  const w=t.whys?.[t.steps[Math.max(step,1)]?.q??0];$('why').textContent=w?'AIの考え: '+w:'';
- $('play').textContent=timer?'止める':end&&step?'もう一度':'再生'}
+ $('play').textContent=timer?'止める':end&&step?'もう一度':'再生';window.homeStep={r:s.r,f:s.f,o:obj,p:ppl};dispatchEvent(new CustomEvent('homestep',{detail:window.homeStep}))}
 function stop(){clearInterval(timer);timer=null}
 function load(){stop();step=0;const c=D.cases[caseNo()];if(c.f)$('mode').value='8';else if(kind()===8||c.s&&kind()!==5&&!(kind()===2&&D.models.some(m=>m.plans[caseNo()][2])))$('mode').value='5';const k=kind(),t=pick();
  $('req').innerHTML=c.h.map(([u,a])=>`<div>あなた: ${esc(u)}</div><div>ロボット: ${esc(a)}</div>`).join('')+`あなた: ${esc(c.u)}`+(c.s?`<div><small>想定外の出来事: ${esc(c.k)}（ロボットは知らない）</small></div>`:'');
@@ -203,4 +208,4 @@ $('aPlay').onclick=()=>{if(clock){halt();paint();return}const L=play()?.steps.le
 const env=e=>{stop();halt();const a=e==='arena';$('envHome').hidden=a;$('envArena').hidden=!a;document.querySelectorAll('[data-env]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.env===e));try{history.replaceState(null,'',a?'#robocup':'#house')}catch{}a?open_():draw()};
 document.querySelectorAll('[data-env]').forEach(b=>b.onclick=()=>env(b.dataset.env));$('aModel').value=Math.max(0,A.models.findIndex(m=>m.name.startsWith('iPhone')));if(A.models.length&&location.hash==='#robocup')setTimeout(()=>env('arena'));}
 load();step=Math.min(3,(pick()?.steps.length||1)-1);draw();
-}</script></body></html>
+}</script><script type="module" src="home3d.js"></script></body></html>

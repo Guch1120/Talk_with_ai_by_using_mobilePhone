@@ -8,6 +8,7 @@ import bpy, json, math, os, random, sys
 from mathutils import Vector
 HERE = os.path.dirname(os.path.abspath(__file__)); A = os.path.join(HERE, "assets")
 C, D = bpy.context, bpy.data
+HOME = False  # True while home.py builds the whole home: rooms get a doorway
 
 def material(name, color=(.8, .8, .8), rough=.5, metal=0, glass=0, texture=None, scale=1, tint=None):
     m = D.materials.new(name); m.use_nodes = True; n, l = m.node_tree.nodes, m.node_tree.links; b = n["Principled BSDF"]
@@ -107,8 +108,9 @@ W, L_, H = 4.4, 4.2, 2.5
 def shell(floor, wall, scale=.6):
     f, w = material("floor", texture=floor, scale=scale), material("wall", texture="painted_plaster_wall", scale=.5, tint=wall); white = material("white", (.9, .9, .88), .5)
     box((W, L_, .1), (0, L_ / 2, -.1), f, 0)
-    for s, at in (((W, .1, H), (0, L_ + .05, 0)), ((.1, L_, H), (-W / 2 - .05, L_ / 2, 0)), ((.1, L_, H), (W / 2 + .05, L_ / 2, 0)), ((W, .1, H), (0, -.05, 0))): box(s, at, w, 0)
-    box((W, L_, .1), (0, L_ / 2, H), white, 0)
+    front = [((W / 2 - .5, .1, H), (-W / 4 - .25, -.05, 0)), ((W / 2 - .5, .1, H), (W / 4 + .25, -.05, 0)), ((1, .1, H - 2.1), (0, -.05, 2.1))] if HOME else [((W, .1, H), (0, -.05, 0))]
+    for s, at in [((W, .1, H), (0, L_ + .05, 0)), ((.1, L_, H), (-W / 2 - .05, L_ / 2, 0)), ((.1, L_, H), (W / 2 + .05, L_ / 2, 0))] + front: box(s, at, w, 0)
+    box((W, L_, .1), (0, L_ / 2, H), white, 0).name = "天井"
     for s, at in (((W, .02, .08), (0, L_ - .01, 0)), ((.02, L_, .08), (-W / 2 + .01, L_ / 2, 0)), ((.02, L_, .08), (W / 2 - .01, L_ / 2, 0))): box(s, at, white, .003)
 def lamp(power, warm=1.0):
     l = D.lights.new("l", "AREA"); l.energy = power; l.size = 1.4; l.color = (1, .93 * warm, .84 * warm); o = D.objects.new("l", l); o.location = (0, 1.9, H - .03); C.collection.objects.link(o)
@@ -120,21 +122,26 @@ def living(job, R):
     model("sofa_02", (-.75, 3.45, 0), 0); _, t = model("modern_coffee_table_01", (.05, 2.05, 0), 0); lo, hi = bounds(t)
     _, c = model("modern_wooden_cabinet", (1.45, 3.85, 0), 0); z = top(c); black = material("tv", (.01, .01, .012), .12); box((1.05, .04, .6), (1.45, 3.9, z + .07), black, .008); box((.3, .18, .07), (1.45, 3.88, z), black, .004)
     model("potted_plant_01", (-1.9, 3.8, 0)); return grid(lo.x + .16, hi.x - .16, (lo.y + hi.y) / 2 - .06, hi.z, 5) + grid(lo.x + .25, hi.x - .25, (lo.y + hi.y) / 2 + .16, hi.z, 4), [(1.6, 1.5, 0), (-1.6, 1.5, 0)]
+def shelf(i): return (-1.68 + .19 * (i % 3), 3.72, .96 if i < 3 else 1.31)
+def fridge(opened):
+    body, steel, x, y = material("fridge", (.88, .89, .9), .28), material("steel", (.6, .6, .62), .25, 1), -1.5, 3.82
+    if opened:
+        for s, at in (((.7, .03, 1.75), (x, y + .3, 0)), ((.03, .62, 1.75), (x - .335, y, 0)), ((.03, .62, 1.75), (x + .335, y, 0)), ((.7, .62, .06), (x, y, 0)), ((.7, .62, .04), (x, y, 1.71)), ((.68, .6, .05), (x, y, .62))): box(s, at, body, 0)
+        glass = material("shelf", (.9, .95, 1), .1, glass=.8)
+        for h in (.95, 1.3): box((.63, .5, .01), (x, y + .02, h), glass, .002)
+        l = D.lights.new("f", "AREA"); l.energy = 6; l.size = .4; o = D.objects.new("f", l); o.location = (x, y - .1, 1.69); C.collection.objects.link(o)
+        box((.05, .68, 1.08), (x - .37, y - .66, .67), body, .015); box((.7, .05, .6), (x, y - .33, .03), body, .015)
+    else: box((.7, .66, .62), (x, y, .02), body, .015); box((.7, .66, 1.08), (x, y, .66), body, .015); box((.025, .03, .42), (x + .28, y - .35, .8), steel, .006); box((.025, .03, .3), (x + .28, y - .35, .28), steel, .006)
 def kitchen(job, R):
     shell("grey_tiles", (.93, .95, .93), .5); lamp(110); door, stone, steel = material("door", (.86, .87, .85), .35), material("stone", (.28, .28, .3), .25), material("steel", (.6, .6, .62), .25, 1)
     for i in range(3): box((.62, .6, .82), (-.35 + i * .64, 3.86, .06), door, .006); box((.3, .015, .015), (-.35 + i * .64, 3.545, .78), steel, .004)
     box((1.96, .66, .04), (.29, 3.86, .88), stone, .006); box((.5, .36, .012), (.93, 3.86, .915), steel, .01); tube(.014, .3, (.93, 4.08, .92), steel)
     box((1.96, .012, .55), (.29, L_ - .012, .92), material("tile", texture="interior_tiles", scale=2), 0)
     for i in range(3): box((.62, .34, .62), (-.35 + i * .64, 4.0, 1.6), door, .006)
-    model("electric_stove", (1.72, 3.84, 0), 0); body = material("fridge", (.88, .89, .9), .28); x, y = -1.5, 3.82; opened = job.get("fridge_open")
-    if opened:
-        for s, at in (((.7, .03, 1.75), (x, y + .3, 0)), ((.03, .62, 1.75), (x - .335, y, 0)), ((.03, .62, 1.75), (x + .335, y, 0)), ((.7, .62, .06), (x, y, 0)), ((.7, .62, .04), (x, y, 1.71)), ((.68, .6, .05), (x, y, .62))): box(s, at, body, 0)
-        glass = material("shelf", (.9, .95, 1), .1, glass=.8)
-        for h in (.95, 1.3): box((.63, .5, .01), (x, y + .02, h), glass, .002)
-        l = D.lights.new("f", "AREA"); l.energy = 6; l.size = .4; o = D.objects.new("f", l); o.location = (x, y - .1, 1.69); C.collection.objects.link(o)
-        d = box((.05, .68, 1.08), (x - .37, y - .66, .67), body, .015); box((.7, .05, .6), (x, y - .33, .03), body, .015)
-        for i, n in enumerate(job.get("inside", [])): THING[n]((x - .18 + .19 * (i % 3), y - .1, .96 if i < 3 else 1.31), 0, R)
-    else: box((.7, .66, .62), (x, y, .02), body, .015); box((.7, .66, 1.08), (x, y, .66), body, .015); box((.025, .03, .42), (x + .28, y - .35, .8), steel, .006); box((.025, .03, .3), (x + .28, y - .35, .28), steel, .006)
+    model("electric_stove", (1.72, 3.84, 0), 0)
+    if not HOME:
+        fridge(job.get("fridge_open"))
+        for i, n in enumerate(job.get("inside", [])): THING[n](shelf(i), 0, R)
     model("wall_clock", (-.95, L_ - .04, 1.8)); return grid(-.55, .55, 3.68, .92, 5) + grid(-.45, .5, 3.92, .92, 4), [(.9, 2.5, 0), (-.3, 2.4, 0)]
 def entrance(job, R):
     shell("herringbone_parquet", (.94, .9, .84), .5); lamp(85); wood = material("dw", (.2, .09, .04), .4); steel = material("steel", (.6, .6, .62), .25, 1)
@@ -163,18 +170,28 @@ def draw(job):
         turn, dx, dy = R.uniform(-.35, .35), R.uniform(-.012, .012), R.uniform(-.012, .012)
         if n in small: THING[n]((place[n][0] + dx, place[n][1] + dy, place[n][2] + .001), turn, R)
     for n, at in zip(big, ground): THING[n](at, R.uniform(-.4, .4), R)
-    cam = D.cameras.new("c"); cam.angle = math.radians(job.get("fov", 68)); o = D.objects.new("c", cam); C.collection.objects.link(o); s.camera = o
+    camera(job, R, slots); quality(job); bpy.ops.render.render(write_still=True)
+def camera(job, R, slots, base=None):
+    o = C.scene.camera
+    if not o: o = D.objects.new("カメラ", D.cameras.new("c")); C.collection.objects.link(o); C.scene.camera = o
+    o.data.angle = math.radians(job.get("fov", 68))
     # "door": the whole room from where one enters. "near": the robot stands in front of the place where things lie.
     mid = Vector((sum(p[0] for p in slots) / len(slots), sum(p[1] for p in slots) / len(slots), slots[0][2])) if not job.get("fridge_open") else Vector((-1.25, 3.8, 1.05))
     if job.get("view") == "near": where, look = (mid.x + R.uniform(-.1, .1), mid.y - (1.6 if job.get("fridge_open") else 1.25), mid.z + .5), mid
     else: where, look = (R.uniform(-.25, .25), .35, 1.35), (.1, 3.2, .85)
-    where, look = job.get("eye", where), job.get("look", look); o.location = where; o.rotation_euler = (Vector(look) - Vector(where)).to_track_quat("-Z", "Y").to_euler()
-    s.render.engine = "CYCLES"; s.cycles.samples = job.get("samples", 96); s.cycles.use_denoising = True; s.cycles.max_bounces = 7; s.render.resolution_x, s.render.resolution_y = job.get("size", (960, 720)); s.view_settings.view_transform = "AgX"; s.view_settings.exposure = job.get("exposure", .3)
+    where, look = job.get("eye", where), job.get("look", look); o.location = where; o.rotation_euler = (Vector(look) - Vector(where)).to_track_quat("-Z", "Y").to_euler(); C.view_layer.update()
+    if base: o.matrix_world = base @ o.matrix_world
+def quality(job):
+    s = C.scene; s.render.engine = "CYCLES"; s.cycles.samples = job.get("samples", 96); s.cycles.use_denoising = True; s.cycles.max_bounces = 7; s.render.resolution_x, s.render.resolution_y = job.get("size", (960, 720)); s.view_settings.view_transform = "AgX"; s.view_settings.exposure = job.get("exposure", .3)
     if job.get("gpu", True):
         p = C.preferences.addons["cycles"].preferences; p.compute_device_type = "OPTIX"; p.get_devices()
         for d in p.devices: d.use = d.type == "OPTIX"
         s.cycles.device = "GPU"
-    s.render.image_settings.file_format = "JPEG"; s.render.image_settings.quality = 92; s.render.filepath = os.path.abspath(job["out"]); bpy.ops.render.render(write_still=True)
+    s.render.image_settings.file_format = "JPEG"; s.render.image_settings.quality = 92; s.render.filepath = os.path.abspath(job["out"])
 
 if __name__ == "__main__":
-    for job in json.load(open(sys.argv[sys.argv.index("--") + 1])): draw(job)
+    what = sys.argv[sys.argv.index("--") + 1]
+    if what != "-":
+        for job in json.load(open(what)): draw(job)
+    else:  # one job per line, for a program that needs the pictures as it goes
+        for text in sys.stdin: draw(json.loads(text)); print("DRAWN", flush=True)
