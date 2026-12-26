@@ -104,7 +104,7 @@ struct RobotBelief: Sendable {
         return before != snapshot
     }
 
-    static let hand = "手"
+    static let hand = "手", nowhere = "は家のどこにも見当たらない"
 
     private var snapshot: [String] {
         things.map { "\($0.name)@\($0.place)" }.sorted() + people.map { "\($0.key)@\($0.value)" }.sorted()
@@ -117,7 +117,8 @@ struct RobotBelief: Sendable {
     }
 
     func isShutOut(_ error: String?, times: Int) -> Bool {
-        times >= 2 && wasTold && missing.isEmpty && error?.contains("中に入れない") == true
+        // Seen everywhere and not there: the model would bring something else instead.
+        times >= 2 && wasTold && missing.isEmpty && error?.contains("中に入れない") == true || error?.hasSuffix(Self.nowhere) == true
     }
 
     func describe(_ body: RobotBody) -> String {
@@ -150,11 +151,12 @@ struct RobotBelief: Sendable {
     func find(_ name: String, rooms: [String]) -> (thing: String?, problem: String?) {
         let known = things.map(\.name)
         if known.contains(name) { return (name, nil) }
+        if people[name] != nil { return (nil, "\(name)は人なので、手に取れない") }
         let short = name.hasPrefix("お") ? String(name.dropFirst()) : name
         let fits = short.isEmpty ? [] : known.filter { $0.contains(short) || name.contains($0) }
         if fits.count == 1 { return (fits[0], nil) }
         if fits.count > 1 { return (nil, "「\(name)」に当てはまる物が\(fits.joined(separator: "と"))の\(fits.count)つある") }
-        return (nil, unseenRooms(rooms).isEmpty ? "\(name)は家のどこにも見当たらない" : "\(name)がどこにあるか分からない")
+        return (nil, unseenRooms(rooms).isEmpty ? name + Self.nowhere + (seenFridge ? "" : "。冷蔵庫の中はまだ見ていない") : "\(name)がどこにあるか分からない")
     }
 }
 
@@ -399,6 +401,23 @@ struct RobotPlanner: Sendable {
         return (walk + extra + [step], nil)
     }
 
+    /// Looking for something is a skill of the robot: where to look next for what the step needs. Nil when it is known, or when nowhere is left.
+    /// The model hears only how the search ended.
+    static func nextPlace(for step: RobotStep, belief: RobotBelief, body: RobotBody, lastThing: String?, tried: Set<String>) -> String? {
+        switch step.action {
+        case .pick:
+            let isLast = lastThing.map { !step.target.isEmpty && $0.contains(step.target) && belief.held.contains($0) } ?? false
+            guard belief.holding == nil, !isLast, !step.target.isEmpty, !body.people.contains(step.target) else { return nil }
+            let (thing, problem) = belief.find(step.target, rooms: body.rooms)
+            guard thing == nil, problem?.contains("に当てはまる物が") != true else { return nil }
+        case .give, .say:
+            guard body.people.contains(step.target), step.action == .say || belief.holding != nil else { return nil }
+            if let room = belief.people[step.target], !tried.contains(room) { return nil }
+        default: return nil
+        }
+        return belief.unseenRooms(body.rooms).first { belief.closedRooms[$0] == nil && !tried.contains($0) }
+    }
+
     /// `before`: what was done for the previous request, so that "that one" has a meaning.
     /// `told`: where things and people are said to be, nil when the robot has to find out.
     static func run(
@@ -443,14 +462,7 @@ struct RobotPlanner: Sendable {
 
             for step in plan {
                 if step.action == .say, worked.contains(step.line) { continue }
-                let (todo, problem) = expand(step, belief: belief, body: body, lastThing: lastThing)
-                round.error = problem
-                if problem != nil {
-                    let failed = PerformedStep(step: step, error: problem, after: await body.observe())
-                    round.performed.append(failed)
-                    await onEvent?(.performed(failed))
-                }
-                for action in todo {
+                func act(_ action: RobotStep) async throws {
                     try Task.checkCancellation()
                     let held = belief.holding
                     round.error = await body.perform(action)
@@ -465,7 +477,32 @@ struct RobotPlanner: Sendable {
                     let performed = PerformedStep(step: action, error: round.error, after: seen)
                     round.performed.append(performed)
                     await onEvent?(.performed(performed))
-                    if round.error != nil { break }
+                }
+                var tried: Set<String> = []
+                search: while true {
+                    round.error = nil
+                    while let place = nextPlace(for: step, belief: belief, body: body, lastThing: lastThing, tried: tried) {
+                        tried.insert(place)
+                        guard place != belief.room else { continue }
+                        try await act(RobotStep(action: .move, target: place, isAutomatic: true))
+                        // A shut door: look elsewhere. Anything else, such as something dropped, is for the model.
+                        if round.error != nil, belief.closedRooms[place] == nil { break search }
+                    }
+                    let (todo, problem) = expand(step, belief: belief, body: body, lastThing: lastThing)
+                    round.error = problem
+                    if problem != nil {
+                        let failed = PerformedStep(step: step, error: problem, after: await body.observe())
+                        round.performed.append(failed)
+                        await onEvent?(.performed(failed))
+                    }
+                    for action in todo {
+                        try await act(action)
+                        if round.error != nil { break }
+                    }
+                    // Not here after all: look on, unless there is nowhere left.
+                    guard round.error?.contains("がこの部屋に") == true else { break }
+                    tried.insert(belief.room)
+                    if nextPlace(for: step, belief: belief, body: body, lastThing: lastThing, tried: tried) == nil { break }
                 }
                 if let error = round.error {
                     done.append("\(step.line) → 失敗。\(error)")

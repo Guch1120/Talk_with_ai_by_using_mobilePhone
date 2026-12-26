@@ -61,7 +61,49 @@ final class LLMEyes: @unchecked Sendable {
         }
     }
 
-    private func run(_ picture: Data, _ question: String, _ grammar: String?, _ maxTokens: Int) throws -> Answer {
+    /// Which of these things are in the picture? One "thing: ある/ない" per line. The model only decides between the two words;
+    /// everything else is given to it, several tokens at once.
+    func check(_ picture: Data, for things: [String]) async throws -> Answer {
+        let question = "この写真に次の物は写っていますか。1つずつ、写っていれば「ある」、写っていなければ「ない」と答えてください。\n" + things.joined(separator: "\n")
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result { try self.run(picture, question, nil, 0, things: things) }) }
+        }
+    }
+
+    private func decide(_ things: [String], from start: llama_pos, _ context: OpaquePointer, _ answer: inout Answer) throws {
+        let yes = tokens(" ある"), no = tokens(" ない")
+        guard let first = yes.first, let second = no.first, first != second else { throw ConversationError.message("このLLMでは一覧の確認ができません") }
+        var position = start, pending: [llama_token] = []
+        for (index, thing) in things.enumerated() {
+            pending += tokens((index == 0 ? "" : "\n") + thing + ":")
+            var batch = llama_batch_init(Int32(pending.count), 0, 1)
+            defer { llama_batch_free(batch) }
+            for (i, token) in pending.enumerated() {
+                batch.token[i] = token
+                batch.pos[i] = position + llama_pos(i)
+                batch.n_seq_id[i] = 1
+                batch.seq_id[i]?[0] = 0
+                batch.logits[i] = i == pending.count - 1 ? 1 : 0
+            }
+            batch.n_tokens = Int32(pending.count)
+            guard Int(position) + pending.count < Self.contextTokens, llama_decode(context, batch) == 0,
+                  let logits = llama_get_logits_ith(context, -1) else { throw ConversationError.message("画像への答えの処理に失敗しました") }
+            position += llama_pos(pending.count)
+            answer.outputTokens += pending.count
+            let isThere = logits[Int(first)] > logits[Int(second)]
+            answer.text += (index == 0 ? "" : "\n") + thing + (isThere ? ": ある" : ": ない")
+            pending = isThere ? yes : no
+        }
+    }
+
+    private func tokens(_ text: String) -> [llama_token] {
+        let bytes = Int32(text.utf8.count)
+        var out = [llama_token](repeating: 0, count: Int(bytes) + 8)
+        let count = llama_tokenize(vocabulary, text, bytes, &out, Int32(out.count), false, false)
+        return count > 0 ? Array(out.prefix(Int(count))) : []
+    }
+
+    private func run(_ picture: Data, _ question: String, _ grammar: String?, _ maxTokens: Int, things: [String] = []) throws -> Answer {
         var answer = Answer()
         let start = ProcessInfo.processInfo.systemUptime
         try load()
@@ -99,6 +141,11 @@ final class LLMEyes: @unchecked Sendable {
         let seen = ProcessInfo.processInfo.systemUptime
         answer.seeMs = (seen - loaded) * 1000
 
+        if !things.isEmpty {
+            try decide(things, from: position, context, &answer)
+            answer.generateMs = (ProcessInfo.processInfo.systemUptime - seen) * 1000
+            return answer
+        }
         let sampler = try LLMTaskContext.Sampler(vocabulary: vocabulary, grammar: grammar, temperature: 0, seed: 0)
         var batch = llama_batch_init(1, 0, 1), bytes: [UInt8] = []
         defer { llama_batch_free(batch) }

@@ -2667,15 +2667,16 @@ final class AudioProbe: ObservableObject {
                 ]
             }
 
-        // The loaded LLM looks at a picture: image (base64 of a JPEG or PNG), question, grammar, max_tokens. `close` frees the projector.
+        // The loaded LLM looks at a picture: image (base64 of a JPEG or PNG) and either question, grammar, max_tokens or `things`, a list to check. `close` frees the projector.
         case ("POST", "/api/llm/look"):
             respond(on: connection, to: request) { json in
                 let eyes = try await self.languageModel.eyes()
                 if json["close"] as? Bool == true { await eyes.close(); return ["available_mb": DeviceMemorySnapshot.capture().availableBudget / 1_048_576] }
                 guard let picture = Data(base64Encoded: json["image"] as? String ?? "") else { throw ConversationError.message("image がありません") }
-                let out = try await eyes.look(
+                let things = json["things"] as? [String] ?? []
+                let out = things.isEmpty ? try await eyes.look(
                     at: picture, question: json["question"] as? String ?? "", grammar: json["grammar"] as? String, maxTokens: min(512, json["max_tokens"] as? Int ?? 160)
-                )
+                ) : try await eyes.check(picture, for: Array(things.prefix(40)))
                 return [
                     "text": out.text, "picture_tokens": out.pictureTokens, "prompt_tokens": out.promptTokens, "output_tokens": out.outputTokens,
                     "load_ms": out.loadMs, "see_ms": out.seeMs, "generate_ms": out.generateMs,
