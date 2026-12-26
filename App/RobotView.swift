@@ -180,7 +180,7 @@ final class RobotDemo: ObservableObject {
         let lines = steps.map { "- " + Self.label($0.step) + ($0.error.map { "（失敗: \($0)）" } ?? "") }
         return RobotCompanion.Result(
             hasReported: outcome.question != nil || gaveUp || (last?.step.action == .say && last?.step.target == home.user),
-            summary: (lines.suffix(12) + (outcome.finished ? [] : ["- 頼みは、まだ終わっていない"])).joined(separator: "\n")
+            summary: ((lines.isEmpty ? ["- 何もしなかった。もう済んでいた"] : lines).suffix(12) + (outcome.finished ? [] : ["- 頼みは、まだ終わっていない"])).joined(separator: "\n")
         )
     }
 

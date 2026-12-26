@@ -217,9 +217,9 @@ struct RobotPlanner: Sendable {
 
     private static func field(_ phase: Phase) -> String {
         switch phase {
-        case .start: "本当に必要な物や結果と、守る条件"
+        case .start: "何をしてほしいか（物、相手、条件）"
         case .failed: "失敗の原因"
-        case .progress: "結果と残っていること"
+        case .progress: "もう済んだことと、まだ残っていること"
         }
     }
 
@@ -356,6 +356,9 @@ struct RobotPlanner: Sendable {
     /// One line of the plan as the robot carries it out: it walks to where things and people are believed to be.
     /// `lastThing`: what the previous request was about. "give" with an empty hand means that: it is taken back first.
     static func expand(_ step: RobotStep, belief: RobotBelief, body: RobotBody, lastThing: String? = nil) -> (steps: [RobotStep], problem: String?) {
+        if step.action == .give, belief.holding == nil, let thing = lastThing, belief.held.contains(thing), belief.place(of: thing) == step.target {
+            return ([], nil)
+        }
         if step.action == .give, belief.holding == nil, let thing = lastThing, belief.held.contains(thing),
            let holder = belief.place(of: thing), holder != step.target, let from = belief.people[holder], let to = belief.people[step.target] {
             var steps = [RobotStep(action: .pick, target: thing, isAutomatic: true)]
@@ -375,7 +378,9 @@ struct RobotPlanner: Sendable {
         case .say: room = belief.people[step.target]
         case .ask: room = belief.people[body.user]
         case .pick:
-            let (thing, problem) = belief.find(step.target, rooms: body.rooms)
+            // "the towel" is the one of the previous request if there are two.
+            let isLast = lastThing.map { $0 != step.target && !step.target.isEmpty && $0.contains(step.target) && belief.held.contains($0) } ?? false
+            let (thing, problem) = belief.find(isLast ? lastThing! : step.target, rooms: body.rooms)
             guard let thing, let place = belief.place(of: thing) else { return ([], problem) }
             step.target = thing
             if place == RobotBelief.hand { return ([], "\(thing)はもう手に持っている") }

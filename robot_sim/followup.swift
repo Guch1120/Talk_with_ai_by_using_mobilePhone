@@ -6,12 +6,14 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
-struct Case { let name: String; let history: [(user: String, assistant: String)]; let moved: [String: String]; let room: String; let request: String; var last: String { moved.count > 1 ? BL : moved.keys.first! }; let goal: @Sendable ([String: String]) -> Bool }
+struct Case { let name: String; let history: [(user: String, assistant: String)]; let moved: [String: String]; let room: String; let request: String; var last: String { moved.count > 1 ? BL : moved.keys.first ?? "" }; let goal: @Sendable ([String: String]) -> Bool }
 let U = "ユーザー", M = "お母さん", KEN = "ケン", W = "水のペットボトル", BL = "青いタオル", RE = "赤いタオル"
 let water = [(user: "冷蔵庫のお水をケンに渡してくれる？", assistant: "はい、お水をケンさんに渡しました。")]
 let towel = water + [(user: "タオル持ってきて", assistant: "タオルをお持ちしました。")]
 let cases = [
     Case(name: "別の人の後", history: water, moved: [W: KEN], room: "寝室", request: "タオル持ってきて") { ($0[BL] == U || $0[RE] == U || $0[BL] == "リビング") && $0[BL] != KEN && $0[RE] != KEN },
+    Case(name: "話だけの履歴", history: water, moved: [:], room: "リビング", request: "タオル持ってきて") { ($0[BL] == U) != ($0[RE] == U) && $0[BL] != KEN && $0[RE] != KEN },
+    Case(name: "両方", history: [("おはよう", "おはようございます。")], moved: [:], room: "リビング", request: "薬とコップ、両方持ってきて") { $0["薬"] == U && $0["コップ"] == U },
     Case(name: "もう渡した", history: towel, moved: [W: KEN, BL: U], room: "リビング", request: "青い方") { ($0[BL] == U || $0[BL] == "リビング") && $0[RE] == "寝室" },
     Case(name: "渡し直し", history: towel, moved: [W: KEN, BL: U], room: "リビング", request: "やっぱりそれ、お母さんに渡して") { $0[BL] == M && $0[W] == KEN },
     Case(name: "りんごも", history: [("新聞持ってきて", "新聞をお持ちしました。")], moved: ["新聞": U], room: "リビング", request: "りんごも") { $0["りんご"] == U && $0["新聞"] == U },

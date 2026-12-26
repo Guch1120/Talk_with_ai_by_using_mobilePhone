@@ -24,7 +24,7 @@ SYSTEM = open(os.path.join(HERE, "planner_prompt.txt"), encoding="utf-8").read()
 NAMES = {"people": list(rs.W0["people"]), "rooms": rs.ROOMS}
 
 # The model first names the situation in one line, then picks one of these judgements, then plans accordingly.
-FIELD = {"start": "本当に必要な物や結果と、守る条件", "failed": "失敗の原因", "progress": "結果と残っていること"}
+FIELD = {"start": "何をしてほしいか（物、相手、条件）", "failed": "失敗の原因", "progress": "もう済んだことと、まだ残っていること"}
 CAN, CANNOT, ASK, REPLY_ONLY = "できる", "できない", "聞かないと決められない", "返事だけでよい"
 CHOICES = {"start": (CAN, CANNOT, ASK, REPLY_ONLY), "failed": ("もう一度試す", "別の場所を探す", "別のやり方をする", "あきらめて伝える"), "progress": ("まだ終わっていない", "全部終わった")}
 TELL = {CANNOT, REPLY_ONLY, "あきらめて伝える"}
