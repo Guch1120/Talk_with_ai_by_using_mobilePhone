@@ -139,6 +139,32 @@ for folder, names in (("phone", PHONE), ("planner", LATER)):
 models.sort(key=lambda m: -sum(v > 0 for k in ((5, 6, 7) if any(m["marks"][5]) else (1,)) for c in m["marks"][k] for v in c) - 1000 * any(m["marks"][5]))
 cases = [dict(k=c[0], h=c[1], u=c[2]) for c in rs.C] + [dict(k=x[0], h=[], u=x[1], s=1) for x in rc.SURPRISES + pl.HELD] \
     + [dict(k="初見", h=x[0], u=x[1], f=1, **({} if x[3] else {"n": 1})) for x in pl.fresh.FRESH]
+def acted_out(row):
+    """The app sends its RoboCup steps without what became of the rooms: do them again in the same world."""
+    task = ah.MAKE[row["task"]][0](row["case"])
+    w = task["world"]
+    w.arrive()
+    for one in row["rounds"]:
+        for x in one["steps"]:
+            if x["error"]:  # some errors come from the world, others (nothing fits the name) stop the robot before it acts
+                try: same = copy.deepcopy(w).act(x) == x["error"]
+                except Exception: same = False
+                if not same: continue
+            assert (w.act(x) or "") == (x["error"] or ""), (row["task"], row["case"], x)
+            x["state"] = ah.snapshot(w)
+    assert [[n, bool(c(w))] for n, c in task["goals"]] == [list(p) for p in row["points"]], (row["task"], row["case"], "ends differently")
+    return row
+
+def beside(x, before, people):
+    """Where the robot stands for a step: at a person, or at the furniture where the thing was."""
+    k, t = x["action"], x.get("target", "")
+    who = t.split(" > ")[0] if k in ("give", "say", "ask") else None
+    if k == "pick": return (None, before.get(t)) if before.get(t) in people else (before.get(t), None)
+    if k in ("open", "close"): return t, None
+    if k == "fold": return "laundry table", None
+    if k == "pour": return "dinner table", None
+    return None, who
+
 def arena():
     """The RoboCup@Home runs: every try's score, and the first try step by step."""
     jobs = [(k, i) for k, (_, n) in ah.MAKE.items() for i in range(n)]
@@ -153,14 +179,18 @@ def arena():
         if name not in NAMES: continue
         marks, plays = [[] for _ in jobs], [None] * len(jobs)
         for row in json.load(open(path))["rows"]:
+            if not any("state" in x for one in row["rounds"] for x in one["steps"]): acted_out(row)
             n = jobs.index((row["task"], row["case"]))
             marks[n].append(round(row["share"], 2))
             if row["seed"]: continue
             steps, start = [], tasks[n]
+            before = dict(start["o"])
             for q, one in enumerate(row["rounds"]):
                 for x in one["steps"]:
                     s = x.get("state")
-                    s = s and dict(r=s["room"], a=s["at"], h=s["hand"], o={a: b for a, b in s["things"].items() if start["o"].get(a) != b}, p={a: b for a, b in s["people"].items() if start["p"].get(a) != b}, c=s["closed"])
+                    at, who = beside(x, before, start["p"])
+                    if s: before = s["things"]
+                    s = s and dict(r=s["room"], a=at or s["at"], h=s["hand"], **({"w": who} if who else {}), o={a: b for a, b in s["things"].items() if start["o"].get(a) != b}, p={a: b for a, b in s["people"].items() if start["p"].get(a) != b}, c=s["closed"])
                     steps.append(dict(k=x["action"], t=x.get("target", ""), x=x.get("text", ""), q=q, **({"s": s} if s else {}), **({"e": x["error"]} if x["error"] else {}), **({"auto": 1} if x.get("auto") else {})))
             plays[n] = dict(steps=steps, whys=[x["why"] for x in row["rounds"]], points=row["points"], ok=row["ok"])
         out.append(dict(name=NAMES[name], gb=GB.get(name, "?"), marks=marks, plays=plays))

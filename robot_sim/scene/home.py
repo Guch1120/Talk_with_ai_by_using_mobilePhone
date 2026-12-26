@@ -49,13 +49,20 @@ def build():
             for opened in (False, True): group("冷蔵庫 " + ("開" if opened else "閉"), lambda: r.fridge(opened))[0].parent = hold
         x, y, turn = AT[name]; hold.location = (x, y, 0); hold.rotation_euler = (0, 0, turn)
     def hall():
-        f, w, white = r.material("floor", texture="rectangular_parquet", scale=.6), r.material("wall", texture="painted_plaster_wall", scale=.5, tint=(.95, .92, .86)), r.material("white", (.9, .9, .88), .5)
-        r.box((9.24, 1.2, .1), (0, 0, -.1), f, 0); r.box((9.24, 1.2, .1), (0, 0, r.H), white, 0).name = "天井"
+        f, w = r.material("floor", texture="rectangular_parquet", scale=.6), r.material("wall", texture="painted_plaster_wall", scale=.5, tint=(.95, .92, .86))
+        r.box((9.24, 1.2, .1), (0, 0, -.1), f, 0); r.box((9.24, 1.2, .1), (0, 0, r.H), r.material("ceiling", (.9, .9, .88), .6), 0).name = "天井"
         for x in (-4.57, 4.57): r.box((.1, 1.2, r.H), (x, 0, 0), w, 0)
         for x in (-2.25, 2.25): l = D.lights.new("l", "AREA"); l.energy = 25; l.size = .5; o = D.objects.new("l", l); o.location = (x, 0, r.H - .03); C.collection.objects.link(o)
         for name, (x, y, _) in AT.items(): r.box((1, .1, .1), (x, y - math.copysign(.05, y), -.1), f, 0)  # sills
     group("部屋 廊下", hall)
     for n, make in r.THING.items(): group("物 " + n, lambda: make((0, 0, 0), 0, R))
+    C.view_layer.update()
+    for name in r.ROOM:  # furniture must stay inside its walls
+        hold = D.objects["部屋 " + name]
+        for o in hold.children_recursive:
+            if o.type != "MESH": continue
+            q = [hold.matrix_world.inverted() @ o.matrix_world @ Vector(c) for c in o.bound_box]; x0, x1, y1 = min(v.x for v in q), max(v.x for v in q), max(v.y for v in q)
+            if (x0 < -r.W / 2 - .02 or x1 > r.W / 2 + .02 or y1 > r.L_ + .02) and o.data.materials[0].name.split(".")[0] not in ("wall", "floor", "ceiling"): print("OUTSIDE", name, o.name, round(x0, 2), round(x1, 2), round(y1, 2))
     flat_uv(); s["slots"] = json.dumps(slots, ensure_ascii=False); C.view_layer.update()
     for n in NOW: place(n, NOW[n], 3, True)
     show(D.objects["冷蔵庫 開"], False); r.camera(dict(eye=(0, -7.5, 9), look=(0, 0, 0)), R, slots["リビング"]["small"]); os.makedirs(OUT, exist_ok=True)
@@ -66,12 +73,39 @@ def build():
         for k, n in enumerate(r.THING): place(n, room, 3, True, k % 6); m = D.objects["物 " + n].matrix_world; spots.setdefault(room, {})[n] = [round(v, 3) for v in (*m.translation, m.to_euler().z)]
     for n in NOW: place(n, NOW[n], 3, True)
     json.dump(dict(rooms={k: [round(v, 3) for v in at] for k, at in AT.items()}, spots=spots, eyes={k: [round(sum(p[i] for p in v["small"]) / len(v["small"]), 3) for i in range(3)] for k, v in slots.items()}), open(OUT + "/home.json", "w"), ensure_ascii=False)
-    big = sorted(((len(o.data.polygons), o) for o in D.objects if o.type == "MESH"), key=lambda x: -x[0])
-    for n, o in big:  # the page needs no more than this
-        if n > 6000: m = o.modifiers.new("d", "DECIMATE"); m.ratio = 6000 / n
-    print("BIG", [(o.name, n) for n, o in big[:12]])
+    bake()
     bpy.ops.export_scene.gltf(filepath=OUT + "/home.glb", export_image_format="AUTO", export_apply=True, export_lights=False, export_cameras=False, export_extras=False, export_animations=False, export_tangents=False)
     print("BUILT", {f: round(os.path.getsize(f"{OUT}/{f}") / 1e6, 1) for f in ("home.blend", "home.glb")}, "MB", sum(len(o.data.polygons) for o in D.objects if o.type == "MESH"), "面")
+def bake():
+    """For the page: every room becomes one mesh, and the light Cycles computes in it becomes a picture on a second UV map."""
+    import numpy as np
+    side, samples, gpu = int(os.environ.get("SIDE", 1024)), int(os.environ.get("SAMPLES", 32)), bool(os.environ.get("GPU")); s = C.scene
+    for o in D.objects:
+        if o.type == "MESH" and len(o.data.polygons) > 6000: m = o.modifiers.new("d", "DECIMATE"); m.ratio = 6000 / len(o.data.polygons)
+    bpy.ops.object.select_all(action="DESELECT"); mesh = [o for o in D.objects if o.type in ("MESH", "FONT")]
+    for o in mesh: o.select_set(True)
+    C.view_layer.objects.active = mesh[0]; bpy.ops.object.make_single_user(object=True, obdata=True); bpy.ops.object.convert(target="MESH")
+    r.quality(dict(gpu=gpu, samples=samples, out="x.jpg")); s.cycles.use_denoising = False; rooms = [*r.ROOM, "廊下"]; most = {}
+    for n in r.THING: show(D.objects["物 " + n], False)
+    for name in rooms:
+        t = time.time(); hold = D.objects["部屋 " + name]; own = [o for o in hold.children_recursive if o.type == "MESH" and not any(p.name.startswith("冷蔵庫") for p in (o.parent, o.parent.parent) if p)]
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in own: o.select_set(True)
+        o = C.view_layer.objects.active = next(x for x in own if x.data.materials[0].name.startswith("floor")); bpy.ops.object.join(); o.name = "形 " + name; me = o.data
+        for u in [u.name for u in me.uv_layers if u.name != "UVMap"]: me.uv_layers.remove(me.uv_layers[u])
+        me.uv_layers.new(name="light"); me.uv_layers.active = me.uv_layers["light"]
+        bpy.ops.object.mode_set(mode="EDIT"); bpy.ops.mesh.select_all(action="SELECT"); bpy.ops.uv.smart_project(angle_limit=1.15, island_margin=.002, area_weight=0, scale_to_bounds=False); bpy.ops.object.mode_set(mode="OBJECT")
+        im = D.images.new("light " + name, side, side, float_buffer=True); extra = []
+        for m in {m for m in me.materials if m}: n = m.node_tree.nodes.new("ShaderNodeTexImage"); n.image = im; m.node_tree.nodes.active = n; extra.append((m, n))
+        s.render.bake.margin = 6; bpy.ops.object.bake(type="DIFFUSE", pass_filter={"DIRECT", "INDIRECT"}, use_clear=True)
+        for m, n in extra: m.node_tree.nodes.remove(n)
+        me.uv_layers.active = me.uv_layers["UVMap"]; me.uv_layers["UVMap"].active_render = True
+        px = np.empty(side * side * 4, "f"); im.pixels.foreach_get(px); px = px.reshape(-1, 4); top = float(np.percentile(px[:, :3].max(1)[px[:, 3] > 0], 99.5)); v = np.clip(px[:, :3] / top, 0, 1)
+        px[:, :3] = np.where(v <= .0031308, v * 12.92, 1.055 * v ** (1 / 2.4) - .055); px[:, 3] = 1; most[name] = round(top, 3)  # the sRGB curve keeps the dark corners
+        out = D.images.new("out " + name, side, side); out.colorspace_settings.name = "Non-Color"; out.pixels.foreach_set(px.ravel()); out.filepath_raw = f"{OUT}/light-{rooms.index(name)}.png"; out.file_format = "PNG"; out.save()
+        print("LIGHT", name, len(me.polygons), "面", most[name], round(time.time() - t, 1), "秒", flush=True)
+    info = json.load(open(OUT + "/home.json")); info["light"] = [[n, most[n]] for n in rooms]; json.dump(info, open(OUT + "/home.json", "w"), ensure_ascii=False)
+    for o in D.objects: o.hide_viewport = o.hide_render = False
 def place(n, where, seed, on, index=0):
     """Puts a thing to where render.py would put it with the same seed."""
     o = D.objects["物 " + n]; show(o, on)

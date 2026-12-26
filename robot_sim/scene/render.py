@@ -110,7 +110,7 @@ def shell(floor, wall, scale=.6):
     box((W, L_, .1), (0, L_ / 2, -.1), f, 0)
     front = [((W / 2 - .5, .1, H), (-W / 4 - .25, -.05, 0)), ((W / 2 - .5, .1, H), (W / 4 + .25, -.05, 0)), ((1, .1, H - 2.1), (0, -.05, 2.1))] if HOME else [((W, .1, H), (0, -.05, 0))]
     for s, at in [((W, .1, H), (0, L_ + .05, 0)), ((.1, L_, H), (-W / 2 - .05, L_ / 2, 0)), ((.1, L_, H), (W / 2 + .05, L_ / 2, 0))] + front: box(s, at, w, 0)
-    box((W, L_, .1), (0, L_ / 2, H), white, 0).name = "天井"
+    box((W, L_, .1), (0, L_ / 2, H), material("ceiling", (.9, .9, .88), .6), 0).name = "天井"
     for s, at in (((W, .02, .08), (0, L_ - .01, 0)), ((.02, L_, .08), (-W / 2 + .01, L_ / 2, 0)), ((.02, L_, .08), (W / 2 - .01, L_ / 2, 0))): box(s, at, white, .003)
 def lamp(power, warm=1.0):
     l = D.lights.new("l", "AREA"); l.energy = power; l.size = 1.4; l.color = (1, .93 * warm, .84 * warm); o = D.objects.new("l", l); o.location = (0, 1.9, H - .03); C.collection.objects.link(o)
@@ -119,8 +119,8 @@ def grid(x0, x1, y, z, n=6): return [(x0 + (x1 - x0) * i / max(1, n - 1), y, z) 
 def living(job, R):
     shell("rectangular_parquet", (.95, .92, .86)); lamp(95)
     box((2.6, 1.7, .012), (.1, 1.95, 0), material("rug", texture="quatrefoil_jacquard_fabric", scale=1.2, tint=(.7, .75, .8)), .005)
-    model("sofa_02", (-.75, 3.45, 0), 0); _, t = model("modern_coffee_table_01", (.05, 2.05, 0), 0); lo, hi = bounds(t)
-    _, c = model("modern_wooden_cabinet", (1.45, 3.85, 0), 0); z = top(c); black = material("tv", (.01, .01, .012), .12); box((1.05, .04, .6), (1.45, 3.9, z + .07), black, .008); box((.3, .18, .07), (1.45, 3.88, z), black, .004)
+    model("sofa_02", (-.9, 3.45, 0), 0); _, t = model("modern_coffee_table_01", (.05, 2.05, 0), 0); lo, hi = bounds(t)
+    _, c = model("modern_wooden_cabinet", (1.2, 3.85, 0), 0, 1.9); z = top(c); black = material("tv", (.01, .01, .012), .12); box((1.05, .04, .6), (1.2, 3.9, z + .07), black, .008); box((.3, .18, .07), (1.2, 3.88, z), black, .004)
     model("potted_plant_01", (-1.9, 3.8, 0)); return grid(lo.x + .16, hi.x - .16, (lo.y + hi.y) / 2 - .06, hi.z, 5) + grid(lo.x + .25, hi.x - .25, (lo.y + hi.y) / 2 + .16, hi.z, 4), [(1.6, 1.5, 0), (-1.6, 1.5, 0)]
 def shelf(i): return (-1.68 + .19 * (i % 3), 3.72, .96 if i < 3 else 1.31)
 def fridge(opened):
@@ -130,7 +130,7 @@ def fridge(opened):
         glass = material("shelf", (.9, .95, 1), .1, glass=.8)
         for h in (.95, 1.3): box((.63, .5, .01), (x, y + .02, h), glass, .002)
         l = D.lights.new("f", "AREA"); l.energy = 6; l.size = .4; o = D.objects.new("f", l); o.location = (x, y - .1, 1.69); C.collection.objects.link(o)
-        box((.05, .68, 1.08), (x - .37, y - .66, .67), body, .015); box((.7, .05, .6), (x, y - .33, .03), body, .015)
+        box((.05, .68, 1.08), (x - .37, y - .66, .67), body, .015).name = "扉"; box((.7, .05, .6), (x, y - .33, .03), body, .015)
     else: box((.7, .66, .62), (x, y, .02), body, .015); box((.7, .66, 1.08), (x, y, .66), body, .015); box((.025, .03, .42), (x + .28, y - .35, .8), steel, .006); box((.025, .03, .3), (x + .28, y - .35, .28), steel, .006)
 def kitchen(job, R):
     shell("grey_tiles", (.93, .95, .93), .5); lamp(110); door, stone, steel = material("door", (.86, .87, .85), .35), material("stone", (.28, .28, .3), .25), material("steel", (.6, .6, .62), .25, 1)
