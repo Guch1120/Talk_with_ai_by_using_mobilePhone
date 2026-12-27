@@ -105,7 +105,11 @@ def agrees(port, request, history, belief, plan):
     return want is None or want == places(belief, pl.ends_at(plan, belief))
 def differs(port, request, history, belief, plan):
     """-> what both readings say, if they agree and the plan does something else; None: nothing to ask. The second question is only put when the first differs."""
-    did, pairs = places(belief, pl.ends_at(plan, belief)), dict(need(port, request, history, belief)); want = places(belief, pairs)
+    hand, shown = None, []  # the readings do not know showing and call it bringing
+    for a in plan:
+        if a["action"] == "pick": hand = pl.find(a["target"], belief)[0] or a["target"]
+        elif a["action"] == "show" and hand: shown.append((hand, a["target"]))
+    did, pairs = places(belief, pl.ends_at(plan, belief)), dict(x for x in need(port, request, history, belief) if x not in shown); want = places(belief, pairs)
     if want == did or not want or want != places(belief, aims(port, request, history, belief)[0]): return None
     return {n: to for n, to in pairs.items() if n in want}
 def overlooked(port, request, history, first, report, belief, w, visit):

@@ -135,7 +135,13 @@ enum RobotChecker {
         _ read: RobotPlanner.Think.Ask, _ request: String, _ conversation: [(user: String, assistant: String)], _ belief: RobotBelief, _ body: RobotBody,
         plan: [RobotStep]
     ) async throws -> [Goal]? {
-        let needed = try await needs(read, request, conversation, belief, body)
+        // The readings do not know showing and call it bringing: what the plan shows to that person is no difference.
+        var hand: String?, shown: [Goal] = []
+        for step in plan {
+            if step.action == .pick { hand = belief.find(step.target, rooms: body.rooms).thing ?? step.target }
+            if step.action == .show, let hand { shown.append((hand, step.target)) }
+        }
+        let needed = try await needs(read, request, conversation, belief, body).filter { need in !shown.contains { $0 == need } }
         let wanted = places(needed, belief: belief, body: body)
         guard !wanted.isEmpty, wanted != places(ends(plan, belief: belief, body: body), belief: belief, body: body) else { return nil }
         let answer = try await read(instructions, prompt(request: request, conversation: conversation, belief: belief, body: body), grammar(belief: belief, body: body))
