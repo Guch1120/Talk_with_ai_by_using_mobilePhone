@@ -759,7 +759,7 @@ actor LocalLanguageModel {
         let speech = RobotSpeech(onPartialText: onPartialText, onPhrase: onPhrase)
         if isUnclear, let last {
             // Asked to write the question freely, it swapped the two people. The corrected request in one line comes out right.
-            let corrected = try await runtime.tasks.generate(
+            let corrected = try await (runtime.tasks.reader ?? runtime.tasks).generate(
                 system: Self.correctionInstructions, user: "元の頼み「\(last.request)」言い直し「\(text)」→",
                 grammar: "root ::= [^\\n]{2,40}", maxTokens: 40, temperature: 0, adapted: false
             ).text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1140,7 +1140,7 @@ private final class GGUFSession: @unchecked Sendable {
         let draft = usesDraft ? LLMDraftModel.file(for: url).flatMap { LLMDraftModel(file: $0, target: model) } : nil
         let usesAdapter = UserDefaults.standard.object(forKey: "llm.planAdapterEnabled") as? Bool ?? true
         self.tasks = LLMTaskContext(
-            handle: handle, draft: draft, adapter: usesAdapter ? LLMCompanionFile.find("plan-", for: url) : nil, format: format
+            handle: handle, draft: draft, adapter: usesAdapter ? LLMCompanionFile.find("plan-", for: url) : nil, hasReader: true, format: format
         )
         self.eyes = LLMEyes(handle: handle, projector: LLMCompanionFile.find("mmproj-", for: url), format: format)
         self.draftName = draft?.name

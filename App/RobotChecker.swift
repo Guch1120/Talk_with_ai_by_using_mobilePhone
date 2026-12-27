@@ -61,4 +61,85 @@ enum RobotChecker {
         func room(_ place: String?) -> String? { place.map { belief.people[$0] ?? $0 } }
         return goals.filter { (body.weight(of: $0.thing) ?? 0) <= 3 && belief.place(of: $0.thing) != $0.place && room(belief.place(of: $0.thing)) != room($0.place) }
     }
+
+    typealias Goal = (thing: String, place: String)
+
+    /// The same question asked another way: only the things that must move are named. Works in a home nobody has described, too.
+    static let needInstructions = """
+    あなたは家庭用ロボットへの頼みを読み、頼みを果たすには、家にある物のうちどれを、最後にどこへ（誰へ）運べばよいかを答える係です。
+    - 言葉に出た物をそのまま写さず、相手が何をしたいのかを考えて、それに要る物を選ぶ
+    - 「持ってきて」「ちょうだい」の行き先はユーザー。人に渡す物の行き先はその人
+    - 運ぶ物が2つ以上あれば、全部を1行ずつ書く
+    - 触るなと言われた物、重くて持てない物（3kgまで）は書かない
+    - 話す、聞く、教える、返事をするだけなら「なし」
+
+    例（別の家）: 頼み「窓がくもってるから、あれ貸して」
+    意味: 窓をふく物がほしい
+    運ぶ物:
+    雑巾 → ユーザー
+    例: 頼み「傘どこにあるか教えて」
+    意味: 傘の場所を答えるだけ
+    運ぶ物:
+    なし
+    """
+
+    static func needs(
+        _ read: RobotPlanner.Think.Ask, _ request: String, _ conversation: [(user: String, assistant: String)], _ belief: RobotBelief, _ body: RobotBody
+    ) async throws -> [Goal] {
+        let past = conversation.isEmpty ? "" : "これまでの会話:\n" + conversation.map { "ユーザー: \($0.user)\nロボット: \($0.assistant)" }.joined(separator: "\n") + "\n\n"
+        let things = belief.things.map { thing in
+            "- \(thing.name): \(thing.place)" + (body.weight(of: thing.name).map { "（\($0 == $0.rounded() ? String(Int($0)) : String($0))kg）" } ?? "")
+        }
+        let people = body.people.compactMap { person in belief.people[person].map { "- \(person)は\($0)にいる" } }
+        let isUnknown = !belief.wasTold && !belief.unseenRooms(body.rooms).isEmpty
+        func any(_ words: [String]) -> String { "(" + words.map { "\"\($0)\"" }.joined(separator: " | ") + ")" }
+        let names = (belief.things.isEmpty ? [] : [any(belief.things.map(\.name))]) + (isUnknown || belief.things.isEmpty ? ["[^\\n →]{1,12}"] : [])
+        let answer = try await read(
+            needInstructions,
+            "\(past)今の家:\n\(things.joined(separator: "\n"))\n\(people.joined(separator: "\n"))" + (isUnknown ? "\n（まだ見ていない部屋がある。家にありそうな物の名前で答えてよい）" : "") + "\n\n頼み: \(request)",
+            """
+            root ::= "意味: " [^\\n]{2,50} "\\n運ぶ物:\\n" ("なし" | one ("\\n" one){0,5})
+            one ::= thing " → " \(any(body.rooms + body.people))
+            thing ::= \(names.joined(separator: " | "))
+            """
+        )
+        return answer.text.split(separator: "\n").compactMap { line in
+            let parts = line.components(separatedBy: " → ")
+            return parts.count == 2 ? (parts[0], parts[1]) : nil
+        }
+    }
+
+    /// Rooms only: to a person or to their room is the same here.
+    static func places(_ goals: [Goal], belief: RobotBelief, body: RobotBody) -> [String: String] {
+        let last = Dictionary(goals.map { ($0.thing, $0.place) }, uniquingKeysWith: { $1 })
+        return last.filter { belief.place(of: $0.key) != $0.value && (body.weight(of: $0.key) ?? 0) <= 3 }.mapValues { belief.people[$0] ?? $0 }
+    }
+
+    /// Where the plan would leave the things it carries.
+    static func ends(_ plan: [RobotStep], belief: RobotBelief, body: RobotBody) -> [Goal] {
+        var hand: String?, out: [Goal] = []
+        for step in plan {
+            switch step.action {
+            case .pick: hand = belief.find(step.target, rooms: body.rooms).thing ?? step.target
+            case .give, .put:
+                if let thing = hand { out.append((thing, step.target)) }
+                hand = nil
+            default: break
+            }
+        }
+        return out
+    }
+
+    /// What both readings say if they agree and the plan does something else. Neither has seen the plan. The second is only asked for when the first differs.
+    static func doubt(
+        _ read: RobotPlanner.Think.Ask, _ request: String, _ conversation: [(user: String, assistant: String)], _ belief: RobotBelief, _ body: RobotBody,
+        plan: [RobotStep]
+    ) async throws -> [Goal]? {
+        let needed = try await needs(read, request, conversation, belief, body)
+        let wanted = places(needed, belief: belief, body: body)
+        guard !wanted.isEmpty, wanted != places(ends(plan, belief: belief, body: body), belief: belief, body: body) else { return nil }
+        let answer = try await read(instructions, prompt(request: request, conversation: conversation, belief: belief, body: body), grammar(belief: belief, body: body))
+        guard wanted == places(goals(answer.text, belief: belief), belief: belief, body: body) else { return nil }
+        return needed.filter { wanted[$0.thing] != nil }
+    }
 }

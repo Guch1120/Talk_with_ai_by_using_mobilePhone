@@ -2,7 +2,7 @@ import Foundation
 
 /// One thing the robot can do. `move` is for exploring: the other actions walk to where they happen by themselves.
 struct RobotStep: Sendable, Equatable {
-    enum Action: String, Sendable { case move, open, close, pick, put, give, say, ask }
+    enum Action: String, Sendable { case move, open, close, pick, put, give, say, ask, show }
 
     var action: Action
     var target = ""
@@ -56,6 +56,8 @@ struct RobotBelief: Sendable {
     /// Where things were when the robot first knew of them.
     private(set) var first: [String: String] = [:]
     let wasTold: Bool
+    /// The user wants to know how many there are. The program counts: the model miscounts from four on.
+    var counts = false
     /// In someone's hands since an earlier request: the robot may take these back.
     private(set) var held: Set<String> = []
 
@@ -65,6 +67,20 @@ struct RobotBelief: Sendable {
         self.things = things ?? []
         first = Dictionary(self.things.map { ($0.name, $0.place) }, uniquingKeysWith: { a, _ in a })
         self.people = people ?? [:]
+    }
+
+    /// Things whose names end alike: 赤いタオル and 青いタオル are two タオル.
+    private var kinds: [(word: String, names: [String])] {
+        var out: [(word: String, names: [String])] = []
+        for a in things.map(\.name) {
+            for b in things.map(\.name) where a != b {
+                let common = String(zip(a.reversed(), b.reversed()).prefix { $0 == $1 }.map(\.0).reversed())
+                guard common.count >= 2 else { continue }
+                let word = String(common.drop { "いなの".contains($0) })
+                if let i = out.firstIndex(where: { $0.word == word }) { out[i].names += [a, b].filter { !out[i].names.contains($0) } } else { out.append((word, [a, b])) }
+            }
+        }
+        return out.map { ($0.word, $0.names.sorted()) }
     }
 
     func place(of thing: String) -> String? { things.first { $0.name == thing }?.place }
@@ -139,11 +155,17 @@ struct RobotBelief: Sendable {
             }
             let here = body.people.filter { people[$0] == place }
             let stuff = things.filter { $0.place == place }.map { label($0.name) }
-            out.append("- \(place)（\(seenRooms.contains(place) ? "見た" : "聞いた話")）: 人は\(list(here, none: "いない"))。物は\(list(stuff, none: "ない"))")
+            out.append("- \(place)（\(seenRooms.contains(place) ? "見た" : "聞いた話")）: 人は\(list(here, none: "いない"))。物は\(list(stuff, none: "ない"))" + (counts && !stuff.isEmpty ? "（\(stuff.count)個）" : ""))
         }
         let inside = things.filter { $0.place == body.fridge }.map { label($0.name) }
-        out.append("- \(body.fridge)は\(body.fridgeRoom)にあり、\(fridgeOpen ? "開いている" : "閉まっている")。中身: \(list(inside, none: seenFridge ? "空" : "まだ見ていない"))")
+        out.append("- \(body.fridge)は\(body.fridgeRoom)にあり、\(fridgeOpen ? "開いている" : "閉まっている")。中身: \(list(inside, none: seenFridge ? "空" : "まだ見ていない"))"
+            + (counts && !inside.isEmpty ? "（\(inside.count)個。\(body.fridgeRoom)の物と合わせて\(inside.count + things.filter { $0.place == body.fridgeRoom }.count)個）" : ""))
         let left = !unseenRooms(body.rooms).isEmpty
+        if counts {
+            let isPartial = !wasTold && left
+            out += kinds.map { "- \($0.word)は\(isPartial ? "今まで見た中で" : "全部で")\($0.names.count)個（\($0.names.joined(separator: "、"))）" }
+            if !isPartial { out.append("- 家の物は、\(body.fridge)の中も入れて全部で\(things.filter { !body.people.contains($0.place) }.count)個") }
+        }
         if !left { out.append("- 行ける部屋は全部見た。ここに書いていない物や人は、探しても見つからない") }
         out += things.filter { body.people.contains($0.place) }.map { held.contains($0.name) ? "- \($0.name)は\($0.place)に渡してある。ほかの人に渡すなら、先に pick \($0.name) で受け取る" : "- \($0.name)は\($0.place)に渡し終えた" }
         out += missing.map { "- \($0.name)は\($0.place)に無かった。" + (left ? "今どこにあるかは不明" : "行ける部屋は全部見たが、どこにも無かった") }
@@ -221,6 +243,8 @@ struct RobotPlanner: Sendable {
         var finished: Bool
         /// Set when it stopped to wait for the user's answer (`stopsAtQuestion`).
         var question: String?
+        /// Set when the question came from reading the request again: what that reading would bring where.
+        var doubt: [(thing: String, place: String)]?
         /// What the robot knows now, for the next request.
         var belief: RobotBelief
     }
@@ -228,6 +252,8 @@ struct RobotPlanner: Sendable {
     enum Event: Sendable {
         case thinking
         case planned(Round)
+        /// The first plan is about to be carried out. Sent while the robot already walks; it takes nothing into its hand before this returns.
+        case understood(Round)
         case performed(PerformedStep)
     }
 
@@ -242,6 +268,8 @@ struct RobotPlanner: Sendable {
         var wantsAll: Judge?
         /// Whether the user means a certain one without saying which, and a mix-up would be bad.
         var isCareful: Judge?
+        /// Whether the user wants to know a number.
+        var asksHowMany: Judge?
 
         func callAsFunction(_ system: String, _ user: String, _ grammar: String) async throws -> Thought { try await plan(system, user, grammar) }
     }
@@ -286,6 +314,7 @@ struct RobotPlanner: Sendable {
         move 部屋 … その部屋へ行く。入ると、そこにある物と人が見える
         pick 物 … その物がある部屋へ行き、手に取る。冷蔵庫の中なら開けて取る
         give 人 … 持っている物を、その人がいる部屋へ行って渡す
+        show 人 … 持っている物を、その人がいる部屋へ行って見せる。渡さないので、手に持ったまま
         put 部屋 … 持っている物を、その部屋へ行って置く
         say 人 言葉 … その人がいる部屋へ行き、話す
         open 冷蔵庫 / close 冷蔵庫 … 冷蔵庫を開ける / 閉める
@@ -360,7 +389,7 @@ struct RobotPlanner: Sendable {
         root ::= "\(field(phase)): " [^\\n]{1,70} "\\n判断: " (\(branches.joined(separator: " | ")))
         steps ::= \(steps) ("\\ndone")?
         act ::= "move " room | \(fridge) | "say " person " " text | "pick " name "\\n" (mid "\\n"){0,3} drop\(regive)
-        mid ::= \(fridge) | "say " person " " text | "move " room
+        mid ::= \(fridge) | "say " person " " text | "move " room | "show " person
         drop ::= "put " room | "give " person
         name ::= \(picks.joined(separator: " | "))
         room ::= \(any(body.rooms))
@@ -414,7 +443,7 @@ struct RobotPlanner: Sendable {
         switch step.action {
         case .move: break
         case .open, .close: room = body.fridgeRoom
-        case .put, .give:
+        case .put, .give, .show:
             guard belief.holding != nil else { return ([], "何も持っていない") }
             room = step.action == .put ? step.target : belief.people[step.target]
         case .say: room = belief.people[step.target]
@@ -448,7 +477,7 @@ struct RobotPlanner: Sendable {
             guard belief.holding == nil, !isLast, !step.target.isEmpty, !body.people.contains(step.target) else { return nil }
             let (thing, problem) = belief.find(step.target, rooms: body.rooms)
             guard thing == nil, problem?.contains("に当てはまる物が") != true else { return nil }
-        case .give, .say:
+        case .give, .say, .show:
             guard body.people.contains(step.target), step.action == .say || belief.holding != nil else { return nil }
             if let room = belief.people[step.target], !tried.contains(room) { return nil }
         default: return nil
@@ -458,6 +487,8 @@ struct RobotPlanner: Sendable {
 
     /// `before`: what was done for the previous request, so that "that one" has a meaning.
     /// `told`: where things and people are said to be, nil when the robot has to find out.
+    /// `readsAgain`: while it walks, the request is read a second and, if that differs from the plan, a third time. When both readings agree
+    /// against the plan, it asks. Without `stopsAtQuestion` it hears the answer and plans again.
     static func run(
         request: String,
         conversation: [(user: String, assistant: String)] = [],
@@ -465,6 +496,7 @@ struct RobotPlanner: Sendable {
         told: (things: [(name: String, place: String)], people: [String: String])?,
         body: RobotBody,
         stopsAtQuestion: Bool = false,
+        readsAgain: Bool = true,
         think: Think,
         onEvent: (@Sendable (Event) async -> Void)? = nil
     ) async throws -> Outcome {
@@ -474,6 +506,17 @@ struct RobotPlanner: Sendable {
         let lastThing = before.last { $0.action == .pick }?.target
         var rounds: [Round] = [], done: [String] = [], worked: Set<String> = []
         var failures: [String: Int] = [:], asked = false, checks = 0, careful: Bool?
+        belief.counts = await think.asksHowMany?(request, conversation) ?? false
+        /// Speaks about the first plan and reads the request again.
+        var reading: Task<[(thing: String, place: String)]?, Error>?
+        defer { reading?.cancel() }
+        struct Doubt: Error { var wanted: [(thing: String, place: String)] }
+        func waitForReading() async throws {
+            guard let running = reading else { return }
+            let wanted = try await withTaskCancellationHandler { try await running.value } onCancel: { running.cancel() }
+            reading = nil
+            if let wanted { throw Doubt(wanted: wanted) }
+        }
 
         func visitUnseenRooms() async throws -> [PerformedStep] {
             var out: [PerformedStep] = []
@@ -510,6 +553,18 @@ struct RobotPlanner: Sendable {
             return left.isEmpty ? nil : left.map { "\($0.thing)がまだ\(belief.place(of: $0.thing) ?? "どこか")にある。\($0.place)に運ぶ" }.joined(separator: "、")
         }
 
+        /// The home was unknown and nothing was carried. If the request needs a thing after all, it looks everywhere and asks itself again.
+        func overlooked() async throws -> String? {
+            guard checks <= 2, !belief.wasTold, readsAgain, let read = think.read,
+                  !rounds.contains(where: { $0.performed.contains { [.pick, .ask].contains($0.step.action) } }),
+                  try await !RobotChecker.needs(read, request, conversation, belief, body).isEmpty else { return nil }
+            rounds[rounds.count - 1].performed += try await visitUnseenRooms()
+            let needs = try await RobotChecker.needs(read, request, conversation, belief, body)
+            let wanted = RobotChecker.places(needs, belief: belief, body: body)
+            let left = needs.filter { wanted[$0.thing] != nil && belief.place(of: $0.thing) != nil }
+            return left.isEmpty ? nil : left.map { "\($0.thing)が\(belief.place(of: $0.thing)!)にある。\(wanted[$0.thing]!)に運ぶ" }.joined(separator: "、")
+        }
+
         while rounds.count < maxRounds {
             try Task.checkCancellation()
             let last = rounds.last
@@ -532,7 +587,16 @@ struct RobotPlanner: Sendable {
             // It only wants to do again what already worked.
             let repeated = !plan.isEmpty && plan.allSatisfy { worked.contains($0.line) }
             var news = false, question = false
+            if last == nil, judgement == "できる" {
+                let known = belief, mayDoubt = readsAgain && known.wasTold, planned = round
+                reading = Task {
+                    await onEvent?(.understood(planned))
+                    guard mayDoubt, let read = think.read else { return nil }
+                    return try await RobotChecker.doubt(read, request, conversation, known, body, plan: plan)
+                }
+            }
 
+            do {
             for planned in plan {
                 var step = planned
                 if step.action == .say, worked.contains(step.line) { continue }
@@ -553,6 +617,8 @@ struct RobotPlanner: Sendable {
                 }
                 func act(_ action: RobotStep) async throws {
                     try Task.checkCancellation()
+                    // Walking does no harm. Everything else waits for the second reading.
+                    if ![.move, .open, .close].contains(action.action) { try await waitForReading() }
                     let held = belief.holding
                     round.error = await body.perform(action)
                     let seen = await body.observe()
@@ -611,9 +677,26 @@ struct RobotPlanner: Sendable {
                 done.append("\(step.line) → できた")
                 worked.insert(step.line)
             }
+            try await waitForReading()
+            } catch let doubt as Doubt {
+                let words = "確かめさせてください。" + doubt.wanted.map { "\($0.thing)を\($0.place == body.user ? "あなた" : $0.place)に" }.joined(separator: "、") + "、でいいですか？"
+                let step = RobotStep(action: .ask, target: body.user, text: words)
+                round.error = nil
+                round.performed.append(PerformedStep(step: step, error: nil, after: await body.observe()))
+                await onEvent?(.performed(round.performed[round.performed.count - 1]))
+                if stopsAtQuestion {
+                    rounds.append(round)
+                    return Outcome(rounds: rounds, finished: true, question: words, doubt: doubt.wanted, belief: belief)
+                }
+                question = true
+                asked = true
+                done.append("\(step.line) → ユーザーの返事「\(await body.answer(to: words))」")
+            }
             rounds.append(round)
             if plan.isEmpty || round.error == nil && !question && !news && (repeated || saysDone && belief.holding == nil) {
-                guard let left = try await leftover() else { return Outcome(rounds: rounds, finished: true, belief: belief) }
+                var left = try await leftover()
+                if left == nil { left = try await overlooked() }
+                guard let left else { return Outcome(rounds: rounds, finished: true, belief: belief) }
                 done.append("（見直し: まだ終わっていない。\(left)）")
                 worked = []
             }

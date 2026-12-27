@@ -5,6 +5,7 @@
     python3 phone.py NAME ./planner_test:PORT ...    the same Swift code on Linux with a llama-server
 """
 import json, os, statistics, subprocess, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 import planner as pl
 
 def request(key, task, seed):
@@ -12,6 +13,17 @@ def request(key, task, seed):
     return dict(request=text, conversation=[list(x) for x in history], told=told, seed=seed, world=dict(
         things=[[n, at] for n, at in truth["obj"].items()], people=truth["people"], slips=sorted(truth.get("slip", ())),
         drops=sorted(truth.get("drop", ())), stuck_fridge=truth.get("stuck", 0), blocked_rooms=sorted(truth.get("blocked", ()))))
+
+def through(task, first, send):
+    """The robot asks when a second reading differs from its plan. A user who tells the truth answers: yes if doing exactly that is right.
+    `send` runs a request; -> the result of the whole, with the time of both parts."""
+    out = send(dict(first, stops=True))
+    if not out.get("doubt"): return send(first) if any(x["action"] == "ask" for r in out["rounds"] for x in r["steps"]) else out
+    own = [x for n, to in out["doubt"] for x in (dict(action="pick", target=n), dict(action="give" if to in task[2]["people"] else "put", target=to))]
+    said = out["rounds"][-1]["steps"][-1]["text"]
+    if pl.by_itself(task, own): more = send(dict(first, conversation=first["conversation"] + [[first["request"], said]], request="うん、そう", reads_again=False))
+    else: more = send(dict(first, reads_again=False))
+    return dict(more, doubt=out["doubt"], right=pl.by_itself(task, own), seconds=out["seconds"] + more["seconds"], rounds=out["rounds"] + more["rounds"])
 
 def score(key, task, seed, out):
     goal, right_to_ask, end = task[4], task[5], out["end"]
@@ -24,34 +36,36 @@ def score(key, task, seed, out):
         first = log[:[e[0] for e in log].index("ask") + 1]
         met = met or bool(goal(dict(w, obj=task[2]["obj"]), first))
         out["finished"] = True
-    return dict(set=key[0], case=key[1], seed=seed, ok=met and out["finished"], met=met, stopped=out["finished"], seconds=out["seconds"],
+    return dict(doubt=out.get("doubt"), right=out.get("right"), set=key[0], case=key[1], seed=seed, ok=met and out["finished"], met=met, stopped=out["finished"], seconds=out["seconds"],
                 rounds=[dict(plan=[dict(action=x["action"], target=x["target"], text=x["text"]) for x in r["steps"]], lines=r["plan"], why=f"{r['reason']} / 判断: {r['judgement']}",
                              tokens=r["output_tokens"], prompt=r["prompt_tokens"], cached=r["cached_tokens"], ms=round(r["prompt_ms"] + r["generate_ms"]),
                              prompt_ms=r["prompt_ms"], generate_ms=r["generate_ms"], steps=r["steps"], error=r["error"] or None) for r in out["rounds"]])
 
 def main(name, where, seeds=1, sets=None):
     T = pl.tasks()
-    jobs = [(k, sd) for k in T for sd in range(seeds) if not sets or k[0] in sets.split(",")]
-    lines = [json.dumps(request(k, T[k], sd), ensure_ascii=False) for k, sd in jobs]
+    jobs = [(k, sd) for k in T for sd in range(seeds) if (k[0] in sets.split(",") if sets else not k[0].startswith("purpose"))]
     folder = os.path.join(pl.HERE, "results", "phone")
     os.makedirs(folder, exist_ok=True)
     rows = []
     def save(): json.dump(dict(model=name, rows=rows), open(os.path.join(folder, name + ".json"), "w"), ensure_ascii=False)
     if where.startswith("http"):
-        for (k, sd), text in zip(jobs, lines):
-            r = urllib.request.Request(where + "/api/robot/run", text.encode(), {"Content-Type": "application/json"})
+        def send(json_):
+            r = urllib.request.Request(where + "/api/robot/run", json.dumps(json_, ensure_ascii=False).encode(), {"Content-Type": "application/json"})
             out = json.load(urllib.request.urlopen(r, timeout=600))
-            if "rounds" not in out: sys.exit(f"iPhone: {out}")
+            return out if "rounds" in out else sys.exit(f"iPhone: {out}")
+        for k, sd in jobs:
+            out = through(T[k], request(k, T[k], sd), send)
             rows.append(score(k, T[k], sd, out))
             r = rows[-1]
             print(f"{'○' if r['ok'] else '×'} {r['seconds']:5.1f}秒 {len(r['rounds'])}回 {T[k][1][:30]}", flush=True)
             save()
     else:
         program, port = where.rsplit(":", 1)
-        done = subprocess.run([program, port], input="\n".join(lines) + "\n", capture_output=True, text=True, check=True)
-        rows += [score(k, T[k], sd, json.loads(x)) for (k, sd), x in zip(jobs, done.stdout.splitlines())]
+        def send(json_): return json.loads(subprocess.run([program, port], input=json.dumps(json_, ensure_ascii=False) + "\n", capture_output=True, text=True, check=True).stdout)
+        with ThreadPoolExecutor(8) as pool: rows += pool.map(lambda j: score(j[0], T[j[0]], j[1], through(T[j[0]], request(j[0], T[j[0]], j[1]), send)), jobs)
         save()
     pl.show(name, rows, T)
+    print("確かめた:", sum(bool(r["doubt"]) for r in rows), "うち読み直しが正しい:", sum(bool(r["right"]) for r in rows))
     each = [x for r in rows for x in r["rounds"]]
     if any(x["ms"] for x in each):
         mid = lambda v: statistics.median(v)

@@ -30,7 +30,7 @@ final class LLMTaskContext: @unchecked Sendable {
         var evaluateMs = 0.0
     }
 
-    private static let contextTokens = 4096
+    private let contextTokens: Int
     private static let batchTokens = 512
 
     private let handle: LlamaModelHandle
@@ -48,13 +48,19 @@ final class LLMTaskContext: @unchecked Sendable {
     private let adapter: OpaquePointer?
     private var usesAdapter = true
 
+    /// A second one without the adapter, for reading a request: switching would throw away what this one has evaluated.
+    let reader: LLMTaskContext?
+
     static func isAdapter(_ fileName: String) -> Bool { fileName.lowercased().hasPrefix("plan-") }
 
-    init(handle: LlamaModelHandle, draft: LLMDraftModel? = nil, adapter file: URL? = nil, format: @escaping @Sendable (String, String) -> String) {
+    init(handle: LlamaModelHandle, draft: LLMDraftModel? = nil, adapter file: URL? = nil, contextTokens: Int = 4096, hasReader: Bool = false,
+         format: @escaping @Sendable (String, String) -> String) {
         self.handle = handle
         self.vocabulary = llama_model_get_vocab(handle.model)
         self.format = format
         self.draft = draft
+        self.contextTokens = contextTokens
+        reader = hasReader ? LLMTaskContext(handle: handle, draft: draft, contextTokens: 3072, format: format) : nil
         adapter = file.flatMap { llama_adapter_lora_init(handle.model, $0.path) }
         adapterName = adapter == nil ? nil : file?.lastPathComponent
     }
@@ -114,7 +120,7 @@ final class LLMTaskContext: @unchecked Sendable {
         if drafter == nil, let draft { drafter = LLMDrafter(draft, target: context) }
         drafter?.reset()
         let tokens = tokenize(format(system, user))
-        guard !tokens.isEmpty, tokens.count + maxTokens <= Self.contextTokens else {
+        guard !tokens.isEmpty, tokens.count + maxTokens <= contextTokens else {
             throw ConversationError.message("計画用の入力が長すぎます（\(tokens.count)トークン）")
         }
         var output = Output()
@@ -201,7 +207,7 @@ final class LLMTaskContext: @unchecked Sendable {
     func brain(judges: LLMJudgeBox, seed: UInt32 = .random(in: 0..<UInt32.max), maxTokens: Int = RobotPlanner.maxOutputTokens) -> RobotPlanner.Think {
         func ask(adapted: Bool) -> RobotPlanner.Think.Ask {
             { system, user, grammar in
-                let out = try await self.generate(
+                let out = try await (adapted ? self : self.reader ?? self).generate(
                     system: system, user: user, grammar: grammar, maxTokens: maxTokens, temperature: adapted ? 0.3 : 0, seed: seed, adapted: adapted
                 )
                 return RobotPlanner.Thought(
@@ -218,7 +224,8 @@ final class LLMTaskContext: @unchecked Sendable {
         }
         return RobotPlanner.Think(
             plan: ask(adapted: true), read: ask(adapted: false),
-            wantsAll: judge(.all, above: LLMJudge.allMinScore), isCareful: judge(.careful, above: LLMJudge.carefulMinScore)
+            wantsAll: judge(.all, above: LLMJudge.allMinScore), isCareful: judge(.careful, above: LLMJudge.carefulMinScore),
+            asksHowMany: judge(.howMany, above: LLMJudge.howManyMinScore)
         )
     }
 
@@ -245,7 +252,7 @@ final class LLMTaskContext: @unchecked Sendable {
         }
         #endif
         var options = llama_context_default_params()
-        options.n_ctx = UInt32(Self.contextTokens)
+        options.n_ctx = UInt32(contextTokens)
         options.n_batch = UInt32(Self.batchTokens)
         options.n_ubatch = 256
         options.n_threads = 2

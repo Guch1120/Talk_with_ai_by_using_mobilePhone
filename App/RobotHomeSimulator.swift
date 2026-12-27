@@ -116,6 +116,10 @@ final class RobotHomeSimulator: RobotBody, @unchecked Sendable {
             if world.people[target] != room { return "\(target)がこの部屋にいない" }
             place(held, target)
             holding = nil
+        case .show:
+            guard let held = holding else { return "何も持っていない" }
+            if world.people[target] != room { return "\(target)がこの部屋にいない" }
+            events.append(["show", target, held])
         case .say:
             if world.people[target] != room { return "\(target)がこの部屋にいないので、声が届かない" }
             events.append(["say", target, step.text])
@@ -141,6 +145,7 @@ enum RobotRunJSON {
         return world
     }
 
+    /// `stops`: ends at a question, such as the one after reading again (`doubt` in the answer). `reads_again` (default true).
     /// Body: `request`, optional `conversation` ([[user, robot]]), `world`, `told` (default true: the usual home).
     static func run(_ json: [String: Any], think: RobotPlanner.Think) async throws -> [String: Any] {
         let home = RobotHomeSimulator(world: world(json["world"] as? [String: Any]))
@@ -150,11 +155,12 @@ enum RobotRunJSON {
         let outcome = try await RobotPlanner.run(
             request: json["request"] as? String ?? "", conversation: conversation,
             told: json["told"] as? Bool ?? true ? (usual.things, usual.people) : nil,
-            body: home, think: think
+            body: home, stopsAtQuestion: json["stops"] as? Bool ?? false, readsAgain: json["reads_again"] as? Bool ?? true, think: think
         )
         let end = home.record
         return [
             "finished": outcome.finished,
+            "doubt": (outcome.doubt ?? []).map { [$0.thing, $0.place] },
             "seconds": Date().timeIntervalSince(start),
             "rounds": outcome.rounds.map(dictionary),
             "end": [

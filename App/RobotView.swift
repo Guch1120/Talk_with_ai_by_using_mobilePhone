@@ -187,10 +187,11 @@ final class RobotDemo: ObservableObject {
         show(home)
         let told = known ?? (knowsLayout ? (usual.things, usual.people) : nil)
         let outcome = try await RobotPlanner.run(
-            request: request, conversation: Array(conversation.suffix(max(1, openQuestions))), before: before, told: told, body: home, stopsAtQuestion: true, think: think
+            request: request, conversation: Array(conversation.suffix(max(1, openQuestions))), before: before, told: told, body: home, stopsAtQuestion: true, readsAgain: openQuestions == 0, think: think
         ) { [weak self] event in
             guard let self else { return }
-            if case .planned(let round) = event, round.judgement == "できる", await self.isFirstPlan {
+            // Spoken while it already walks. It takes nothing into its hand before the words are ready.
+            if case .understood(let round) = event {
                 let steps = round.plan.filter { $0.action != .move }.map(Self.label).joined(separator: "、")
                 await onEvent(.willAct(round.reason + (steps.isEmpty ? "" : "（\(steps)）")))
             }
@@ -220,8 +221,6 @@ final class RobotDemo: ObservableObject {
     }
 
     private func note(_ step: RobotStep) { deeds.append(Self.label(step)) }
-
-    private var isFirstPlan: Bool { !entries.contains { $0.kind == .thought } }
 
     func run(brain: @escaping () async throws -> RobotPlanner.Think) {
         let request = request.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -276,6 +275,7 @@ final class RobotDemo: ObservableObject {
             isThinking = false
             let seconds = (round.thought.promptMs + round.thought.generateMs) / 1000
             add(.thought, "\(round.reason)\n→ \(round.judgement)（\(String(format: "%.1f", seconds))秒）")
+        case .understood: break
         case .performed(let done):
             show(home)
             add(done.error == nil ? .step : .failure, Self.label(done.step) + (done.error.map { "\n失敗: \($0)" } ?? ""))
@@ -308,6 +308,7 @@ final class RobotDemo: ObservableObject {
         case .pick: "\(step.target)を取る"
         case .put: "\(step.target)に置く"
         case .give: "\(step.target)に渡す"
+        case .show: "\(step.target)に見せる"
         case .say: "\(step.target)に「\(step.text)」"
         case .ask: "質問「\(step.text)」"
         }
